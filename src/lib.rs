@@ -5,12 +5,17 @@
 //! segregated rail.
 //!
 //! Model choices follow the research documents in `docs/research/` (passes
-//! 1-5). See `docs/ARCHITECTURE.md` for how the pieces fit together.
+//! 1-7; a later pass wins). See `docs/ARCHITECTURE.md` for how the pieces fit together.
+
+// Ids are indices into arrays (lanes, nodes, vehicles), so index loops are
+// the clearest form; the builder and router take plain parameters.
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 pub mod car_following;
 pub mod geom;
 pub mod junction;
 pub mod lane_change;
+mod lane_sim;
 pub mod network;
 pub mod params;
 pub mod ped_sim;
@@ -18,11 +23,13 @@ pub mod pedestrian;
 pub mod rail;
 pub mod rng;
 pub mod routing;
+mod safety;
 pub mod scenarios;
 pub mod signals;
 pub mod sim;
 pub mod snapshot;
 pub mod transit;
+mod transit_sim;
 pub mod vehicle;
 pub mod view;
 

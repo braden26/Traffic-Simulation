@@ -111,7 +111,7 @@ impl Polyline {
     pub fn new(points: Vec<Vec2>) -> Self {
         let mut pts: Vec<Vec2> = Vec::with_capacity(points.len());
         for p in points {
-            if pts.last().map_or(true, |q: &Vec2| q.distance(p) > 1e-6) {
+            if pts.last().is_none_or(|q: &Vec2| q.distance(p) > 1e-6) {
                 pts.push(p);
             }
         }
@@ -308,10 +308,7 @@ pub fn intersect(a: &Polyline, b: &Polyline) -> Vec<Hit> {
                 let s_a = a.cum[i] + t * r.length();
                 let s_b = b.cum[j] + u * s.length();
                 // Skip duplicates at shared vertices.
-                if hits
-                    .iter()
-                    .any(|h: &Hit| (h.s_a - s_a).abs() < 1e-6 && (h.s_b - s_b).abs() < 1e-6)
-                {
+                if hits.iter().any(|h: &Hit| (h.s_a - s_a).abs() < 1e-6 && (h.s_b - s_b).abs() < 1e-6) {
                     continue;
                 }
                 let angle = signed_angle(r, s).abs();

@@ -10,7 +10,16 @@ fn main() {
     let (mut g, t_end) = match which.as_str() {
         "mp" => {
             let lanes = vec![LaneSpec::road(), LaneSpec::motor()];
-            let mut g = scenarios::grid(3, 3, 200.0, NodeControl::Signal, lanes, ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 }, Params::default(), 21);
+            let mut g = scenarios::grid(
+                3,
+                3,
+                200.0,
+                NodeControl::Signal,
+                lanes,
+                ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 },
+                Params::default(),
+                21,
+            );
             let entries = g.entries.clone();
             let exits = g.exits.clone();
             for (i, &e) in entries.iter().enumerate() {
@@ -28,7 +37,16 @@ fn main() {
         "sig" => {
             let mut p = Params::default();
             p.junction.teleport_after = 0.0;
-            let mut g = scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
+            let mut g = scenarios::grid(
+                3,
+                3,
+                150.0,
+                NodeControl::Signal,
+                vec![LaneSpec::road()],
+                ControlMode::Actuated { passage_time: 3.0 },
+                p,
+                7,
+            );
             let entries = g.entries.clone();
             let exits = g.exits.clone();
             for (i, &e) in entries.iter().enumerate() {
@@ -87,7 +105,21 @@ fn main() {
             if g.sim.time >= t0 && g.sim.time <= t1 {
                 for id in ids.split(',').map(|x| x.parse::<usize>().unwrap()) {
                     let v = &g.sim.vehicles[id];
-                    println!("t={:.2} veh {} {:?} lane {} s {:.2} v {:.2} a {:.2} plan {:?} committed {:?} T {:.2} s0 {:.1} type {:?}", g.sim.time, id, v.class, v.lane, v.s, v.v, v.a, v.plan_next, v.committed, v.driver.idm_t, v.driver.idm_s0, v.driver.dtype);
+                    println!(
+                        "t={:.2} veh {} {:?} lane {} s {:.2} v {:.2} a {:.2} plan {:?} committed {:?} T {:.2} s0 {:.1} type {:?}",
+                        g.sim.time,
+                        id,
+                        v.class,
+                        v.lane,
+                        v.s,
+                        v.v,
+                        v.a,
+                        v.plan_next,
+                        v.committed,
+                        v.driver.idm_t,
+                        v.driver.idm_s0,
+                        v.driver.dtype
+                    );
                 }
             }
         }
@@ -100,7 +132,13 @@ fn main() {
                     "veh {} {:?} lane {} conn {} len {:.1} s {:.2} lat {:.2} v {:.2} a {:.2} plan {:?} committed {:?} wait {:.1} stuck {:.1} lc {:?}",
                     v.id, v.class, v.lane, l.is_connector(), l.length, v.s, v.lat, v.v, v.a, v.plan_next, v.committed, v.wait_time, v.stuck_time, v.lc_from
                 );
-                println!("    route {:?} idx {} lane next {:?} -> links {:?}", v.route, v.route_idx, l.next, l.next.iter().map(|&c| g.sim.net.lanes[g.sim.net.lanes[c].to_lane.unwrap()].link).collect::<Vec<_>>());
+                println!(
+                    "    route {:?} idx {} lane next {:?} -> links {:?}",
+                    v.route,
+                    v.route_idx,
+                    l.next,
+                    l.next.iter().map(|&c| g.sim.net.lanes[g.sim.net.lanes[c].to_lane.unwrap()].link).collect::<Vec<_>>()
+                );
             }
         }
     }

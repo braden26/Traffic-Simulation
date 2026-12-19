@@ -16,9 +16,14 @@ pub type PedId = usize;
 pub enum PedState {
     Walking,
     /// At the kerb, waiting for permission to use the crossing.
-    Waiting { crossing: CrossingId, since: f64 },
+    Waiting {
+        crossing: CrossingId,
+        since: f64,
+    },
     /// On a crossing (committed).
-    Crossing { crossing: CrossingId },
+    Crossing {
+        crossing: CrossingId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,8 +118,8 @@ pub fn ttc_force(xi: Vec2, vi: Vec2, ri: f64, xj: Vec2, vj: Vec2, rj: f64, p: &P
     }
     let sd = disc.sqrt();
     let tau = (-b - sd) / a;
-    if !(tau > 1e-3) || tau > 4.0 * p.ttc_tau0 {
-        return if tau <= 1e-3 && tau >= 0.0 { x.normalized() * 10.0 } else { Vec2::ZERO };
+    if tau.is_nan() || tau <= 1e-3 || tau > 4.0 * p.ttc_tau0 {
+        return if (0.0..=1e-3).contains(&tau) { x.normalized() * 10.0 } else { Vec2::ZERO };
     }
     let m = p.ttc_power;
     let coef = -p.ttc_k * (-tau / p.ttc_tau0).exp() / (a * tau.powf(m)) * (m / tau + 1.0 / p.ttc_tau0);

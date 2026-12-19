@@ -156,7 +156,8 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
     for g in &net.signal_groups {
         for &c in &g.connectors {
             let from = net.lanes[c].from_lane.unwrap();
-            if let Some(h) = heads.iter_mut().find(|h| h.group == g.id && h.controls.iter().any(|&x| net.lanes[x].from_lane == Some(from))) {
+            if let Some(h) = heads.iter_mut().find(|h| h.group == g.id && h.controls.iter().any(|&x| net.lanes[x].from_lane == Some(from)))
+            {
                 h.controls.push(c);
                 continue;
             }
@@ -186,7 +187,16 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
         }
     }
     let rail_lines = sim.rail.lines.iter().map(|l| l.shape.iter().map(|p| [p.x, p.y]).collect()).collect();
-    NetworkSnapshot { left_hand_traffic: net.left_hand_traffic, lanes, crossings, walkways, signal_heads: heads, stops, conflicts, rail_lines }
+    NetworkSnapshot {
+        left_hand_traffic: net.left_hand_traffic,
+        lanes,
+        crossings,
+        walkways,
+        signal_heads: heads,
+        stops,
+        conflicts,
+        rail_lines,
+    }
 }
 
 /// Point at `back` metres behind the front of vehicle `v`, on its path: the

@@ -66,7 +66,8 @@ pub fn measure_saturation(seed: u64) -> (f64, f64) {
     let mut prev_on: Vec<usize> = Vec::new();
     for _ in 0..(1800.0 / 0.25) as usize {
         sim.step();
-        let on: Vec<usize> = sim.vehicles.iter().filter(|v| v.alive && (v.route_idx == 1 || v.lane == conn)).map(|v| v.agent_key as usize).collect();
+        let on: Vec<usize> =
+            sim.vehicles.iter().filter(|v| v.alive && (v.route_idx == 1 || v.lane == conn)).map(|v| v.agent_key as usize).collect();
         for id in &on {
             if !prev_on.contains(id) {
                 entries.push(sim.time);
@@ -99,7 +100,8 @@ pub fn measure_saturation(seed: u64) -> (f64, f64) {
 fn signal_grid_runs_without_collisions_or_gridlock() {
     let mut p = Params::default();
     p.junction.teleport_after = 0.0;
-    let mut g = scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
+    let mut g =
+        scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
     let entries = g.entries.clone();
     let exits = g.exits.clone();
     for (i, &e) in entries.iter().enumerate() {
@@ -170,7 +172,16 @@ fn assert_safe(sim: &traffic_sim::Simulation, what: &str) {
 #[test]
 fn multilane_max_pressure_grid_with_lane_changes() {
     let lanes = vec![LaneSpec::road(), LaneSpec::motor()];
-    let mut g = scenarios::grid(3, 3, 200.0, NodeControl::Signal, lanes, ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 }, Params::default(), 21);
+    let mut g = scenarios::grid(
+        3,
+        3,
+        200.0,
+        NodeControl::Signal,
+        lanes,
+        ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 },
+        Params::default(),
+        21,
+    );
     let entries = g.entries.clone();
     let exits = g.exits.clone();
     for (i, &e) in entries.iter().enumerate() {

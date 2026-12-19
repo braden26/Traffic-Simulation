@@ -602,12 +602,7 @@ impl Default for Params {
                 door_flow: 1.3,
                 operating_margin: 20.0,
             },
-            routing: RoutingParams {
-                ema_alpha: 0.1,
-                cost_noise: 0.1,
-                far_turn_penalty: 6.0,
-                reroute_probability: 0.05,
-            },
+            routing: RoutingParams { ema_alpha: 0.1, cost_noise: 0.1, far_turn_penalty: 6.0, reroute_probability: 0.05 },
             weather: WeatherParams { free_speed_factor: 1.0, time_gap_factor: 1.0, decel_factor: 1.0 },
         }
     }
@@ -676,6 +671,10 @@ mod tests {
     fn data_file_matches_defaults() {
         let text = include_str!("../data/params.json");
         let p = Params::from_json(text).expect("data/params.json parses");
-        assert_eq!(p, Params::default(), "data/params.json differs from Params::default(); regenerate it with `cargo run --bin dump_params`");
+        assert_eq!(
+            p,
+            Params::default(),
+            "data/params.json differs from Params::default(); regenerate it with `cargo run --bin dump_params`"
+        );
     }
 }

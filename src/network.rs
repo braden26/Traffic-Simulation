@@ -529,8 +529,7 @@ impl Network {
 
         // 2. Road ends per node, node radius, boundary flag.
         let road_ends: Vec<Vec<RoadEnd>> = (0..net.nodes.len()).map(|n| net.road_ends(n, &b.links)).collect();
-        let crossing_nodes: Vec<bool> =
-            (0..net.nodes.len()).map(|n| b.crossing_requests.iter().any(|&(cn, _)| cn == n)).collect();
+        let crossing_nodes: Vec<bool> = (0..net.nodes.len()).map(|n| b.crossing_requests.iter().any(|&(cn, _)| cn == n)).collect();
         for n in 0..net.nodes.len() {
             let ends = &road_ends[n];
             let boundary = ends.len() <= 1;
@@ -565,9 +564,7 @@ impl Network {
                 let full = reference.offset(kerb * off);
                 let len = full.length();
                 if len - r_from - r_to < 5.0 {
-                    return Err(BuildError(format!(
-                        "link {li}: too short ({len:.1} m) for junction radii {r_from:.1} + {r_to:.1} m"
-                    )));
+                    return Err(BuildError(format!("link {li}: too short ({len:.1} m) for junction radii {r_from:.1} + {r_to:.1} m")));
                 }
                 let geom = full.trimmed(r_from, len - r_to);
                 let id = net.lanes.len();
@@ -647,9 +644,8 @@ impl Network {
             let g = Polyline::new(vec![net.walk_nodes[a].pos, net.walk_nodes[c].pos]);
             net.add_walk_edge(a, c, g, w, None);
         }
-        let crossing_ctl: Vec<Option<CrossingControl>> = (0..net.nodes.len())
-            .map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c))
-            .collect();
+        let crossing_ctl: Vec<Option<CrossingControl>> =
+            (0..net.nodes.len()).map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c)).collect();
         net.build_sidewalks_and_crossings(&road_ends, &crossing_ctl, b.crossing_width);
 
         // 6. Conflicts.
@@ -760,10 +756,8 @@ impl Network {
                     continue;
                 }
                 for &cat in &categories {
-                    let ins: Vec<LaneId> =
-                        self.links[il].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
-                    let outs: Vec<LaneId> =
-                        self.links[ol].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
+                    let ins: Vec<LaneId> = self.links[il].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
+                    let outs: Vec<LaneId> = self.links[ol].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
                     if ins.is_empty() || outs.is_empty() {
                         continue;
                     }
@@ -946,7 +940,10 @@ impl Network {
                     continue;
                 };
                 // Left of dir at n is right of dir at the other node.
-                let pairs = [(corner_pts[n][k].0, corner_pts[other][k2].1, e.sidewalk_left), (corner_pts[n][k].1, corner_pts[other][k2].0, e.sidewalk_right)];
+                let pairs = [
+                    (corner_pts[n][k].0, corner_pts[other][k2].1, e.sidewalk_left),
+                    (corner_pts[n][k].1, corner_pts[other][k2].0, e.sidewalk_right),
+                ];
                 for (pa, pb, w) in pairs {
                     if let (Some(a), Some(b)) = (pa, pb) {
                         if a != b {
@@ -956,7 +953,9 @@ impl Network {
                             for l in [e.outbound, e.inbound].into_iter().flatten() {
                                 if self.links[l].sidewalk_edge.is_none() {
                                     let mid = self.links[l].reference.point_at(self.links[l].reference.length() / 2.0);
-                                    let (_, lat) = self.links[l].reference.project(self.walk_edges[eid].geom.point_at(self.walk_edges[eid].geom.length() / 2.0));
+                                    let (_, lat) = self.links[l]
+                                        .reference
+                                        .project(self.walk_edges[eid].geom.point_at(self.walk_edges[eid].geom.length() / 2.0));
                                     let _ = mid;
                                     if lat * self.kerb_sign() > 0.0 {
                                         self.links[l].sidewalk_edge = Some(eid);
@@ -1132,22 +1131,54 @@ impl Network {
                     let zb = merge_zone(&lb.geom, &la.geom, (la.width + lb.width) / 2.0);
                     new.push((
                         PathRef::Lane(a),
-                        Conflict { other: PathRef::Lane(b), my_begin: za, my_end: la.length, other_begin: zb, other_end: lb.length, i_yield: a_yields, kind: ConflictKind::Merge },
+                        Conflict {
+                            other: PathRef::Lane(b),
+                            my_begin: za,
+                            my_end: la.length,
+                            other_begin: zb,
+                            other_end: lb.length,
+                            i_yield: a_yields,
+                            kind: ConflictKind::Merge,
+                        },
                     ));
                     new.push((
                         PathRef::Lane(b),
-                        Conflict { other: PathRef::Lane(a), my_begin: zb, my_end: lb.length, other_begin: za, other_end: la.length, i_yield: !a_yields, kind: ConflictKind::Merge },
+                        Conflict {
+                            other: PathRef::Lane(a),
+                            my_begin: zb,
+                            my_end: lb.length,
+                            other_begin: za,
+                            other_end: la.length,
+                            i_yield: !a_yields,
+                            kind: ConflictKind::Merge,
+                        },
                     ));
                     continue;
                 }
                 if let Some((za, zb)) = crossing_zone(&la.geom, la.width, &lb.geom, lb.width) {
                     new.push((
                         PathRef::Lane(a),
-                        Conflict { other: PathRef::Lane(b), my_begin: za.0, my_end: za.1, other_begin: zb.0, other_end: zb.1, i_yield: a_yields, kind: ConflictKind::Cross },
+                        Conflict {
+                            other: PathRef::Lane(b),
+                            my_begin: za.0,
+                            my_end: za.1,
+                            other_begin: zb.0,
+                            other_end: zb.1,
+                            i_yield: a_yields,
+                            kind: ConflictKind::Cross,
+                        },
                     ));
                     new.push((
                         PathRef::Lane(b),
-                        Conflict { other: PathRef::Lane(a), my_begin: zb.0, my_end: zb.1, other_begin: za.0, other_end: za.1, i_yield: !a_yields, kind: ConflictKind::Cross },
+                        Conflict {
+                            other: PathRef::Lane(a),
+                            my_begin: zb.0,
+                            my_end: zb.1,
+                            other_begin: za.0,
+                            other_end: za.1,
+                            i_yield: !a_yields,
+                            kind: ConflictKind::Cross,
+                        },
                     ));
                 }
             }
@@ -1161,11 +1192,27 @@ impl Network {
                     let veh_yields = matches!(cr.control, CrossingControl::Zebra | CrossingControl::Signal);
                     new.push((
                         PathRef::Lane(c),
-                        Conflict { other: PathRef::Crossing(cid), my_begin: zl.0, my_end: zl.1, other_begin: zc.0, other_end: zc.1, i_yield: veh_yields, kind: ConflictKind::Cross },
+                        Conflict {
+                            other: PathRef::Crossing(cid),
+                            my_begin: zl.0,
+                            my_end: zl.1,
+                            other_begin: zc.0,
+                            other_end: zc.1,
+                            i_yield: veh_yields,
+                            kind: ConflictKind::Cross,
+                        },
                     ));
                     new.push((
                         PathRef::Crossing(cid),
-                        Conflict { other: PathRef::Lane(c), my_begin: zc.0, my_end: zc.1, other_begin: zl.0, other_end: zl.1, i_yield: !veh_yields, kind: ConflictKind::Cross },
+                        Conflict {
+                            other: PathRef::Lane(c),
+                            my_begin: zc.0,
+                            my_end: zc.1,
+                            other_begin: zl.0,
+                            other_end: zl.1,
+                            i_yield: !veh_yields,
+                            kind: ConflictKind::Cross,
+                        },
                     ));
                 }
             }
@@ -1204,7 +1251,8 @@ impl Network {
                 if let PathRef::Lane(o) = k.other {
                     if k.i_yield {
                         let ol = self.lanes[self.lanes[o].from_lane.unwrap()].link.unwrap();
-                        major_lanes = major_lanes.max(self.links[ol].lanes.iter().filter(|&&l| self.lanes[l].modes & modes::MOTOR != 0).count());
+                        major_lanes =
+                            major_lanes.max(self.links[ol].lanes.iter().filter(|&&l| self.lanes[l].modes & modes::MOTOR != 0).count());
                     }
                 }
             }

@@ -66,10 +66,7 @@ pub struct ViewBridge {
 impl ViewBridge {
     pub fn new(sim: &Simulation) -> Self {
         let ns = snapshot::network_snapshot(sim);
-        let mut net = v::NetworkView {
-            left_hand_traffic: ns.left_hand_traffic,
-            ..Default::default()
-        };
+        let mut net = v::NetworkView { left_hand_traffic: ns.left_hand_traffic, ..Default::default() };
         for l in &ns.lanes {
             net.lanes.push(v::LaneView {
                 id: l.id as u32,
@@ -146,12 +143,7 @@ impl ViewBridge {
         }
         for s in &ns.stops {
             let kind = if ns.lanes[s.lane].modes == modes::TRAM { v::StopKind::Tram } else { v::StopKind::Bus };
-            net.stops.push(v::StopView {
-                id: s.id as u32,
-                kind,
-                position: s.pos,
-                name: Some(s.name.clone()),
-            });
+            net.stops.push(v::StopView { id: s.id as u32, kind, position: s.pos, name: Some(s.name.clone()) });
         }
         for (i, c) in ns.conflicts.iter().enumerate() {
             net.conflicts.push(v::ConflictView { id: i as u32, position: c.pos });
@@ -201,10 +193,7 @@ impl ViewBridge {
         out.signals.clear();
         for (i, &(g, ped)) in self.signal_groups.iter().enumerate() {
             if let Some(&a) = fs.signals.get(g) {
-                out.signals.push(v::SignalStateView {
-                    id: i as u32,
-                    state: if ped { ped_state(a) } else { vehicle_state(a) },
-                });
+                out.signals.push(v::SignalStateView { id: i as u32, state: if ped { ped_state(a) } else { vehicle_state(a) } });
             }
         }
     }

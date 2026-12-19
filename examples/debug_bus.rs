@@ -18,8 +18,18 @@ fn main() {
     let s1 = sim.add_stop("A", sim.net.links[l1].lanes[0], 300.0, false);
     let s2 = sim.add_stop("B", sim.net.links[l2].lanes[0], 300.0, true);
     let line = sim.add_line(Line {
-        id: 0, name: "10".into(), class: VehicleClass::Bus, route: vec![l1, l2], stops: vec![s1, s2],
-        fare: Fare::SmartCard, board_streams: 1, alight_streams: 1, capacity: 80, seats: 30, alight_share: 0.3, signal_priority: false,
+        id: 0,
+        name: "10".into(),
+        class: VehicleClass::Bus,
+        route: vec![l1, l2],
+        stops: vec![s1, s2],
+        fare: Fare::SmartCard,
+        board_streams: 1,
+        alight_streams: 1,
+        capacity: 80,
+        seats: 30,
+        alight_share: 0.3,
+        signal_priority: false,
     });
     sim.set_stop_demand(s1, line, 120.0);
     sim.set_stop_demand(s2, line, 60.0);
@@ -31,7 +41,18 @@ fn main() {
         if (sim.time * 4.0) as i64 % 20 == 0 {
             for v in sim.vehicles.iter().filter(|v| v.alive && v.transit.is_some()) {
                 let t = v.transit.as_ref().unwrap();
-                println!("t={} bus {} lane {} s {:.1} v {:.2} next_stop {} dwell {:?} load {} waiting {:?}", sim.time, v.id, v.lane, v.s, v.v, t.next_stop, t.dwell.as_ref().map(|d| d.phase), t.load, sim.stops.iter().map(|s| s.waiting_for(line)).collect::<Vec<_>>());
+                println!(
+                    "t={} bus {} lane {} s {:.1} v {:.2} next_stop {} dwell {:?} load {} waiting {:?}",
+                    sim.time,
+                    v.id,
+                    v.lane,
+                    v.s,
+                    v.v,
+                    t.next_stop,
+                    t.dwell.as_ref().map(|d| d.phase),
+                    t.load,
+                    sim.stops.iter().map(|s| s.waiting_for(line)).collect::<Vec<_>>()
+                );
             }
         }
     }

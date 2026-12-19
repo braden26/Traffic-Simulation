@@ -18,7 +18,10 @@ values not re-read, [D] are design choices.
 | `car_following` | IIDM + ACC/CAH blend (coolness 0.99), ballistic update with stop-in-step rule. |
 | `lane_change` | MOBIL safety and incentive (symmetric and keep-side forms). |
 | `vehicle` | Vehicle classes, driver sampling (driver types), vehicle state. |
-| `sim` | `Simulation`: step loop, occupancy index, plans, accelerations, lane changes, lateral motion, integration, transit dwell, safety checks. |
+| `sim` | `Simulation`: step loop, demand and spawning, occupancy index, plans, accelerations, integration, rerouting. |
+| `lane_sim` | Lane changes (MOBIL, mandatory changes, courtesy) and lateral motion of micro-vehicles. |
+| `transit_sim` | Dwell process at stops (doors, alighting and boarding flows, bus bays). |
+| `safety` | Safety counters: 1D body overlaps and simultaneous use of conflict areas. |
 | `junction` | Junction permissions ("commit" system), gap acceptance, signal and stop rules, crossing checks. |
 | `signals` | Signal controllers: fixed time, actuated, max pressure; ITE yellow, Webster, automatic plans. |
 | `ped_sim`, `pedestrian` | Pedestrians on the walk graph: time-to-collision forces, density speed, crossing decisions. |

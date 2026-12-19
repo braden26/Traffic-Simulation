@@ -20,7 +20,16 @@ pub struct Grid {
     pub walk_nodes: Vec<usize>,
 }
 
-pub fn grid(nx: usize, ny: usize, block: f64, control: NodeControl, lanes: Vec<LaneSpec>, signal_mode: ControlMode, params: Params, seed: u64) -> Grid {
+pub fn grid(
+    nx: usize,
+    ny: usize,
+    block: f64,
+    control: NodeControl,
+    lanes: Vec<LaneSpec>,
+    signal_mode: ControlMode,
+    params: Params,
+    seed: u64,
+) -> Grid {
     let mut b = NetworkBuilder::new();
     let mut nodes = vec![vec![0; ny]; nx];
     for (i, col) in nodes.iter_mut().enumerate() {
@@ -131,10 +140,12 @@ pub fn ring(length: f64, params: Params, seed: u64) -> (Simulation, [LinkId; 2])
     let n0 = b.add_node(Vec2::new(r, 0.0), NodeControl::Priority);
     let n1 = b.add_node(Vec2::new(-r, 0.0), NodeControl::Priority);
     let arc = |a0: f64, a1: f64| -> Vec<Vec2> {
-        (1..48).map(|k| {
-            let t = a0 + (a1 - a0) * k as f64 / 48.0;
-            Vec2::new(r * t.cos(), r * t.sin())
-        }).collect()
+        (1..48)
+            .map(|k| {
+                let t = a0 + (a1 - a0) * k as f64 / 48.0;
+                Vec2::new(r * t.cos(), r * t.sin())
+            })
+            .collect()
     };
     let mut s0 = LinkSpec::new(n0, n1, vec![LaneSpec::motor().with_speed(120.0 / 3.6)]);
     s0.shape = arc(0.0, std::f64::consts::PI);

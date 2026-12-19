@@ -17,7 +17,8 @@ fn main() -> io::Result<()> {
     let seconds: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(600.0);
     let interval: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.5);
     let p = Params::default();
-    let mut g = scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
+    let mut g =
+        scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
     let entries = g.entries.clone();
     let exits = g.exits.clone();
     for (i, &e) in entries.iter().enumerate() {
@@ -34,7 +35,7 @@ fn main() -> io::Result<()> {
     let mut w = RecordingWriter::new(out, bridge.network())?;
     let mut k = 0u64;
     while g.sim.time < seconds {
-        if k % every == 0 {
+        if k.is_multiple_of(every) {
             w.write_frame(&bridge.frame(&g.sim))?;
         }
         g.sim.step();

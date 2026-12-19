@@ -32,9 +32,15 @@ fn scan(g: &mut Grid, seconds: f64, what: &str) {
                 let mut msg = format!("t={:.2}", g.sim.time);
                 for id in [a, b] {
                     let x = f.agents.iter().find(|x| x.id == id).unwrap();
-                    msg += &format!(" | {:?} {id} ({:.2},{:.2}) h {:.2} v {:.2} lane {:?} s {:?} off {:?}", x.kind, x.x, x.y, x.heading, x.speed, x.lane, x.s, x.offset);
+                    msg += &format!(
+                        " | {:?} {id} ({:.2},{:.2}) h {:.2} v {:.2} lane {:?} s {:?} off {:?}",
+                        x.kind, x.x, x.y, x.heading, x.speed, x.lane, x.s, x.offset
+                    );
                     if let Some(v) = g.sim.vehicles.iter().find(|v| v.alive && v.agent_key == id) {
-                        msg += &format!(" len {:.2} w {:.2} tail {:?} lc {:?} committed {:?}", v.driver.length, v.driver.width, v.tail, v.lc_from, v.committed);
+                        msg += &format!(
+                            " len {:.2} w {:.2} tail {:?} lc {:?} committed {:?}",
+                            v.driver.length, v.driver.width, v.tail, v.lc_from, v.committed
+                        );
                     }
                 }
                 faults.push(msg);
@@ -47,7 +53,16 @@ fn scan(g: &mut Grid, seconds: f64, what: &str) {
 #[test]
 fn signal_grid_with_bikes_and_pedestrians_has_no_footprint_overlap() {
     let seconds = 900.0;
-    let mut g = scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, Params::default(), 7);
+    let mut g = scenarios::grid(
+        3,
+        3,
+        150.0,
+        NodeControl::Signal,
+        vec![LaneSpec::road()],
+        ControlMode::Actuated { passage_time: 3.0 },
+        Params::default(),
+        7,
+    );
     let entries = g.entries.clone();
     let exits = g.exits.clone();
     for (i, &e) in entries.iter().enumerate() {
@@ -85,7 +100,16 @@ fn zebra_grid_both_handedness_has_no_footprint_overlap() {
 #[test]
 fn multilane_grid_with_trucks_has_no_footprint_overlap() {
     let lanes = vec![LaneSpec::road(), LaneSpec::motor()];
-    let mut g = scenarios::grid(3, 3, 200.0, NodeControl::Signal, lanes, ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 }, Params::default(), 21);
+    let mut g = scenarios::grid(
+        3,
+        3,
+        200.0,
+        NodeControl::Signal,
+        lanes,
+        ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 },
+        Params::default(),
+        21,
+    );
     let entries = g.entries.clone();
     let exits = g.exits.clone();
     for (i, &e) in entries.iter().enumerate() {

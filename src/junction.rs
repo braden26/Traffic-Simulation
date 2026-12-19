@@ -145,9 +145,6 @@ impl Simulation {
                 v.wait_time = 0.0;
             }
         }
-        for n in 0..self.net.nodes.len() {
-            self.token[n] = None;
-        }
         let mut best: Vec<Option<(f64, VehicleId)>> = vec![None; self.net.nodes.len()];
         for id in 0..self.vehicles.len() {
             let v = &self.vehicles[id];
@@ -163,15 +160,11 @@ impl Simulation {
                     continue;
                 }
             }
-            if best[node].map_or(true, |(w, _)| v.wait_time > w) {
+            if best[node].is_none_or(|(w, _)| v.wait_time > w) {
                 best[node] = Some((v.wait_time, id));
             }
         }
-        for n in 0..best.len() {
-            if let Some((_, id)) = best[n] {
-                self.token[n] = Some(id);
-            }
-        }
+        self.token = best.iter().map(|b| b.map(|(_, id)| id)).collect();
 
         for id in 0..self.vehicles.len() {
             if !self.vehicles[id].alive {
@@ -199,9 +192,9 @@ impl Simulation {
             // Only the front vehicle of a queue decides: a vehicle behind an
             // uncommitted leader cannot enter first, and a commit with a free
             // arrival estimate would block foes with a false window.
-            let behind_uncommitted = self.occ[v.lane].iter().any(|o| {
-                o.main && o.veh != id && o.pos > v.s && self.vehicles[o.veh].committed.is_none() && self.lat_overlap(v, v.lat, o)
-            });
+            let behind_uncommitted = self.occ[v.lane]
+                .iter()
+                .any(|o| o.main && o.veh != id && o.pos > v.s && self.vehicles[o.veh].committed.is_none() && self.lat_overlap(v, v.lat, o));
             if behind_uncommitted {
                 if v.committed.is_some() && d > 0.0 {
                     self.vehicles[id].committed = None;
@@ -239,7 +232,7 @@ impl Simulation {
                 let v = &self.vehicles[id];
                 let need = if d > 0.05 { v.v * v.v / (2.0 * d) } else { f64::INFINITY };
                 if v.v > 0.5 && need > v.driver.max_decel {
-                    if self.net.lanes[c].signal_group.map_or(false, |g| self.signals.aspect(g).is_red()) {
+                    if self.net.lanes[c].signal_group.is_some_and(|g| self.signals.aspect(g).is_red()) {
                         self.stats.red_runs += 1;
                     }
                     self.vehicles[id].committed = Some(c);
@@ -328,7 +321,12 @@ impl Simulation {
                 }
                 for u in self.users_of_connector(other) {
                     let w = &self.vehicles[u];
-                    if w.committed.is_none() && w.lane != other && self.dist_to_connector(u, other).map_or(false, |d| d > 0.0) && w.stopped_at_line && (w.stop_time < my_t || (w.stop_time == my_t && u < id)) {
+                    if w.committed.is_none()
+                        && w.lane != other
+                        && self.dist_to_connector(u, other).is_some_and(|d| d > 0.0)
+                        && w.stopped_at_line
+                        && (w.stop_time < my_t || (w.stop_time == my_t && u < id))
+                    {
                         return false;
                     }
                 }
@@ -378,7 +376,7 @@ impl Simulation {
                         }
                         let w = &self.vehicles[u];
                         let Some(win) = self.vehicle_window(u, o, k.other_begin, k.other_end, true) else { continue };
-                        let committed = w.committed == Some(o) || self.dist_to_connector(u, o).map_or(false, |d| d <= 0.0);
+                        let committed = w.committed == Some(o) || self.dist_to_connector(u, o).is_some_and(|d| d <= 0.0);
                         if committed {
                             if win.overlaps(&mine, h) {
                                 return false;
@@ -438,7 +436,7 @@ impl Simulation {
     fn crossing_clear_for_vehicle(&self, id: VehicleId, x: usize, b: f64, e: f64, mine: &Window, veh_yields: bool) -> bool {
         let h = self.params.junction.conflict_headway;
         let cr = &self.net.crossings[x];
-        let walk_green = cr.signal_group.map_or(false, |g| self.signals.aspect(g) == Aspect::Green);
+        let walk_green = cr.signal_group.is_some_and(|g| self.signals.aspect(g) == Aspect::Green);
         for po in &self.crossing_occ[x] {
             if po.on || po.committed {
                 if let Some(w) = ped_window(po, b, e, cr.length) {
@@ -474,7 +472,12 @@ impl Simulation {
 /// at an unsignalised crossing (pass 7 Section 2.2):
 /// logit = logit(base at ref speed) + design terms + coef * (v - v_ref).
 /// The base is the zebra value (legal priority, stripes) or the courtesy value.
-pub fn driver_yield_probability(pp: &crate::params::PedestrianParams, control: CrossingControl, design: crate::network::CrossingDesign, v: f64) -> f64 {
+pub fn driver_yield_probability(
+    pp: &crate::params::PedestrianParams,
+    control: CrossingControl,
+    design: crate::network::CrossingDesign,
+    v: f64,
+) -> f64 {
     let base = match control {
         CrossingControl::Zebra => pp.driver_yield_at_ref,
         _ => pp.courtesy_yield_at_ref,

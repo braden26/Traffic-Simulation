@@ -46,9 +46,14 @@ pub struct Phase {
 pub enum ControlMode {
     FixedTime,
     /// Gap-out / max-out actuated control.
-    Actuated { passage_time: f64 },
+    Actuated {
+        passage_time: f64,
+    },
     /// Max-pressure (Varaiya 2013), evaluated every `decision_interval` after min green.
-    MaxPressure { decision_interval: f64, threshold: f64 },
+    MaxPressure {
+        decision_interval: f64,
+        threshold: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,11 +136,7 @@ impl Controller {
     }
 
     fn pressure(&self, phase: usize, d: &[GroupDemand]) -> f64 {
-        self.phases[phase]
-            .groups
-            .iter()
-            .map(|&g| d[g].pressure + if d[g].transit { 20.0 } else { 0.0 })
-            .sum()
+        self.phases[phase].groups.iter().map(|&g| d[g].pressure + if d[g].transit { 20.0 } else { 0.0 }).sum()
     }
 
     /// Decide whether the green stage ends now and which phase follows.
@@ -187,7 +188,7 @@ impl Controller {
                         continue;
                     }
                     let pr = self.pressure(p, d);
-                    if best.map_or(true, |(_, b)| pr > b) {
+                    if best.is_none_or(|(_, b)| pr > b) {
                         best = Some((p, pr));
                     }
                 }
@@ -348,12 +349,8 @@ pub fn auto_plan(net: &mut Network, node: NodeId, mode: ControlMode, p: &Params)
     let mut max_speed: f64 = 5.0;
     let mut max_width: f64 = 0.0;
     for &l in &in_links {
-        let conns: Vec<usize> = net.nodes[node]
-            .connectors
-            .iter()
-            .copied()
-            .filter(|&c| net.lanes[net.lanes[c].from_lane.unwrap()].link == Some(l))
-            .collect();
+        let conns: Vec<usize> =
+            net.nodes[node].connectors.iter().copied().filter(|&c| net.lanes[net.lanes[c].from_lane.unwrap()].link == Some(l)).collect();
         if conns.is_empty() {
             continue;
         }

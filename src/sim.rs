@@ -12,9 +12,13 @@
 //! 8. lateral movement, ballistic integration, lane transitions
 //! 9. transit dwell, spawning, rail
 //! 10. safety check (overlap counter)
+//!
+//! Parts of the step live in their own files as further `impl Simulation`
+//! blocks: `junction.rs` (permissions), `lane_sim.rs` (lane changes and
+//! lateral motion), `ped_sim.rs` (pedestrians, signal detection),
+//! `transit_sim.rs` (dwell) and `safety.rs` (counters).
 
 use crate::car_following::{acc as acc_model, ballistic, iidm_free, Idm};
-use crate::lane_change::{mobil_incentive, mobil_safe, MobilDecision, MobilInput, MobilRule};
 use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, Network, PathRef};
 use crate::params::Params;
 use crate::pedestrian::{Ped, PedId};
@@ -23,7 +27,7 @@ use crate::rng::{hash_words, keyed_u01, stream, SplitMix64};
 use crate::routing::{route, TravelTimes};
 use crate::signals::{Aspect, Controller, GroupDemand, Signals};
 use crate::transit::{Line, LineId, Stop, StopId};
-use crate::vehicle::{Driver, DriverType, TransitState, Vehicle, VehicleClass, VehicleId};
+use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -139,7 +143,7 @@ pub struct Simulation {
     pub(crate) ped_flows: Vec<(usize, usize, f64, f64, f64)>,
     pub stats: Stats,
     pub(crate) accel: Vec<f64>,
-    courtesy: Vec<(LaneId, VehicleId)>,
+    pub(crate) courtesy: Vec<(LaneId, VehicleId)>,
     pub(crate) token: Vec<Option<VehicleId>>,
     pub rail: RailSystem,
     pub(crate) group_demand: Vec<GroupDemand>,
@@ -413,7 +417,7 @@ impl Simulation {
             let v = v_des.min(v_safe).min(if gap < 3.0 * v_des { lead_v } else { f64::INFINITY }).max(0.0);
             let cost = self.lane_cost_for(req.class, &req.route, 0, lane, req.line, 0).0;
             let score = cost * 1000 - (gap.min(500.0) as i32);
-            if best.map_or(true, |(s, _, _)| score < s) {
+            if best.is_none_or(|(s, _, _)| score < s) {
                 best = Some((score, lane, v));
             }
         }
@@ -485,7 +489,7 @@ impl Simulation {
 
     fn push_occ(&mut self, id: VehicleId) {
         let v = &self.vehicles[id];
-        if v.transit.as_ref().map_or(false, |t| t.in_bay) {
+        if v.transit.as_ref().is_some_and(|t| t.in_bay) {
             return;
         }
         let base = Occ {
@@ -581,7 +585,15 @@ impl Simulation {
 
     /// Lane-change cost on link `route[k]` from `lane`: (number of changes,
     /// direction +1 = towards centre, -1 = towards kerb, 0 = none).
-    pub(crate) fn lane_cost_for(&self, class: VehicleClass, route: &[LinkId], k: usize, lane: LaneId, line: Option<LineId>, next_stop: usize) -> (i32, i32) {
+    pub(crate) fn lane_cost_for(
+        &self,
+        class: VehicleClass,
+        route: &[LinkId],
+        k: usize,
+        lane: LaneId,
+        line: Option<LineId>,
+        next_stop: usize,
+    ) -> (i32, i32) {
         let link = route[k];
         let m = class.mask();
         let lanes = &self.net.links[link].lanes;
@@ -662,7 +674,7 @@ impl Simulation {
             }
             let cost = self.lane_cost_for(v.class, &v.route, k + 1, to, line, ns).0;
             let load = self.occ[to].len();
-            if best.map_or(true, |(bc, bl, bid)| (cost, load, c) < (bc, bl, bid)) {
+            if best.is_none_or(|(bc, bl, bid)| (cost, load, c) < (bc, bl, bid)) {
                 best = Some((cost, load, c));
             }
         }
@@ -680,11 +692,9 @@ impl Simulation {
                 continue;
             }
             let mut pn = self.next_on_route(id, v.lane, v.route_idx);
-            if pn.is_none() && self.is_stranded(id) {
-                if self.reroute_from_lane(id) {
-                    self.stats.stranded_reroutes += 1;
-                    pn = self.next_on_route(id, self.vehicles[id].lane, self.vehicles[id].route_idx);
-                }
+            if pn.is_none() && self.is_stranded(id) && self.reroute_from_lane(id) {
+                self.stats.stranded_reroutes += 1;
+                pn = self.next_on_route(id, self.vehicles[id].lane, self.vehicles[id].route_idx);
             }
             self.vehicles[id].plan_next = pn;
         }
@@ -736,7 +746,7 @@ impl Simulation {
                 *acc = a;
             }
         };
-        let in_dwell = v.transit.as_ref().map_or(false, |t| t.dwell.is_some());
+        let in_dwell = v.transit.as_ref().is_some_and(|t| t.dwell.is_some());
         if in_dwell {
             return (-p.b_max, f64::INFINITY);
         }
@@ -945,305 +955,6 @@ impl Simulation {
     }
 
     // ------------------------------------------------------------------
-    // Lane changes (MOBIL + mandatory changes)
-    // ------------------------------------------------------------------
-
-    /// Nearest follower in `lane` behind position `pos` that overlaps laterally with
-    /// a vehicle of the given width at `lat`.
-    fn follower_in(&self, lane: LaneId, pos: f64, me: &Vehicle, lat: f64) -> Option<Occ> {
-        self.occ[lane].iter().find(|o| o.veh != me.id && o.pos <= pos && self.lat_overlap(me, lat, o)).copied()
-    }
-
-    /// Nearest follower that will be behind position `pos` of `lane`: in the
-    /// lane itself, or upstream on a connector into it, or on the connector's
-    /// from-lane with that connector as its plan. Returns the occupancy entry
-    /// with `pos` given in `lane`'s coordinates (negative upstream).
-    fn follower_with_upstream(&self, lane: LaneId, pos: f64, me: &Vehicle, lat: f64) -> Option<Occ> {
-        if let Some(o) = self.follower_in(lane, pos, me, lat) {
-            return Some(o);
-        }
-        let mut best: Option<Occ> = None;
-        let consider = |o: &Occ, offset: f64, best: &mut Option<Occ>| {
-            let e = Occ { pos: o.pos - offset, ..*o };
-            if best.map_or(true, |b| e.pos > b.pos) {
-                *best = Some(e);
-            }
-        };
-        for &c in &self.net.lanes[lane].prev {
-            let cl = self.net.lanes[c].length;
-            if let Some(o) = self.occ[c].iter().find(|o| o.main && o.veh != me.id && self.lat_overlap(me, lat, o)) {
-                consider(o, cl, &mut best);
-                continue;
-            }
-            if !self.net.lanes[c].is_connector() {
-                continue;
-            }
-            let Some(from) = self.net.lanes[c].from_lane else { continue };
-            let fl = self.net.lanes[from].length;
-            if let Some(o) = self.occ[from].iter().find(|o| o.main && o.veh != me.id && self.vehicles[o.veh].plan_next == Some(c) && self.lat_overlap(me, lat, o)) {
-                consider(o, cl + fl, &mut best);
-            }
-        }
-        best
-    }
-
-    fn lane_changes(&mut self) -> bool {
-        let mp = self.params.mobil.clone();
-        let mut changes: Vec<(VehicleId, LaneId, f64)> = Vec::new();
-        // Claimed intervals in target lanes this step: (lane, rear, front).
-        let mut claims: Vec<(LaneId, f64, f64)> = Vec::new();
-        let mut courtesy = Vec::new();
-        for id in 0..self.vehicles.len() {
-            let v = &self.vehicles[id];
-            if !v.alive || !v.class.can_change_lane() || v.lc_from.is_some() || v.committed.is_some() {
-                continue;
-            }
-            if v.transit.as_ref().map_or(false, |t| t.dwell.is_some()) {
-                continue;
-            }
-            let l = &self.net.lanes[v.lane];
-            if l.is_connector() || v.rear() < 0.0 || self.time - v.last_lc_time < mp.cooldown {
-                continue;
-            }
-            let remaining = l.length - v.s;
-            let (cur_cost, cur_dir) = self.lane_cost(id, v.lane);
-            let a_self = self.accel[id];
-            let old_follower = self.follower_in(v.lane, v.s, v, v.lat);
-            let mut best: Option<(f64, LaneId)> = None;
-            for (nb, side) in [(l.inner, 1.0), (l.outer, -1.0)] {
-                let Some(n) = nb else { continue };
-                let nl = &self.net.lanes[n];
-                if !nl.allows(v.class.mask()) {
-                    continue;
-                }
-                let (n_cost, _) = self.lane_cost(id, n);
-                let mandatory = cur_cost > 0 && n_cost < cur_cost && (side as i32) == cur_dir;
-                if n_cost > cur_cost && remaining < mp.mandatory_horizon * (n_cost as f64 + 1.0) {
-                    continue;
-                }
-                // A transit vehicle does not leave the lane of its next stop.
-                if n_cost > cur_cost && v.transit.is_some() {
-                    continue;
-                }
-                if !mandatory && remaining < 20.0 {
-                    continue;
-                }
-                let scale = nl.length / l.length;
-                let pos_n = v.s * scale;
-                let lat_n = if v.class.is_micro() { self.kerb_lat(n, v.driver.width) } else { 0.0 };
-                // Body must fit: no lateral+longitudinal overlap in the target lane.
-                let blocked = self.occ[n].iter().any(|o| {
-                    o.veh != id && o.pos > pos_n - v.driver.length - 0.5 && o.pos - o.len < pos_n + 0.5 && self.lat_overlap(v, lat_n, o)
-                });
-                if blocked || claims.iter().any(|&(cl, r, f)| cl == n && r < pos_n + 2.0 && f > pos_n - v.driver.length - 2.0) {
-                    if mandatory {
-                        courtesy.push((n, id));
-                    }
-                    continue;
-                }
-                let (a_new, _) = self.path_accel(id, n, pos_n, lat_n);
-                let nf = self.follower_with_upstream(n, pos_n, v, lat_n);
-                let (a_nf, a_nf_new) = match nf {
-                    Some(o) => {
-                        let f = &self.vehicles[o.veh];
-                        let p = f.driver.idm();
-                        let v0 = f.driver.desired_speed(nl.speed_limit);
-                        let gap = pos_n - v.driver.length - o.pos;
-                        let an = acc_model(&p, f.v, v0, gap, v.v, a_self);
-                        (self.accel[o.veh], an.min(self.accel[o.veh]))
-                    }
-                    None => (0.0, 0.0),
-                };
-                let (a_of, a_of_new) = match old_follower {
-                    Some(o) => {
-                        let f = &self.vehicles[o.veh];
-                        let p = f.driver.idm();
-                        let v0 = f.driver.desired_speed(l.speed_limit);
-                        // Without me, the old follower follows my leader (if any).
-                        let lead = self.occ[v.lane].iter().rev().find(|x| x.veh != id && x.pos > v.s && self.lat_overlap(f, o.lat, x));
-                        let an = match lead {
-                            Some(x) => acc_model(&p, f.v, v0, x.pos - x.len - o.pos, x.v, x.a),
-                            None => iidm_free(&p, f.v, v0),
-                        };
-                        (self.accel[o.veh], an)
-                    }
-                    None => (0.0, 0.0),
-                };
-                let input = MobilInput {
-                    a_self,
-                    a_self_new: a_new,
-                    a_old_follower: a_of,
-                    a_old_follower_new: a_of_new,
-                    a_new_follower: a_nf,
-                    a_new_follower_new: a_nf_new,
-                };
-                // Route bias [D]: a lane that needs more changes later is less attractive.
-                let mut bias = 0.0;
-                if n_cost > cur_cost {
-                    bias -= 0.5 * (n_cost - cur_cost) as f64;
-                }
-                let rule = match (mp.keep_side_law, side < 0.0) {
-                    (false, _) => MobilRule::Symmetric,
-                    (true, true) => MobilRule::ToKerb { a_bias: mp.a_bias },
-                    (true, false) => MobilRule::ToCentre { a_bias: mp.a_bias },
-                };
-                let b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
-                let dec = MobilDecision { politeness: v.driver.politeness, b_safe: b_safe * self.params.weather.decel_factor, a_thr: mp.a_thr, bias, rule };
-                if !mobil_safe(&input, &dec) {
-                    if mandatory {
-                        courtesy.push((n, id));
-                    }
-                    continue;
-                }
-                let score = if mandatory {
-                    // Urgency grows near the lane end.
-                    100.0 + 1000.0 / remaining.max(1.0)
-                } else {
-                    mobil_incentive(&input, &dec)
-                };
-                if score > 0.0 && best.map_or(true, |(s, _)| score > s) {
-                    best = Some((score, n));
-                }
-            }
-            if let Some((_, n)) = best {
-                let scale = self.net.lanes[n].length / l.length;
-                let pos_n = v.s * scale;
-                claims.push((n, pos_n - v.driver.length, pos_n));
-                changes.push((id, n, pos_n));
-            }
-        }
-        self.courtesy = courtesy;
-        let any = !changes.is_empty();
-        for (id, n, pos_n) in changes {
-            let old = self.vehicles[id].lane;
-            let side = if self.net.lanes[old].inner == Some(n) { 1.0 } else { -1.0 };
-            let spacing = self.net.lane_spacing(old, n);
-            let v = &mut self.vehicles[id];
-            v.lc_from = Some(old);
-            v.lc_side = side;
-            v.lane = n;
-            v.s = pos_n;
-            v.lat -= side * spacing;
-            v.last_lc_time = self.time;
-            v.tail = [None, None];
-            self.stats.lane_changes += 1;
-            let pn = self.next_on_route(id, n, self.vehicles[id].route_idx);
-            self.vehicles[id].plan_next = pn;
-        }
-        any
-    }
-
-    // ------------------------------------------------------------------
-    // Lateral motion
-    // ------------------------------------------------------------------
-
-    fn lateral_update(&mut self, dt: f64) {
-        for id in 0..self.vehicles.len() {
-            if !self.vehicles[id].alive {
-                continue;
-            }
-            let v = &self.vehicles[id];
-            let lane = v.lane;
-            let micro = v.class.is_micro();
-            let target = if micro { self.micro_lat_target(id) } else { 0.0 };
-            let rate = if let Some(from) = v.lc_from {
-                self.net.lane_spacing(from, lane) / v.driver.lc_duration.max(0.5)
-            } else if micro {
-                self.params.cyclist.lateral_speed
-            } else {
-                1.0
-            };
-            let dl = target - v.lat;
-            let step = rate * dt;
-            let new_lat = if dl.abs() <= step { target } else { v.lat + step * dl.signum() };
-            // Micro-vehicles never move sideways into another road user.
-            if micro && v.lc_from.is_none() && !self.lat_free(id, new_lat) {
-                continue;
-            }
-            let v = &mut self.vehicles[id];
-            v.lat = new_lat;
-            if v.lc_from.is_some() && (v.lat - target).abs() < 0.05 {
-                v.lc_from = None;
-            }
-        }
-    }
-
-    /// In-lane lateral target of a bicycle or e-scooter: keep to the kerb,
-    /// move out to pass a slower rider when the lane is wide enough.
-    fn micro_lat_target(&self, id: VehicleId) -> f64 {
-        let v = &self.vehicles[id];
-        let l = &self.net.lanes[v.lane];
-        let kerb = self.kerb_lat(v.lane, v.driver.width);
-        if v.lc_from.is_some() || l.is_connector() {
-            // No passing inside junctions or during a lane change: go to the kerb
-            // position when that does not cut into someone alongside.
-            return if self.lat_free(id, kerb) { kerb } else { v.lat };
-        }
-        let max_lat = l.width / 2.0 - v.driver.width / 2.0 - 0.1;
-        let (a_kerb, _) = self.path_accel(id, v.lane, v.s, kerb);
-        let mut best = (a_kerb + 0.15, kerb); // small preference for the kerb position
-        // Candidate: pass the nearest slower leader.
-        let leader = self.occ[v.lane].iter().rev().find(|o| o.veh != id && o.pos > v.s && self.lat_overlap(v, kerb, o));
-        let mut cands = vec![v.lat];
-        if let Some(o) = leader {
-            let pass = o.lat + (o.width + v.driver.width) / 2.0 + self.params.cyclist.bike_bike_clearance + 0.05;
-            if pass <= max_lat {
-                cands.push(pass);
-            }
-        }
-        for c in cands {
-            if (c - kerb).abs() < 1e-6 || c > max_lat + 1e-9 {
-                continue;
-            }
-            if !self.lat_free(id, c) {
-                continue;
-            }
-            let (a, _) = self.path_accel(id, v.lane, v.s, c);
-            if a > best.0 + 0.2 {
-                best = (a, c);
-            }
-        }
-        // Moving back to the kerb must not cut into someone alongside.
-        if (best.1 - kerb).abs() < 1e-6 && !self.lat_free(id, kerb) {
-            return v.lat;
-        }
-        best.1
-    }
-
-    /// True if no road user overlaps the swept area when moving to `lat`.
-    fn lat_free(&self, id: VehicleId, lat: f64) -> bool {
-        let v = &self.vehicles[id];
-        let lo = v.lat.min(lat);
-        let hi = v.lat.max(lat);
-        // The body is on the current lane and may extend back over tail lanes.
-        let mut lanes = vec![(v.lane, v.s)];
-        let mut offset = 0.0;
-        for t in v.tail.iter().flatten() {
-            if v.s - v.driver.length + offset >= 0.0 {
-                break;
-            }
-            offset += self.net.lanes[*t].length;
-            lanes.push((*t, v.s + offset));
-        }
-        for (lane, front) in lanes {
-            let blocked = self.occ[lane].iter().any(|o| {
-                if o.veh == id || !(o.pos > front - v.driver.length - 1.0 && o.pos - o.len < front + 1.0) {
-                    return false;
-                }
-                let half = (o.width + v.driver.width) / 2.0 + 0.2;
-                let touches = o.lat + half > lo && o.lat - half < hi;
-                // Moving straight away from someone is always allowed.
-                let away = (lat - o.lat).abs() > (v.lat - o.lat).abs() && (lat - o.lat).signum() == (v.lat - o.lat).signum();
-                touches && !away
-            });
-            if blocked {
-                return false;
-            }
-        }
-        true
-    }
-
-    // ------------------------------------------------------------------
     // Integration and lane transitions
     // ------------------------------------------------------------------
 
@@ -1371,7 +1082,7 @@ impl Simulation {
         for &nl in &cands {
             let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, m, nl, dest, self.seed, key) else { continue };
             let cost: f64 = r.iter().map(|&l| self.travel_times.ema[l]).sum();
-            if best.as_ref().map_or(true, |(c, _)| cost < *c) {
+            if best.as_ref().is_none_or(|(c, _)| cost < *c) {
                 best = Some((cost, r));
             }
         }
@@ -1420,233 +1131,6 @@ impl Simulation {
         self.vehicles[id].reservation = Some((exit, m));
     }
 
-    // ------------------------------------------------------------------
-    // Transit dwell
-    // ------------------------------------------------------------------
-
-    fn transit_update(&mut self, dt: f64) {
-        let tp = self.params.transit.clone();
-        let stop_speed = self.params.junction.stop_speed;
-        for id in 0..self.vehicles.len() {
-            if !self.vehicles[id].alive || self.vehicles[id].transit.is_none() {
-                continue;
-            }
-            let (line_id, next_stop, dwelling) = {
-                let t = self.vehicles[id].transit.as_ref().unwrap();
-                (t.line, t.next_stop, t.dwell.is_some())
-            };
-            let nstops = self.lines[line_id].stops.len();
-            if !dwelling {
-                if next_stop >= nstops {
-                    continue;
-                }
-                let sid = self.lines[line_id].stops[next_stop];
-                let st = &self.stops[sid];
-                let v = &self.vehicles[id];
-                if v.lane == st.lane && v.v < stop_speed && (st.pos - v.s).abs() < 2.5 {
-                    let load = v.transit.as_ref().unwrap().load;
-                    let last = next_stop + 1 == nstops;
-                    let share = self.lines[line_id].alight_share;
-                    let alight = if last { load } else { (load as f64 * share).round() as u32 };
-                    let bay = st.bay;
-                    let t = self.vehicles[id].transit.as_mut().unwrap();
-                    t.in_bay = bay;
-                    t.dwell = Some(crate::vehicle::Dwell {
-                        stop: sid,
-                        phase: crate::vehicle::DwellPhase::Opening,
-                        timer: 0.0,
-                        alight_remaining: alight.min(load),
-                        alight_progress: 0.0,
-                        board_progress: 0.0,
-                        total_time: 0.0,
-                        boarded: 0,
-                        alighted: 0,
-                    });
-                }
-                continue;
-            }
-            // Dwell process.
-            let line = self.lines[line_id].clone();
-            let last = next_stop + 1 == nstops;
-            let mut done = false;
-            let mut leave_bay = false;
-            {
-                let t = self.vehicles[id].transit.as_mut().unwrap();
-                let dw = t.dwell.as_mut().unwrap();
-                dw.timer += dt;
-                dw.total_time += dt;
-                use crate::vehicle::DwellPhase::*;
-                match dw.phase {
-                    Opening => {
-                        if dw.timer >= tp.door_open_close / 2.0 {
-                            dw.phase = Exchange;
-                            dw.timer = 0.0;
-                        }
-                    }
-                    Exchange => {
-                        dw.alight_progress += dt * line.alight_streams.max(1) as f64 / tp.alight;
-                        while dw.alight_progress >= 1.0 && dw.alight_remaining > 0 {
-                            dw.alight_progress -= 1.0;
-                            dw.alight_remaining -= 1;
-                            dw.alighted += 1;
-                            t.load -= 1;
-                            self.stats.alightings += 1;
-                        }
-                        if dw.alight_remaining == 0 {
-                            dw.alight_progress = dw.alight_progress.min(1.0);
-                        }
-                        let tb = crate::transit::board_time(&line, t.load, &tp);
-                        let st = &mut self.stops[dw.stop];
-                        let can_board = !last && t.load < t.capacity && st.waiting_for(line_id) > 0;
-                        if can_board {
-                            dw.board_progress += dt * line.board_streams.max(1) as f64 / tb;
-                            while dw.board_progress >= 1.0 && t.load < t.capacity && st.take_one(line_id) {
-                                dw.board_progress -= 1.0;
-                                t.load += 1;
-                                dw.boarded += 1;
-                                self.stats.boardings += 1;
-                            }
-                        } else {
-                            dw.board_progress = 0.0;
-                        }
-                        let more_board = !last && t.load < t.capacity && st.waiting_for(line_id) > 0;
-                        if dw.alight_remaining == 0 && !more_board {
-                            dw.phase = Closing;
-                            dw.timer = 0.0;
-                        }
-                    }
-                    Closing => {
-                        if dw.timer >= tp.door_open_close / 2.0 {
-                            if t.in_bay {
-                                dw.phase = Leaving;
-                                dw.timer = 0.0;
-                            } else {
-                                done = true;
-                            }
-                        }
-                    }
-                    Leaving => {
-                        leave_bay = true;
-                    }
-                }
-            }
-            if leave_bay && self.bay_exit_safe(id) {
-                done = true;
-            }
-            if done {
-                let t = self.vehicles[id].transit.as_mut().unwrap();
-                t.dwell = None;
-                t.in_bay = false;
-                t.next_stop += 1;
-            }
-        }
-    }
-
-    fn bay_exit_safe(&self, id: VehicleId) -> bool {
-        let v = &self.vehicles[id];
-        let mp = &self.params.mobil;
-        for o in &self.occ[v.lane] {
-            if o.veh == id {
-                continue;
-            }
-            // Body overlap.
-            if o.pos > v.s - v.driver.length - 1.0 && o.pos - o.len < v.s + 1.0 {
-                return false;
-            }
-            if o.pos <= v.s - v.driver.length {
-                // Nearest follower: must not need to brake harder than b_safe.
-                let f = &self.vehicles[o.veh];
-                let p = f.driver.idm();
-                let v0 = f.driver.desired_speed(self.net.lanes[v.lane].speed_limit);
-                let a = acc_model(&p, f.v, v0, v.s - v.driver.length - o.pos, 0.0, 0.0);
-                return a > -mp.b_safe;
-            }
-        }
-        true
-    }
-
-    // ------------------------------------------------------------------
-    // Safety check
-    // ------------------------------------------------------------------
-
-    fn safety_check(&mut self) {
-        let mut overlaps = 0;
-        for lane in 0..self.occ.len() {
-            let list = &self.occ[lane];
-            for i in 0..list.len() {
-                let f = list[i];
-                let fv = &self.vehicles[f.veh];
-                for l in list[..i].iter().rev() {
-                    // Two diverge copies: both bodies are on other connectors,
-                    // where their real overlap (if any) is counted.
-                    if l.veh == f.veh || (l.diverge && f.diverge) {
-                        continue;
-                    }
-                    if l.pos - l.len >= f.pos + 0.05 {
-                        break;
-                    }
-                    if self.lat_overlap_raw(fv, f.lat, l) && f.pos > l.pos - l.len + 0.05 && f.pos - f.len < l.pos {
-                        overlaps += 1;
-                        if std::env::var("TS_DEBUG").is_ok() {
-                            let lv = &self.vehicles[l.veh];
-                            eprintln!(
-                                "t={:.2} overlap lane {lane} ({:?}, conn={}) follower {} {:?} pos {:.2} lat {:.2} main {} v {:.2} | leader {} {:?} pos {:.2} len {:.2} lat {:.2} main {} v {:.2}",
-                                self.time, self.net.lanes[lane].modes, self.net.lanes[lane].is_connector(), f.veh, fv.class, f.pos, f.lat, f.main, f.v, l.veh, lv.class, l.pos, l.len, l.lat, l.main, l.v
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        self.stats.overlaps += overlaps;
-        // Conflict areas: simultaneous occupation by users of both paths.
-        let mut cv = 0;
-        let mut pc = 0;
-        for l in 0..self.net.lanes.len() {
-            if self.occ[l].is_empty() {
-                continue;
-            }
-            for k in &self.net.lanes[l].conflicts {
-                let inside: Vec<VehicleId> = self.occ[l].iter().filter(|o| !o.diverge && o.pos > k.my_begin + 0.1 && o.pos - o.len < k.my_end - 0.1).map(|o| o.veh).collect();
-                if inside.is_empty() {
-                    continue;
-                }
-                match k.other {
-                    PathRef::Lane(o) => {
-                        if o < l || k.kind != crate::network::ConflictKind::Cross {
-                            continue;
-                        }
-                        if let Some(x) = self.occ[o].iter().find(|x| !x.diverge && !inside.contains(&x.veh) && x.pos > k.other_begin + 0.1 && x.pos - x.len < k.other_end - 0.1) {
-                            cv += 1;
-                            if std::env::var_os("TS_DEBUG").is_some() {
-                                let a = &self.vehicles[inside[0]];
-                                let b = &self.vehicles[x.veh];
-                                eprintln!(
-                                    "t={:.2} conflict overlap lanes {} / {} kind {:?} | A {} {:?} lane {} s {:.2} v {:.2} committed {:?} | B {} {:?} lane {} s {:.2} v {:.2} committed {:?} | zones [{:.2},{:.2}] [{:.2},{:.2}]",
-                                    self.time, l, o, k.kind, a.id, a.class, a.lane, a.s, a.v, a.committed, b.id, b.class, b.lane, b.s, b.v, b.committed, k.my_begin, k.my_end, k.other_begin, k.other_end
-                                );
-                            }
-                        }
-                    }
-                    PathRef::Crossing(x) => {
-                        if let Some(p) = self.crossing_occ[x].iter().find(|p| p.on && p.s + p.radius > k.other_begin + 0.1 && p.s - p.radius < k.other_end - 0.1) {
-                            pc += 1;
-                            if std::env::var_os("TS_DEBUG").is_some() {
-                                let v = &self.vehicles[inside[0]];
-                                eprintln!(
-                                    "t={:.2} ped conflict crossing {} ctl {:?} lane {} veh {} s {:.2} v {:.2} a {:.2} committed {:?} | ped {} s {:.2} dir {} speed {:.2} committed {} area [{:.2},{:.2}] my [{:.2},{:.2}]",
-                                    self.time, x, self.net.crossings[x].control, l, v.id, v.s, v.v, v.a, v.committed, p.ped, p.s, p.dir, p.speed, p.committed, k.other_begin, k.other_end, k.my_begin, k.my_end
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.stats.conflict_overlaps += cv;
-        self.stats.ped_conflicts += pc;
-    }
-
     /// Insert a vehicle directly (tests and tools). `route` must start with the
     /// link of `lane`. Returns the vehicle id.
     pub fn spawn_vehicle_at(&mut self, class: VehicleClass, route: Vec<LinkId>, lane: LaneId, s: f64, v: f64) -> VehicleId {
@@ -1660,11 +1144,6 @@ impl Simulation {
         self.vehicles[id].s = s.max(self.vehicles[id].driver.length);
         self.rebuild_occupancy();
         id
-    }
-
-    /// Physical overlap test (no clearance margins).
-    fn lat_overlap_raw(&self, me: &Vehicle, my_lat: f64, o: &Occ) -> bool {
-        (my_lat - o.lat).abs() < (me.driver.width + o.width) / 2.0 - 0.05
     }
 
     // ------------------------------------------------------------------

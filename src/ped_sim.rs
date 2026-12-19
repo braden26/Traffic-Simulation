@@ -145,7 +145,16 @@ impl Simulation {
         let h = self.params.junction.conflict_headway;
         let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
         let fwd = p.path_from[p.edge_idx + 1] == ne.a;
-        let me = PedOcc { ped: pid, s: if fwd { 0.0 } else { cr.length }, dir: if fwd { 1.0 } else { -1.0 }, speed: p.v_pref, radius: p.radius, on: false, committed: true, waiting: false };
+        let me = PedOcc {
+            ped: pid,
+            s: if fwd { 0.0 } else { cr.length },
+            dir: if fwd { 1.0 } else { -1.0 },
+            speed: p.v_pref,
+            radius: p.radius,
+            on: false,
+            committed: true,
+            waiting: false,
+        };
         // Signal.
         let mut gap_rule = cr.control == CrossingControl::Uncontrolled;
         let mut violation = false;
@@ -175,7 +184,7 @@ impl Simulation {
             for u in self.users_of_connector(c) {
                 let w = &self.vehicles[u];
                 let Some(win) = self.vehicle_window(u, c, k.other_begin, k.other_end, true) else { continue };
-                let committed = w.committed == Some(c) || self.dist_to_connector(u, c).map_or(false, |d| d <= 0.0);
+                let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
                 if committed {
                     if win.overlaps(&mine, h) {
                         return (false, false);
@@ -335,9 +344,8 @@ impl Simulation {
             let v_des_mag = p.v_pref * weidmann_factor(density, &pp);
             // Target point: lookahead along the path; stop at the kerb if the
             // next edge is an uncommitted crossing.
-            let at_kerb_stop = p.edge_idx + 1 < p.path.len()
-                && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some()
-                && p.committed.is_none();
+            let at_kerb_stop =
+                p.edge_idx + 1 < p.path.len() && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some() && p.committed.is_none();
             let look = 1.5;
             let target = if s_dir + look <= len || at_kerb_stop || p.edge_idx + 1 >= p.path.len() {
                 let s_t = (s_dir + look).min(len);
@@ -374,11 +382,8 @@ impl Simulation {
                     let h = self.params.junction.conflict_headway;
                     let vehicle_due = self.users_of_connector(c).into_iter().any(|u| {
                         let w = &self.vehicles[u];
-                        let committed = w.committed == Some(c) || self.dist_to_connector(u, c).map_or(false, |d| d <= 0.0);
-                        committed
-                            && self
-                                .vehicle_window(u, c, k.other_begin, k.other_end, true)
-                                .map_or(false, |win| win.t_in < t_clear + h)
+                        let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
+                        committed && self.vehicle_window(u, c, k.other_begin, k.other_end, true).is_some_and(|win| win.t_in < t_clear + h)
                     });
                     if vehicle_due || self.path_occupied(PathRef::Lane(c), k.other_begin, k.other_end, usize::MAX) {
                         let st = zb - p.radius - 0.05;
@@ -479,10 +484,8 @@ impl Simulation {
                     break;
                 }
                 if p.edge_idx + 1 >= p.path.len() {
-                    // Arrived.
-                    if let Some(st) = p.dest_stop {
-                        let _ = st; // joining a stop is handled by demand at the stop
-                    }
+                    // Arrived. (A pedestrian bound for a transit stop joins it
+                    // through the stop's own passenger demand.)
                     self.peds[pid].alive = false;
                     self.stats.ped_arrived += 1;
                     break;

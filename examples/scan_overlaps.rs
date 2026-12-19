@@ -11,7 +11,8 @@ use traffic_view_api::find_overlaps;
 fn main() {
     let seconds = 600.0;
     let p = Params::default();
-    let mut g = scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
+    let mut g =
+        scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
     let entries = g.entries.clone();
     let exits = g.exits.clone();
     for (i, &e) in entries.iter().enumerate() {
@@ -33,12 +34,33 @@ fn main() {
                 for id in [a, b] {
                     if id < (1 << 40) {
                         let v = g.sim.vehicles.iter().find(|v| v.alive && v.agent_key == id).unwrap();
-                        println!("  veh {} lane {} s {:.2} len {:.2} tail {:?} lc {:?} lat {:.2} committed {:?}", v.id, v.lane, v.s, v.driver.length, v.tail, v.lc_from, v.lat, v.committed);
+                        println!(
+                            "  veh {} lane {} s {:.2} len {:.2} tail {:?} lc {:?} lat {:.2} committed {:?}",
+                            v.id, v.lane, v.s, v.driver.length, v.tail, v.lc_from, v.lat, v.committed
+                        );
                     }
                 }
                 let fa = f.agents.iter().find(|x| x.id == a).unwrap();
                 let fb = f.agents.iter().find(|x| x.id == b).unwrap();
-                println!("t={:.2} {:?} {} ({:.2},{:.2}) lane {:?} s {:?} v {:.2} flags {} | {:?} {} ({:.2},{:.2}) lane {:?} v {:.2} flags {}", g.sim.time, fa.kind, a, fa.x, fa.y, fa.lane, fa.s, fa.speed, fa.flags, fb.kind, b, fb.x, fb.y, fb.lane, fb.speed, fb.flags);
+                println!(
+                    "t={:.2} {:?} {} ({:.2},{:.2}) lane {:?} s {:?} v {:.2} flags {} | {:?} {} ({:.2},{:.2}) lane {:?} v {:.2} flags {}",
+                    g.sim.time,
+                    fa.kind,
+                    a,
+                    fa.x,
+                    fa.y,
+                    fa.lane,
+                    fa.s,
+                    fa.speed,
+                    fa.flags,
+                    fb.kind,
+                    b,
+                    fb.x,
+                    fb.y,
+                    fb.lane,
+                    fb.speed,
+                    fb.flags
+                );
             }
         }
     }
