@@ -10,6 +10,9 @@ use crate::routing::walk_path;
 use crate::signals::{Aspect, GroupDemand};
 use crate::sim::{PedOcc, Simulation};
 
+/// Time after which an unused crossing commit expires (s). [D]
+const COMMIT_EXPIRY: f64 = 4.0;
+
 impl Simulation {
     /// Poisson pedestrian flow (persons/h) between two walk nodes.
     pub fn add_ped_flow(&mut self, from: WalkNodeId, to: WalkNodeId, per_hour: f64, start: f64, end: f64) {
@@ -52,6 +55,7 @@ impl Simulation {
             edge_idx: 0,
             state: PedState::Walking,
             committed: None,
+            commit_time: 0.0,
             dest: to,
             depart_time: self.time,
             violator: false,
@@ -243,6 +247,12 @@ impl Simulation {
             if !self.peds[pid].alive {
                 continue;
             }
+            // A commit expires if the pedestrian has not stepped onto the
+            // crossing in time (blocked at the kerb, e.g. by people waiting in
+            // front): it decides again, so vehicles do not wait for ever.
+            if self.peds[pid].committed.is_some() && self.time - self.peds[pid].commit_time > COMMIT_EXPIRY {
+                self.peds[pid].committed = None;
+            }
             let p = &self.peds[pid];
             if p.committed.is_some() || p.edge_idx + 1 >= p.path.len() {
                 continue;
@@ -267,11 +277,12 @@ impl Simulation {
             let wait = self.time - since;
             let (ok, violation) = self.ped_may_commit(pid, x, wait);
             if ok {
-                if violation {
+                if violation && !self.peds[pid].violator {
                     self.stats.ped_red_violations += 1;
                     self.peds[pid].violator = true;
                 }
                 self.peds[pid].committed = Some(x);
+                self.peds[pid].commit_time = self.time;
                 self.peds[pid].state = PedState::Walking;
                 // Make the commit visible to vehicles deciding later this step.
                 self.build_crossing_occ();
@@ -304,7 +315,12 @@ impl Simulation {
                             if dist < 1.5 {
                                 count += 1;
                             }
-                            if dist < pp.neighbour_radius {
+                            if dist < 1e-9 {
+                                // Same point: push the two apart in opposite
+                                // directions (by id), so they can separate.
+                                let sgn = if pid < j { 1.0 } else { -1.0 };
+                                force = force + Vec2::new(sgn * 50.0 * (p.radius + q.radius), 0.0);
+                            } else if dist < pp.neighbour_radius {
                                 force = force + ttc_force(p.pos, p.vel, p.radius, q.pos, q.vel, q.radius, &pp);
                             }
                         }
@@ -395,17 +411,38 @@ impl Simulation {
             }
             p.pos = p.pos + p.vel * dt;
             let edge = &self.net.walk_edges[e];
-            let (s, lat) = edge.geom.project(p.pos);
+            // Keep the body within the walkway: at most `half` from the nearest
+            // point of the edge (a strip along the edge, a disc beyond its
+            // ends, so a pedestrian beside an end is not pulled back along it).
+            let (s, _) = edge.geom.project(p.pos);
             let half = (edge.width / 2.0 - p.radius).max(0.0);
-            if lat.abs() > half {
-                let t = edge.geom.tangent_at(s);
-                let nrm = t.perp_left();
-                let clamped = lat.clamp(-half, half);
-                p.pos = edge.geom.point_at(s) + nrm * clamped;
+            let q = edge.geom.point_at(s);
+            let off = p.pos - q;
+            let dist = off.length();
+            if dist > half && dist > 1e-9 {
+                let nrm = off * (1.0 / dist);
+                p.pos = q + nrm * half;
                 // Remove the outward velocity component.
                 let vn = p.vel.dot(nrm);
-                if vn * lat > 0.0 {
+                if vn > 0.0 {
                     p.vel = p.vel - nrm * vn;
+                }
+            }
+            // Hard stop at the kerb before an uncommitted crossing: crowd
+            // forces must not push a waiting pedestrian onto the carriageway.
+            if p.committed.is_none() && p.edge_idx + 1 < p.path.len() && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some() {
+                let len = edge.geom.length();
+                let (s_now, lat_now) = edge.geom.project(p.pos);
+                let s_dir_now = if forward { s_now } else { len - s_now };
+                let st = len - 0.25;
+                if s_dir_now > st {
+                    let s_geom = if forward { st } else { len - st };
+                    let t = edge.geom.tangent_at(s_geom);
+                    p.pos = edge.geom.point_at(s_geom) + t.perp_left() * lat_now.clamp(-half, half);
+                    let vt = p.vel.dot(t);
+                    if vt * (if forward { 1.0 } else { -1.0 }) > 0.0 {
+                        p.vel = p.vel - t * vt;
+                    }
                 }
             }
             // Hard stop at a held strip edge.
@@ -431,9 +468,14 @@ impl Simulation {
             }
             loop {
                 let p = &self.peds[pid];
-                let (e, _, s_dir, _) = self.ped_edge_frame(p);
-                let len = self.net.walk_edges[e].geom.length();
-                if s_dir < len - 0.3 {
+                let (e, fwd, s_dir, _) = self.ped_edge_frame(p);
+                let we = &self.net.walk_edges[e];
+                let len = we.geom.length();
+                // End reached: by arc length, or by distance to the end node
+                // (on short corner edges the projection can stay at the start
+                // while crowd forces hold the pedestrian beside the end).
+                let end_pos = self.net.walk_nodes[if fwd { we.b } else { we.a }].pos;
+                if s_dir < len - 0.3 && p.pos.distance(end_pos) > (we.width / 2.0).max(0.6) {
                     break;
                 }
                 if p.edge_idx + 1 >= p.path.len() {

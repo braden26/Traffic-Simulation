@@ -189,6 +189,41 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
     NetworkSnapshot { left_hand_traffic: net.left_hand_traffic, lanes, crossings, walkways, signal_heads: heads, stops, conflicts, rail_lines }
 }
 
+/// Point at `back` metres behind the front of vehicle `v`, on its path: the
+/// current lane, then up to two previous lanes (tails), then straight back
+/// along the tangent at the start of the oldest known lane.
+fn point_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) -> crate::geom::Vec2 {
+    let net = &sim.net;
+    let mut s = v.s - back;
+    let mut lane = v.lane;
+    for t in v.tail.iter().flatten() {
+        if s >= 0.0 {
+            break;
+        }
+        s += net.lanes[*t].length;
+        lane = *t;
+    }
+    if s >= 0.0 {
+        net.lane_pose(lane, s, v.lat).0
+    } else {
+        let (p0, h0) = net.lane_pose(lane, 0.0, v.lat);
+        p0 + crate::geom::Vec2::new(h0.cos(), h0.sin()) * s
+    }
+}
+
+/// Centre and heading of a vehicle body. The centre is the path point half
+/// a length behind the front (the body stays in its lane, also for long
+/// vehicles in a turn); the heading is the direction from the rear point to
+/// the front point on the path.
+pub fn vehicle_pose(sim: &Simulation, v: &crate::vehicle::Vehicle) -> (crate::geom::Vec2, f64) {
+    let (front, h_front) = sim.net.lane_pose(v.lane, v.s, v.lat);
+    let rear = point_behind_front(sim, v, v.driver.length);
+    let centre = point_behind_front(sim, v, v.driver.length / 2.0);
+    let d = front - rear;
+    let heading = if d.length() > 1e-6 { d.y.atan2(d.x) } else { h_front };
+    (centre, heading)
+}
+
 /// Dynamic state of all agents.
 pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
     let mut agents = Vec::new();
@@ -196,7 +231,7 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
         if !v.alive {
             continue;
         }
-        let (p, heading) = sim.net.lane_pose(v.lane, v.s - v.driver.length / 2.0, v.lat);
+        let (p, heading) = vehicle_pose(sim, v);
         let kind = match v.class {
             VehicleClass::Car => AgentKind::Car,
             VehicleClass::Truck => AgentKind::Truck,

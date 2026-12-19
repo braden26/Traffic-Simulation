@@ -38,6 +38,8 @@ pub struct Ped {
     pub state: PedState,
     /// Committed to the crossing of the next edge (not yet on it).
     pub committed: Option<CrossingId>,
+    /// Time of the last crossing commit (s).
+    pub commit_time: f64,
     pub dest: WalkNodeId,
     pub depart_time: f64,
     /// This pedestrian will cross on red when a gap exists (decided while waiting).

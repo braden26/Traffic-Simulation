@@ -272,6 +272,10 @@ pub struct Lane {
     /// Number of lanes per direction on the conflicting major road (for the
     /// HCM heavy-vehicle adjustment).
     pub major_lanes: usize,
+    /// Connectors with the same from-lane (diverge): (other connector, length
+    /// of the shared start zone on this connector, m). Inside that zone the two
+    /// paths are still side by side within one lane width.
+    pub diverge: Vec<(LaneId, f64)>,
 }
 
 impl Lane {
@@ -590,6 +594,7 @@ impl Network {
                     conflicts: vec![],
                     gap: None,
                     major_lanes: 0,
+                    diverge: vec![],
                 });
                 ids.push(id);
             }
@@ -845,6 +850,7 @@ impl Network {
             conflicts: vec![],
             gap: None,
             major_lanes: 0,
+            diverge: vec![],
         });
         self.lanes[a].next.push(id);
         self.lanes[c].prev.push(id);
@@ -890,14 +896,29 @@ impl Network {
             let mut v = Vec::new();
             for e in &road_ends[n] {
                 let left_n = e.dir.perp_left();
+                // Inside the junction area the turning paths sweep the corners:
+                // move the sidewalk end (and so the crossing end) outwards until
+                // it keeps clear of every connector lane.
+                let clear = |net: &Network, mut p: Vec2, out: Vec2, half_w: f64| -> Vec2 {
+                    for _ in 0..8 {
+                        let need = net.connector_clearance_deficit(n, p, half_w);
+                        if need <= 0.0 {
+                            break;
+                        }
+                        p = p + out * (need + 0.05);
+                    }
+                    p
+                };
                 let lp = if e.sidewalk_left > 0.0 {
                     let p = centre + e.dir * d + left_n * (e.half_left + e.sidewalk_left / 2.0);
+                    let p = clear(self, p, left_n, e.sidewalk_left / 2.0);
                     Some(self.walk_node_at(p))
                 } else {
                     None
                 };
                 let rp = if e.sidewalk_right > 0.0 {
                     let p = centre + e.dir * d - left_n * (e.half_right + e.sidewalk_right / 2.0);
+                    let p = clear(self, p, -left_n, e.sidewalk_right / 2.0);
                     Some(self.walk_node_at(p))
                 } else {
                     None
@@ -967,7 +988,34 @@ impl Network {
                 if let (Some(a), Some(b)) = (corner_pts[n][i].0, corner_pts[n][j].1) {
                     if a != b {
                         let width = ends[i].sidewalk_left.min(ends[j].sidewalk_right);
-                        let g = Polyline::new(vec![self.walk_nodes[a].pos, self.walk_nodes[b].pos]);
+                        let (pa, pb) = (self.walk_nodes[a].pos, self.walk_nodes[b].pos);
+                        // Follow the kerb: go back along each sidewalk centre line to
+                        // their intersection (the corner), not across the diagonal,
+                        // which cuts into the swept path of near turns.
+                        let mut pts = vec![pa];
+                        let (di, dj) = (ends[i].dir, ends[j].dir);
+                        let denom = di.cross(dj);
+                        if denom.abs() > 0.2 {
+                            // pa - t di = pb - u dj
+                            let w = pb - pa;
+                            let t = -w.cross(dj) / denom;
+                            let u = -w.cross(di) / denom;
+                            if t > 0.0 && u > 0.0 && t < 30.0 && u < 30.0 {
+                                let mut corner = pa - di * t;
+                                // Keep clear of every connector at this node.
+                                for _ in 0..8 {
+                                    let need = self.connector_clearance_deficit(n, corner, width / 2.0);
+                                    if need <= 0.0 {
+                                        break;
+                                    }
+                                    let out = (corner - self.nodes[n].pos).normalized();
+                                    corner = corner + out * (need + 0.05);
+                                }
+                                pts.push(corner);
+                            }
+                        }
+                        pts.push(pb);
+                        let g = Polyline::new(pts);
                         self.add_walk_edge(a, b, g, width, None);
                     }
                 }
@@ -1004,6 +1052,19 @@ impl Network {
                 self.nodes[n].crossings.push(cid);
             }
         }
+    }
+
+    /// How far a walkway point with half width `half_w` must move to keep
+    /// clear of the lanes of every connector at node `n` (0 if clear).
+    /// Required clearance: lane half width + walkway half width + 0.2 m.
+    fn connector_clearance_deficit(&self, n: NodeId, p: Vec2, half_w: f64) -> f64 {
+        let mut need: f64 = 0.0;
+        for c in &self.nodes[n].connectors {
+            let l = &self.lanes[*c];
+            let d = l.geom.distance_to(p);
+            need = need.max(l.width / 2.0 + half_w + 0.2 - d);
+        }
+        need
     }
 
     /// Precedence between two connectors at a node: true if `c1` yields to `c2`.
@@ -1050,12 +1111,20 @@ impl Network {
     fn compute_conflicts(&mut self, n: NodeId) {
         let conns = self.nodes[n].connectors.clone();
         let mut new: Vec<(PathRef, Conflict)> = Vec::new();
+        let mut diverges: Vec<(LaneId, LaneId, f64)> = Vec::new();
         for i in 0..conns.len() {
             for j in i + 1..conns.len() {
                 let (a, b) = (conns[i], conns[j]);
                 let (la, lb) = (&self.lanes[a], &self.lanes[b]);
                 if la.from_lane == lb.from_lane {
-                    continue; // diverge: one queue on the approach lane
+                    // Diverge: one queue on the approach lane; the shared start
+                    // zone is handled by the occupancy index (Lane::diverge).
+                    let w = (la.width + lb.width) / 2.0;
+                    let za = diverge_zone(&la.geom, &lb.geom, w);
+                    let zb = diverge_zone(&lb.geom, &la.geom, w);
+                    diverges.push((a, b, za));
+                    diverges.push((b, a, zb));
+                    continue;
                 }
                 let a_yields = self.connector_yields(a, b);
                 if la.to_lane == lb.to_lane {
@@ -1099,6 +1168,11 @@ impl Network {
                         Conflict { other: PathRef::Lane(c), my_begin: zc.0, my_end: zc.1, other_begin: zl.0, other_end: zl.1, i_yield: !veh_yields, kind: ConflictKind::Cross },
                     ));
                 }
+            }
+        }
+        for (a, b, z) in diverges {
+            if z > 0.0 {
+                self.lanes[a].diverge.push((b, z));
             }
         }
         for (p, c) in new {
@@ -1207,6 +1281,21 @@ impl Network {
     pub fn lane_spacing(&self, a: LaneId, b: LaneId) -> f64 {
         (self.lanes[a].width + self.lanes[b].width) / 2.0
     }
+}
+
+/// End of the shared start zone on `a` (arc length): from the start of `a`
+/// until `a` is at least `d` away from `b`.
+fn diverge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
+    let len = a.length();
+    let step = 0.25;
+    let mut s = 0.0;
+    while s < len {
+        if b.distance_to(a.point_at(s)) >= d {
+            return s;
+        }
+        s += step;
+    }
+    len
 }
 
 /// Start of the merge zone on `a` (arc length) where `a` comes within

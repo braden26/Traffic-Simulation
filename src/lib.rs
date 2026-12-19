@@ -24,6 +24,7 @@ pub mod sim;
 pub mod snapshot;
 pub mod transit;
 pub mod vehicle;
+pub mod view;
 
 pub use network::{Network, NetworkBuilder};
 pub use params::Params;

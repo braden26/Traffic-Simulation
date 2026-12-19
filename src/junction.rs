@@ -97,12 +97,12 @@ impl Simulation {
         // Every body on `c` (main entries, tails and lane-change shadows).
         let mut out: Vec<VehicleId> = Vec::new();
         for o in &self.occ[c] {
-            if !out.contains(&o.veh) {
+            if !o.diverge && !out.contains(&o.veh) {
                 out.push(o.veh);
             }
         }
         if let Some(from) = self.net.lanes[c].from_lane {
-            // Front to back. Vehicles queued behind a stopped, uncommitted motor
+            // Front to back. Vehicles queued behind a stopped, uncommitted
             // vehicle cannot arrive before it moves: leave them out (their free
             // arrival estimate would be false and could block foes for ever).
             let jp = &self.params.junction;
@@ -114,7 +114,10 @@ impl Simulation {
                 if w.plan_next == Some(c) {
                     out.push(o.veh);
                 }
-                if !o.micro && w.committed.is_none() && w.v < jp.stop_speed.max(1.0) {
+                // (Micro-vehicles too: the vehicles behind a stopped bicycle
+                // are its users only once it moves; their own commit check
+                // still protects any that pass it.)
+                if w.committed.is_none() && w.v < jp.stop_speed.max(1.0) {
                     break;
                 }
             }

@@ -42,6 +42,10 @@ pub struct Occ {
     pub micro: bool,
     /// Main entry (the vehicle's own lane), not a shadow or a tail.
     pub main: bool,
+    /// Diverge copy: the body is on a sibling connector in their shared start
+    /// zone. It blocks followers and lateral moves, but it is not a user of
+    /// this connector's conflict areas.
+    pub diverge: bool,
 }
 
 /// Pedestrian on or near a crossing, in the crossing's a->b frame.
@@ -494,6 +498,7 @@ impl Simulation {
             a: v.a,
             micro: v.class.is_micro(),
             main: true,
+            diverge: false,
         };
         self.occ[v.lane].push(base);
         if let Some(from) = v.lc_from {
@@ -501,6 +506,19 @@ impl Simulation {
             let spacing = self.net.lane_spacing(from, v.lane);
             let e = Occ { pos: v.s * scale, lat: v.lat + v.lc_side * spacing, main: false, ..base };
             self.occ[from].push(e);
+        }
+        // Diverge zone: a body in the shared start zone of two connectors from
+        // one lane also occupies the sibling connector (same position).
+        // Position and lateral offset are measured in the sibling's own frame
+        // (the paths separate inside the zone; a kerb-side rider on a far turn
+        // swings across the straight path).
+        for &(other, z) in &self.net.lanes[v.lane].diverge {
+            if v.s - v.driver.length < z {
+                let (front, _) = self.net.lane_pose(v.lane, v.s, v.lat);
+                let (s_o, left) = self.net.lanes[other].geom.project(front);
+                let lat_o = -self.net.kerb_sign() * left;
+                self.occ[other].push(Occ { pos: s_o, lat: lat_o, main: false, diverge: true, ..base });
+            }
         }
         // Tails: the body may extend back over up to two previous lanes.
         let mut back = v.s - v.driver.length;
@@ -869,7 +887,7 @@ impl Simulation {
     /// Is any road user inside the zone [b, e] of a path (excluding `except`)?
     pub(crate) fn path_occupied(&self, path: PathRef, b: f64, e: f64, except: VehicleId) -> bool {
         match path {
-            PathRef::Lane(l) => self.occ[l].iter().any(|o| o.veh != except && o.pos > b && o.pos - o.len < e),
+            PathRef::Lane(l) => self.occ[l].iter().any(|o| o.veh != except && !o.diverge && o.pos > b && o.pos - o.len < e),
             PathRef::Crossing(x) => self.crossing_occ[x].iter().any(|po| po.on && po.s + po.radius > b && po.s - po.radius < e),
         }
     }
@@ -1350,11 +1368,18 @@ impl Simulation {
         cands.sort_unstable();
         cands.dedup();
         let mut best: Option<(f64, Vec<LinkId>)> = None;
-        for nl in cands {
+        for &nl in &cands {
             let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, m, nl, dest, self.seed, key) else { continue };
             let cost: f64 = r.iter().map(|&l| self.travel_times.ema[l]).sum();
             if best.as_ref().map_or(true, |(c, _)| cost < *c) {
                 best = Some((cost, r));
+            }
+        }
+        // No route to the destination from any reachable link (for example
+        // all of them leave the network): take an exit link and leave there.
+        if best.is_none() {
+            if let Some(&exit) = cands.iter().find(|&&l| self.net.successor_links(l, m).is_empty()) {
+                best = Some((0.0, vec![exit]));
             }
         }
         let Some((_, r)) = best else { return false };
@@ -1552,7 +1577,9 @@ impl Simulation {
                 let f = list[i];
                 let fv = &self.vehicles[f.veh];
                 for l in list[..i].iter().rev() {
-                    if l.veh == f.veh {
+                    // Two diverge copies: both bodies are on other connectors,
+                    // where their real overlap (if any) is counted.
+                    if l.veh == f.veh || (l.diverge && f.diverge) {
                         continue;
                     }
                     if l.pos - l.len >= f.pos + 0.05 {
@@ -1580,7 +1607,7 @@ impl Simulation {
                 continue;
             }
             for k in &self.net.lanes[l].conflicts {
-                let inside: Vec<VehicleId> = self.occ[l].iter().filter(|o| o.pos > k.my_begin + 0.1 && o.pos - o.len < k.my_end - 0.1).map(|o| o.veh).collect();
+                let inside: Vec<VehicleId> = self.occ[l].iter().filter(|o| !o.diverge && o.pos > k.my_begin + 0.1 && o.pos - o.len < k.my_end - 0.1).map(|o| o.veh).collect();
                 if inside.is_empty() {
                     continue;
                 }
@@ -1589,7 +1616,7 @@ impl Simulation {
                         if o < l || k.kind != crate::network::ConflictKind::Cross {
                             continue;
                         }
-                        if let Some(x) = self.occ[o].iter().find(|x| !inside.contains(&x.veh) && x.pos > k.other_begin + 0.1 && x.pos - x.len < k.other_end - 0.1) {
+                        if let Some(x) = self.occ[o].iter().find(|x| !x.diverge && !inside.contains(&x.veh) && x.pos > k.other_begin + 0.1 && x.pos - x.len < k.other_end - 0.1) {
                             cv += 1;
                             if std::env::var_os("TS_DEBUG").is_some() {
                                 let a = &self.vehicles[inside[0]];

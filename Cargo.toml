@@ -7,8 +7,12 @@ license = "UNLICENSED"
 publish = false
 
 [dependencies]
+traffic-view-api = { path = "crates/traffic-view-api" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[workspace]
+members = ["crates/traffic-view-api"]
 
 [profile.release]
 debug = 1
