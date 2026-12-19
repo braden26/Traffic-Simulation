@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic debug viewer</title>
+<style>
+  :root {
+    --bg: #1b1d21; --panel: #24272c; --line: #3a3e45; --text: #e4e6ea;
+    --muted: #9aa0a8; --accent: #5aa9ff; --bad: #ff5a5a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #app { display: grid; grid-template-columns: 1fr 280px; grid-template-rows: 1fr auto; height: 100%; }
+  #stage { position: relative; overflow: hidden; grid-row: 1; grid-column: 1; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  #side { grid-row: 1 / span 2; grid-column: 2; background: var(--panel); border-left: 1px solid var(--line);
+    padding: 12px; overflow-y: auto; }
+  #bar { grid-row: 2; grid-column: 1; display: flex; gap: 8px; align-items: center; padding: 8px 10px;
+    background: var(--panel); border-top: 1px solid var(--line); flex-wrap: wrap; }
+  button, select { background: #2f333a; color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+    padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--accent); }
+  input[type=range] { flex: 1; min-width: 160px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 6px; }
+  h2:first-child { margin-top: 0; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 2px 0; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .bad { color: var(--bad); }
+  .muted { color: var(--muted); }
+  #time { font-variant-numeric: tabular-nums; min-width: 90px; }
+  #drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 10px; text-align: center; color: var(--muted); padding: 24px; }
+  #drop.hidden { display: none; }
+  #drop.over { background: rgba(90,169,255,.08); outline: 2px dashed var(--accent); outline-offset: -12px; }
+  #tip { position: absolute; pointer-events: none; background: rgba(20,22,26,.95); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: pre; display: none; }
+  #overlapList { max-height: 160px; overflow-y: auto; }
+  #overlapList button { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 2px 6px; }
+  label { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  kbd { background: #2f333a; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div id="drop">
+      <div style="font-size:16px;color:var(--text)">Traffic debug viewer</div>
+      <div>Drop a recording (.jsonl) here, or</div>
+      <div><button id="openBtn">Open recording…</button></div>
+      <div class="muted" style="max-width:420px">Make a test recording with:<br>
+        <code>cargo run --example demo_recording -p traffic-view-api &gt; demo.jsonl</code></div>
+    </div>
+    <div id="tip"></div>
+  </div>
+  <div id="bar">
+    <button id="playBtn" title="Play / pause (Space)">Play</button>
+    <button id="stepBack" title="Previous frame (,)">◀</button>
+    <button id="stepFwd" title="Next frame (.)">▶</button>
+    <span id="time">t = 0.0 s</span>
+    <input id="scrub" type="range" min="0" max="0" step="1" value="0">
+    <select id="rate" title="Playback speed">
+      <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option><option value="2">2×</option>
+      <option value="4">4×</option><option value="8">8×</option><option value="16">16×</option>
+    </select>
+    <button id="fitBtn" title="Fit view (F)">Fit</button>
+    <button id="open2">Open…</button>
+    <input id="file" type="file" accept=".jsonl,.json,.txt" hidden>
+  </div>
+  <div id="side">
+    <h2>Display</h2>
+    <label>Colour <select id="colourMode">
+      <option value="kind">by agent kind</option>
+      <option value="speed">by speed</option>
+    </select></label>
+    <label><input type="checkbox" id="optInterp" checked> Smooth between frames</label>
+    <label><input type="checkbox" id="optIds"> Show agent ids</label>
+    <label><input type="checkbox" id="optUnder" checked> Show underground</label>
+    <label><input type="checkbox" id="optConflicts"> Show conflict points</label>
+    <div id="legend"></div>
+
+    <h2>Frame</h2>
+    <table id="stats"></table>
+
+    <h2>Checks</h2>
+    <div id="overlapNow" class="muted">No recording</div>
+    <div style="margin-top:6px"><button id="scanBtn">Scan all frames for overlaps</button></div>
+    <div id="scanResult" class="muted" style="margin-top:6px"></div>
+    <div id="overlapList"></div>
+
+    <h2>Recording</h2>
+    <div id="recInfo" class="muted">None</div>
+
+    <h2>Keys</h2>
+    <div class="muted"><kbd>Space</kbd> play · <kbd>,</kbd> <kbd>.</kbd> step · <kbd>F</kbd> fit ·
+      <kbd>C</kbd> colour · wheel zoom · drag pan · click agent to follow, <kbd>Esc</kbd> stop</div>
+  </div>
+</div>
+<script src="viewer.js"></script>
+</body>
+</html>
