@@ -94,8 +94,19 @@ pub enum CrossingControl {
     Zebra,
     /// Signalised crossing. The group is set by the signal plan.
     Signal,
-    /// Unmarked: pedestrians yield to vehicles (gap acceptance).
+    /// Unmarked: pedestrians yield to vehicles (gap acceptance); some drivers
+    /// stop out of courtesy (pass 7 Section 2.2).
     Uncontrolled,
+}
+
+/// Design features of a crossing that change driver yielding (pass 7
+/// Section 2.2: design matters more than region). Edit after `build`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossingDesign {
+    /// Raised crossing (ramp / speed table).
+    pub raised: bool,
+    /// Carriageway visually narrowed at the crossing.
+    pub narrowed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -280,6 +291,7 @@ pub struct Crossing {
     pub length: f64,
     pub width: f64,
     pub control: CrossingControl,
+    pub design: CrossingDesign,
     pub signal_group: Option<GroupId>,
     pub walk_edge: WalkEdgeId,
     pub conflicts: Vec<Conflict>,
@@ -983,6 +995,7 @@ impl Network {
                     geom,
                     width: cw,
                     control,
+                    design: CrossingDesign::default(),
                     signal_group: None,
                     walk_edge: edge,
                     conflicts: vec![],
@@ -1111,14 +1124,6 @@ impl Network {
             let in_link = self.lanes[self.lanes[c].from_lane.unwrap()].link.unwrap();
             let max_p = self.nodes[node].in_links.iter().map(|&l| self.links[l].priority).max().unwrap_or(0);
             let major = self.links[in_link].priority >= max_p;
-            let gap = match (self.nodes[node].control, major, self.lanes[c].turn) {
-                (NodeControl::Roundabout, false, _) => jp.roundabout_entry,
-                (NodeControl::Signal, _, _) => jp.major_far_turn,
-                (_, true, _) => jp.major_far_turn,
-                (_, false, Turn::Near) => jp.minor_near_turn,
-                (_, false, Turn::Straight) => jp.minor_through,
-                (_, false, _) => jp.minor_far_turn,
-            };
             // Lanes per direction on the widest conflicting priority link.
             let mut major_lanes = 1;
             for k in &self.lanes[c].conflicts {
@@ -1129,6 +1134,15 @@ impl Network {
                     }
                 }
             }
+            let gap = match (self.nodes[node].control, major, self.lanes[c].turn) {
+                (NodeControl::Roundabout, false, _) if major_lanes >= 2 => jp.roundabout_entry_multi,
+                (NodeControl::Roundabout, false, _) => jp.roundabout_entry,
+                (NodeControl::Signal, _, _) => jp.major_far_turn,
+                (_, true, _) => jp.major_far_turn,
+                (_, false, Turn::Near) => jp.minor_near_turn,
+                (_, false, Turn::Straight) => jp.minor_through,
+                (_, false, _) => jp.minor_far_turn,
+            };
             self.lanes[c].gap = Some(gap);
             self.lanes[c].major_lanes = major_lanes;
         }

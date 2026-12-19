@@ -158,8 +158,13 @@ impl Simulation {
                 }
             }
         }
-        // Critical gap t_c = W / v + t_start (pass 2 Section 3.2).
-        let t_c = cr.length / p.v_pref + pp.crossing_start_time;
+        // Critical headway (HCM, pass 7 Section 2.1): t_c = L / S_p + t_s with
+        // the pedestrian's own speed; a group needs t_c + 2 (N_p - 1), where
+        // N_p = max(N_c / (W_c / 8 ft), 1) rows. N_c = pedestrians waiting at
+        // this kerb in my direction (me included).
+        let n_c = 1 + self.crossing_occ[x].iter().filter(|o| o.ped != pid && o.waiting && o.dir == me.dir).count();
+        let rows = (n_c as f64 / (cr.width / pp.group_row_width).max(1e-6)).max(1.0);
+        let t_c = cr.length / p.v_pref + pp.crossing_start_time + pp.group_row_time * (rows - 1.0);
         for k in &cr.conflicts {
             let PathRef::Lane(c) = k.other else { continue };
             let Some(mine) = ped_window(&me, k.my_begin, k.my_end, cr.length) else { continue };
@@ -174,6 +179,12 @@ impl Simulation {
                     continue;
                 }
                 if gap_rule {
+                    // A stopped vehicle that has not committed is yielding (or
+                    // waiting itself): it cannot reach the crossing first,
+                    // because it may only commit when my window is clear.
+                    if w.v < 0.5 {
+                        continue;
+                    }
                     if win.t_in < t_c {
                         return (false, false);
                     }

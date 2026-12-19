@@ -14,7 +14,7 @@
 //! 10. safety check (overlap counter)
 
 use crate::car_following::{acc as acc_model, ballistic, iidm_free, Idm};
-use crate::lane_change::{mobil_incentive, mobil_safe, MobilDecision, MobilInput};
+use crate::lane_change::{mobil_incentive, mobil_safe, MobilDecision, MobilInput, MobilRule};
 use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, Network, PathRef};
 use crate::params::Params;
 use crate::pedestrian::{Ped, PedId};
@@ -23,7 +23,7 @@ use crate::rng::{hash_words, keyed_u01, stream, SplitMix64};
 use crate::routing::{route, TravelTimes};
 use crate::signals::{Aspect, Controller, GroupDemand, Signals};
 use crate::transit::{Line, LineId, Stop, StopId};
-use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
+use crate::vehicle::{Driver, DriverType, TransitState, Vehicle, VehicleClass, VehicleId};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -75,6 +75,8 @@ pub struct Stats {
     pub boardings: u64,
     pub alightings: u64,
     pub unroutable: u64,
+    /// Vehicles that gave up a failed mandatory lane change and took another route.
+    pub stranded_reroutes: u64,
     /// Steps x conflict areas where two vehicles on crossing connectors were
     /// inside the same conflict area at the same time (should be 0).
     pub conflict_overlaps: u64,
@@ -246,6 +248,7 @@ impl Simulation {
     pub fn step(&mut self) {
         let dt = self.dt();
         self.generate_demand(dt);
+        self.drift_time_gaps(dt);
         self.rebuild_occupancy();
         self.update_plans();
         self.build_crossing_occ();
@@ -658,7 +661,13 @@ impl Simulation {
             if v.committed.is_some() && v.plan_next == v.committed {
                 continue;
             }
-            let pn = self.next_on_route(id, v.lane, v.route_idx);
+            let mut pn = self.next_on_route(id, v.lane, v.route_idx);
+            if pn.is_none() && self.is_stranded(id) {
+                if self.reroute_from_lane(id) {
+                    self.stats.stranded_reroutes += 1;
+                    pn = self.next_on_route(id, self.vehicles[id].lane, self.vehicles[id].route_idx);
+                }
+            }
             self.vehicles[id].plan_next = pn;
         }
     }
@@ -684,9 +693,27 @@ impl Simulation {
         let mut k = v.route_idx;
         let mut first = true;
         let mut found = false;
-        let stop_gap = |dist: f64| dist + p.s0 - 0.5;
         let emit = |gap: f64, vl: f64, al: f64, acc: &mut f64| {
             let a = acc_model(&p, speed, v0, gap, vl, al);
+            if a < *acc {
+                *acc = a;
+            }
+        };
+        // Fixed stop point `dist` ahead of the front (stop line, conflict zone,
+        // transit stop). The IDM gap is dist + s0 - margin so that the model
+        // stops `margin` before the point. The CAH part of the ACC blend
+        // treats that s0 as free space, so with a large s0 the blend can brake
+        // too softly and overshoot. If the kinematic deceleration needed to
+        // stop at the point exceeds the comfortable b, use it (capped at b_max).
+        let emit_stop = |dist: f64, margin: f64, acc: &mut f64| {
+            let mut a = acc_model(&p, speed, v0, dist + p.s0 - margin, 0.0, 0.0);
+            if speed > 0.0 {
+                let d_stop = dist - margin;
+                let need = if d_stop > 0.05 { speed * speed / (2.0 * d_stop) } else { p.b_max };
+                if need > p.b {
+                    a = a.min(-need.min(p.b_max));
+                }
+            }
             if a < *acc {
                 *acc = a;
             }
@@ -735,7 +762,7 @@ impl Simulation {
                         continue;
                     }
                     if self.path_occupied(c.other, c.other_begin, c.other_end, id) || self.conflict_first_user_other(id, lane, c) {
-                        emit(stop_gap(base + c.my_begin), 0.0, 0.0, &mut acc);
+                        emit_stop(base + c.my_begin, 0.5, &mut acc);
                     }
                 }
             }
@@ -746,7 +773,7 @@ impl Simulation {
                     if t.next_stop < line.stops.len() {
                         let st = &self.stops[line.stops[t.next_stop]];
                         if st.lane == lane && (!first || st.pos > pos0 - 1.0) {
-                            emit(base + st.pos + p.s0, 0.0, 0.0, &mut acc);
+                            emit_stop(base + st.pos, 0.0, &mut acc);
                         }
                     }
                 }
@@ -759,7 +786,7 @@ impl Simulation {
                 }
                 match next {
                     None => {
-                        emit(stop_gap(base + l.length), 0.0, 0.0, &mut acc);
+                        emit_stop(base + l.length, 0.5, &mut acc);
                         break;
                     }
                     Some(c) => {
@@ -768,7 +795,7 @@ impl Simulation {
                         // comfortable stopping distance, so the vehicle can still
                         // stop smoothly if the request fails.
                         if v.committed != Some(c) && base + l.length <= self.request_distance(id) {
-                            emit(stop_gap(base + l.length), 0.0, 0.0, &mut acc);
+                            emit_stop(base + l.length, 0.5, &mut acc);
                             break;
                         }
                     }
@@ -847,6 +874,25 @@ impl Simulation {
         }
     }
 
+    /// Ornstein-Uhlenbeck drift of each car driver's time gap T around the
+    /// driver's own mean (exact discretisation), clamped to the range.
+    fn drift_time_gaps(&mut self, dt: f64) {
+        let d = self.params.time_gap_drift.clone();
+        if !d.enabled || d.sd <= 0.0 {
+            return;
+        }
+        let rho = (-dt / d.tau).exp();
+        let noise = d.sd * (1.0 - rho * rho).sqrt();
+        for v in self.vehicles.iter_mut() {
+            if !v.alive || v.class != VehicleClass::Car {
+                continue;
+            }
+            let z = crate::rng::keyed_normal(self.seed, stream::TIME_GAP_DRIFT, v.agent_key, self.tick);
+            let dr = &mut v.driver;
+            dr.idm_t = (dr.idm_t_mean + (dr.idm_t - dr.idm_t_mean) * rho + noise * z).clamp(d.min, d.max);
+        }
+    }
+
     fn compute_accels(&mut self) {
         self.accel.clear();
         self.accel.resize(self.vehicles.len(), 0.0);
@@ -888,6 +934,39 @@ impl Simulation {
     /// a vehicle of the given width at `lat`.
     fn follower_in(&self, lane: LaneId, pos: f64, me: &Vehicle, lat: f64) -> Option<Occ> {
         self.occ[lane].iter().find(|o| o.veh != me.id && o.pos <= pos && self.lat_overlap(me, lat, o)).copied()
+    }
+
+    /// Nearest follower that will be behind position `pos` of `lane`: in the
+    /// lane itself, or upstream on a connector into it, or on the connector's
+    /// from-lane with that connector as its plan. Returns the occupancy entry
+    /// with `pos` given in `lane`'s coordinates (negative upstream).
+    fn follower_with_upstream(&self, lane: LaneId, pos: f64, me: &Vehicle, lat: f64) -> Option<Occ> {
+        if let Some(o) = self.follower_in(lane, pos, me, lat) {
+            return Some(o);
+        }
+        let mut best: Option<Occ> = None;
+        let consider = |o: &Occ, offset: f64, best: &mut Option<Occ>| {
+            let e = Occ { pos: o.pos - offset, ..*o };
+            if best.map_or(true, |b| e.pos > b.pos) {
+                *best = Some(e);
+            }
+        };
+        for &c in &self.net.lanes[lane].prev {
+            let cl = self.net.lanes[c].length;
+            if let Some(o) = self.occ[c].iter().find(|o| o.main && o.veh != me.id && self.lat_overlap(me, lat, o)) {
+                consider(o, cl, &mut best);
+                continue;
+            }
+            if !self.net.lanes[c].is_connector() {
+                continue;
+            }
+            let Some(from) = self.net.lanes[c].from_lane else { continue };
+            let fl = self.net.lanes[from].length;
+            if let Some(o) = self.occ[from].iter().find(|o| o.main && o.veh != me.id && self.vehicles[o.veh].plan_next == Some(c) && self.lat_overlap(me, lat, o)) {
+                consider(o, cl + fl, &mut best);
+            }
+        }
+        best
     }
 
     fn lane_changes(&mut self) -> bool {
@@ -945,7 +1024,7 @@ impl Simulation {
                     continue;
                 }
                 let (a_new, _) = self.path_accel(id, n, pos_n, lat_n);
-                let nf = self.follower_in(n, pos_n, v, lat_n);
+                let nf = self.follower_with_upstream(n, pos_n, v, lat_n);
                 let (a_nf, a_nf_new) = match nf {
                     Some(o) => {
                         let f = &self.vehicles[o.veh];
@@ -980,11 +1059,18 @@ impl Simulation {
                     a_new_follower: a_nf,
                     a_new_follower_new: a_nf_new,
                 };
-                let mut bias = if side < 0.0 { mp.a_bias_kerb } else { -mp.a_bias_kerb };
+                // Route bias [D]: a lane that needs more changes later is less attractive.
+                let mut bias = 0.0;
                 if n_cost > cur_cost {
                     bias -= 0.5 * (n_cost - cur_cost) as f64;
                 }
-                let dec = MobilDecision { politeness: v.driver.politeness, b_safe: mp.b_safe * self.params.weather.decel_factor, a_thr: mp.a_thr, bias };
+                let rule = match (mp.keep_side_law, side < 0.0) {
+                    (false, _) => MobilRule::Symmetric,
+                    (true, true) => MobilRule::ToKerb { a_bias: mp.a_bias },
+                    (true, false) => MobilRule::ToCentre { a_bias: mp.a_bias },
+                };
+                let b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
+                let dec = MobilDecision { politeness: v.driver.politeness, b_safe: b_safe * self.params.weather.decel_factor, a_thr: mp.a_thr, bias, rule };
                 if !mobil_safe(&input, &dec) {
                     if mandatory {
                         courtesy.push((n, id));
@@ -1231,6 +1317,55 @@ impl Simulation {
         }
     }
 
+    /// A vehicle stopped near the end of a lane that has no connector to the
+    /// next link of its route (the mandatory lane change failed, for example
+    /// in a jam where two drivers need to swap lanes). [D] after
+    /// `stranded_wait` seconds it gives up the lane change.
+    fn is_stranded(&self, id: VehicleId) -> bool {
+        let v = &self.vehicles[id];
+        let l = &self.net.lanes[v.lane];
+        !l.is_connector()
+            && v.transit.is_none()
+            && !v.is_last_link()
+            && v.lc_from.is_none()
+            && l.length - v.s < 30.0
+            && v.stuck_time > self.params.mobil.stranded_wait
+    }
+
+    /// New route that starts with a connector from the current lane.
+    /// Candidates are ordered by link id for determinism; the cheapest
+    /// route by current travel times wins.
+    fn reroute_from_lane(&mut self, id: VehicleId) -> bool {
+        let v = &self.vehicles[id];
+        let m = v.class.mask();
+        let cur = v.current_link();
+        let dest = *v.route.last().unwrap();
+        let key = hash_words(&[v.agent_key, self.tick, 0x5752]);
+        let mut cands: Vec<LinkId> = self.net.lanes[v.lane]
+            .next
+            .iter()
+            .filter(|&&c| self.net.lanes[c].allows(m))
+            .filter_map(|&c| self.net.lanes[self.net.lanes[c].to_lane?].link)
+            .collect();
+        cands.sort_unstable();
+        cands.dedup();
+        let mut best: Option<(f64, Vec<LinkId>)> = None;
+        for nl in cands {
+            let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, m, nl, dest, self.seed, key) else { continue };
+            let cost: f64 = r.iter().map(|&l| self.travel_times.ema[l]).sum();
+            if best.as_ref().map_or(true, |(c, _)| cost < *c) {
+                best = Some((cost, r));
+            }
+        }
+        let Some((_, r)) = best else { return false };
+        let v = &mut self.vehicles[id];
+        let mut nr = vec![cur];
+        nr.extend(r);
+        v.route = nr;
+        v.route_idx = 0;
+        true
+    }
+
     fn maybe_reroute(&mut self, id: VehicleId) {
         let p = self.params.routing.reroute_probability;
         let v = &self.vehicles[id];
@@ -1454,8 +1589,16 @@ impl Simulation {
                         if o < l || k.kind != crate::network::ConflictKind::Cross {
                             continue;
                         }
-                        if self.occ[o].iter().any(|x| !inside.contains(&x.veh) && x.pos > k.other_begin + 0.1 && x.pos - x.len < k.other_end - 0.1) {
+                        if let Some(x) = self.occ[o].iter().find(|x| !inside.contains(&x.veh) && x.pos > k.other_begin + 0.1 && x.pos - x.len < k.other_end - 0.1) {
                             cv += 1;
+                            if std::env::var_os("TS_DEBUG").is_some() {
+                                let a = &self.vehicles[inside[0]];
+                                let b = &self.vehicles[x.veh];
+                                eprintln!(
+                                    "t={:.2} conflict overlap lanes {} / {} kind {:?} | A {} {:?} lane {} s {:.2} v {:.2} committed {:?} | B {} {:?} lane {} s {:.2} v {:.2} committed {:?} | zones [{:.2},{:.2}] [{:.2},{:.2}]",
+                                    self.time, l, o, k.kind, a.id, a.class, a.lane, a.s, a.v, a.committed, b.id, b.class, b.lane, b.s, b.v, b.committed, k.my_begin, k.my_end, k.other_begin, k.other_end
+                                );
+                            }
                         }
                     }
                     PathRef::Crossing(x) => {

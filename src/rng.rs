@@ -45,6 +45,14 @@ pub fn keyed_u01(seed: u64, stream: u64, agent: u64, tick: u64) -> f64 {
     u64_to_unit(hash_words(&[seed, stream, agent, tick]))
 }
 
+/// Stateless standard normal number (Box-Muller on two keyed uniforms).
+#[inline]
+pub fn keyed_normal(seed: u64, stream: u64, agent: u64, tick: u64) -> f64 {
+    let u1 = keyed_u01(seed, stream, agent, tick.wrapping_mul(2)).max(1e-300);
+    let u2 = keyed_u01(seed, stream, agent, tick.wrapping_mul(2).wrapping_add(1));
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
 /// Streams for [`keyed_u01`]. Each kind of decision uses its own stream so that
 /// two decisions in the same tick are independent.
 pub mod stream {
@@ -58,6 +66,7 @@ pub mod stream {
     pub const YELLOW: u64 = 8;
     pub const PED_PARAMS: u64 = 9;
     pub const MODE_CHOICE: u64 = 10;
+    pub const TIME_GAP_DRIFT: u64 = 11;
 }
 
 /// Small sequential generator (SplitMix64). Good statistical quality for

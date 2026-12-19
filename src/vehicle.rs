@@ -47,10 +47,22 @@ impl VehicleClass {
     }
 }
 
+/// Driver type (pass 7 registry: mix 70/15/15 for cars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriverType {
+    Normal,
+    Timid,
+    Aggressive,
+}
+
 /// Driver and vehicle parameters sampled at spawn.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Driver {
+    pub dtype: DriverType,
+    /// Current desired time gap T (s); drifts around `idm_t_mean` for cars.
     pub idm_t: f64,
+    /// The driver's own mean time gap (s).
+    pub idm_t_mean: f64,
     pub idm_s0: f64,
     pub idm_a: f64,
     pub idm_b: f64,
@@ -76,15 +88,33 @@ impl Driver {
     pub fn sample(class: VehicleClass, p: &Params, rng: &mut SplitMix64) -> Driver {
         let c = class.params(p);
         let w = &p.weather;
+        // Driver type: cars only (the "Agents" sets are car sets).
+        let (dtype, f) = if class == VehicleClass::Car {
+            let dt = &p.driver_types;
+            let u = rng.unit();
+            if u < dt.share_timid {
+                (DriverType::Timid, dt.timid)
+            } else if u < dt.share_timid + dt.share_aggressive {
+                (DriverType::Aggressive, dt.aggressive)
+            } else {
+                (DriverType::Normal, crate::params::DriverTypeFactors { time_gap: 1.0, min_gap: 1.0, accel: 1.0, decel: 1.0, v0: 1.0 })
+            }
+        } else {
+            (DriverType::Normal, crate::params::DriverTypeFactors { time_gap: 1.0, min_gap: 1.0, accel: 1.0, decel: 1.0, v0: 1.0 })
+        };
+        let t = c.time_gap.sample(rng) * f.time_gap * w.time_gap_factor;
         Driver {
-            idm_t: c.time_gap.sample(rng) * w.time_gap_factor,
-            idm_s0: c.min_gap,
-            idm_a: c.accel.sample(rng),
-            idm_b: c.decel * w.decel_factor,
+            dtype,
+            idm_t: t,
+            idm_t_mean: t,
+            idm_s0: c.min_gap * f.min_gap,
+            idm_a: c.accel.sample(rng) * f.accel,
+            // b may not exceed the physical maximum.
+            idm_b: (c.decel * f.decel * w.decel_factor).min(0.9 * c.max_decel),
             idm_delta: c.delta,
             coolness: c.coolness,
             max_decel: c.max_decel,
-            v0_factor: c.v0_factor.sample(rng) * w.free_speed_factor,
+            v0_factor: c.v0_factor.sample(rng) * f.v0 * w.free_speed_factor,
             v_max: c.v_max.sample(rng),
             politeness: c.politeness.sample(rng),
             length: c.length.sample(rng),

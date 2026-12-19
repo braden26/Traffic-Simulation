@@ -82,18 +82,69 @@ pub struct VehicleClassParams {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MobilParams {
-    /// Maximum safe deceleration imposed on the new follower (m/s^2). [V]
+    /// Maximum safe deceleration imposed on the new follower (m/s^2), normal
+    /// and timid drivers. [V] literature 2-4; [D] 3 (pass 7 registry).
     pub b_safe: f64,
-    /// Changing threshold (m/s^2). Must be below the smallest IDM a. [V]
+    /// Same, aggressive drivers (m/s^2). [D] 4 (pass 7 registry).
+    pub b_safe_aggressive: f64,
+    /// Changing threshold (m/s^2). Must be below the smallest IDM a.
+    /// [V] 0.1 (MOBIL 2007 paper; pass 6 Section 1.4).
     pub a_thr: f64,
-    /// Keep-kerb bias (m/s^2). 0 for city streets. [V] 0.2 on motorways.
-    pub a_bias_kerb: f64,
+    /// Keep-side law (keep right in RHT, keep left in LHT): use the asymmetric
+    /// MOBIL rule with bias `a_bias`. Region setting; false = symmetric rule
+    /// (passing on both sides allowed, as on most US city streets).
+    pub keep_side_law: bool,
+    /// Asymmetric bias towards the kerb-side lane (m/s^2). [V] 0.3.
+    pub a_bias: f64,
     /// Minimum time between two lane changes of one vehicle (s). [D]
     pub cooldown: f64,
     /// Distance before the lane end where mandatory changes get full urgency (m). [D]
     pub mandatory_horizon: f64,
     /// A follower accepts to slow by up to this to let a mandatory changer in (m/s^2). [D]
     pub courtesy_decel: f64,
+    /// A vehicle stopped at the end of a lane without a connector to its
+    /// route gives up the lane change and re-routes after this time (s). [D]
+    pub stranded_wait: f64,
+}
+
+/// Multipliers of one driver type relative to the class values.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DriverTypeFactors {
+    pub time_gap: f64,
+    pub min_gap: f64,
+    pub accel: f64,
+    pub decel: f64,
+    pub v0: f64,
+}
+
+/// Driver-type mixture for cars (pass 7 registry). The "Agents" paper (2008)
+/// sets are normal T 1.5, s0 2, a 1.4, b 2.0; timid T 1.8, s0 4, a 1.0, b 1.0;
+/// aggressive T 1.0, s0 1, a 2.0, b 3.0 (motorway values) [V]. The city class
+/// values are the normal type; the other types use the same ratios to normal
+/// [D], and v0 x 0.9 / x 1.1 [D]. Mix 70/15/15 [D].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DriverTypeParams {
+    pub share_timid: f64,
+    pub share_aggressive: f64,
+    pub timid: DriverTypeFactors,
+    pub aggressive: DriverTypeFactors,
+}
+
+/// Slow random drift of each car driver's desired time gap T (pass 6
+/// Section 4.3, Jiang et al. 2014: a 2D-IDM with T varying in time between
+/// 0.5 and 1.9 s reproduces the concave growth of speed oscillations along
+/// a platoon). Ornstein-Uhlenbeck process around the driver's own mean T.
+/// The process form and tau / sd are [D]; the range is [V].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimeGapDriftParams {
+    pub enabled: bool,
+    /// Correlation time (s). [D]
+    pub tau: f64,
+    /// Stationary standard deviation around the driver's mean T (s). [D]
+    pub sd: f64,
+    /// Range of T (s). [V] 0.5-1.9.
+    pub min: f64,
+    pub max: f64,
 }
 
 /// HCM two-way-stop critical headway t_c and follow-up headway t_f (s).
@@ -113,13 +164,18 @@ pub struct JunctionParams {
     pub minor_through: GapPair,
     /// Minor-road left turn (far turn) [K] HCM.
     pub minor_far_turn: GapPair,
-    /// Roundabout entry [K] pass 2 Section 7.
+    /// Single-lane roundabout entry. [V] derived from the HCM 6 capacity
+    /// curve c = 1380 exp(-1.02e-3 v_c): t_f = 2.61 s, t_c = 4.98 s (pass 7).
     pub roundabout_entry: GapPair,
+    /// Multilane roundabout entry (HCM curve 1420, 0.91e-3): t_f 2.54, t_c 4.55 (pass 7).
+    pub roundabout_entry_multi: GapPair,
     /// t_c increase for a heavy vehicle when the major road has 1 lane per direction [V].
     pub heavy_tc_add_one_lane: f64,
     /// Same, 2 or more lanes per direction [V].
     pub heavy_tc_add_multi_lane: f64,
-    /// Critical-gap scale per driver (heterogeneity). [D]
+    /// Critical-gap scale per driver (heterogeneity). Pass 7: per-driver SD
+    /// of t_c 0.5-1.0 s; SD 0.13 of the scale gives 0.53-0.92 s over the
+    /// HCM t_c range 4.1-7.1 s. [D]
     pub tc_driver_factor: Normal,
     /// Safety headway between two occupancy windows of one conflict area (s). [D]
     pub conflict_headway: f64,
@@ -157,7 +213,9 @@ pub struct SignalParams {
     pub min_walk: f64,
     /// Start-up lost time per phase (s) [K].
     pub startup_lost_time: f64,
-    /// Base saturation flow (veh/h/lane) [K] HCM.
+    /// Base saturation flow (veh/h/lane). [V] HCM 1,900 pc/h/ln (1,750 in
+    /// small cities, pass 7 registry). Used for signal timing only; the
+    /// simulated flow is emergent.
     pub saturation_flow: f64,
     /// Near-side turn on red after a full stop (pass 5 Section 3.1: allowed by
     /// default in the US, Canada, China, South Korea; prohibited or sign-only
@@ -190,11 +248,25 @@ pub struct PedestrianParams {
     pub neighbour_radius: f64,
     /// Maximum interaction acceleration (m/s^2) [D] numerical safety.
     pub max_accel: f64,
-    /// Crossing start-up time in the critical gap t_c = W / v + t_start (s) [K].
+    /// Start-up and end clearance time t_s in the critical headway
+    /// t_c = L / S_p + t_s (s). [V] HCM 3.0 s (pass 7 Section 2.1).
     pub crossing_start_time: f64,
-    /// Driver yield probability at the reference speed at an unsignalised
-    /// marked crossing [V] 0.404 (US). Use a higher value for strict-yield cities.
+    /// Extra critical headway per extra row of a pedestrian group (s). [V] HCM 2.0.
+    pub group_row_time: f64,
+    /// Crosswalk width per row of pedestrians (m). [V] HCM 8 ft = 2.44 m.
+    pub group_row_width: f64,
+    /// Driver yield probability at the reference speed at a marked crossing
+    /// with legal pedestrian priority (zebra). Region setting: [V] US marked
+    /// crosswalk 0.404 (Minnesota); UK zebra 0.88-0.96 (pass 7 Section 2.2).
     pub driver_yield_at_ref: f64,
+    /// Same, at an unmarked crossing without legal priority (courtesy).
+    /// [V] range 0.05-0.40 (pass 7 Section 2.2); [D] 0.20.
+    pub courtesy_yield_at_ref: f64,
+    /// Log-odds added for a raised crossing (ramp). [D] design effect, pass 7
+    /// Section 2.2 (UK sites with ramps, stripes and narrowing reach 0.97).
+    pub yield_raised_logit: f64,
+    /// Log-odds added for a visually narrowed carriageway at the crossing. [D]
+    pub yield_narrowed_logit: f64,
     /// Reference speed for driver_yield_at_ref (m/s) [D] 25 mph.
     pub driver_yield_ref_speed: f64,
     /// Log-odds change per m/s of vehicle speed [V] -21 % odds per mph.
@@ -219,11 +291,11 @@ pub struct CyclistParams {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TransitParams {
-    /// Boarding time per passenger, smart card (s) [V] TCRP RRD 116.
+    /// Boarding time per passenger, smart card (s) [V] TCQSM default 2.75 (pass 7).
     pub board_smart_card: f64,
     /// Boarding time per passenger, cash (s) [V] 4.2-4.6.
     pub board_cash: f64,
-    /// Boarding time per passenger, no fare / prepaid (s) [V] 1.6-1.75.
+    /// Boarding time per passenger, no fare / prepaid (s) [V] 1.75 (pass 7).
     pub board_free: f64,
     /// Alighting time per passenger per door stream (s) [V] 0.5-1.6.
     pub alight: f64,
@@ -297,6 +369,8 @@ pub struct Params {
     pub tram: VehicleClassParams,
     pub bicycle: VehicleClassParams,
     pub escooter: VehicleClassParams,
+    pub driver_types: DriverTypeParams,
+    pub time_gap_drift: TimeGapDriftParams,
     pub mobil: MobilParams,
     pub junction: JunctionParams,
     pub signal: SignalParams,
@@ -332,7 +406,7 @@ impl Default for Params {
                 delta: 4.0,
                 coolness: 0.99,
                 max_decel: 9.0,
-                politeness: Uniform { min: 0.0, max: 0.5 },
+                politeness: Uniform { min: 0.2, max: 0.6 },
                 length: Normal::new(4.5, 0.3, 3.6, 5.4),
                 width: 1.8,
                 lane_change_duration: 3.0,
@@ -349,7 +423,7 @@ impl Default for Params {
                 delta: 4.0,
                 coolness: 0.99,
                 max_decel: 7.0,
-                politeness: Uniform { min: 0.2, max: 0.5 },
+                politeness: Uniform { min: 0.2, max: 0.6 },
                 length: Normal::new(14.0, 2.0, 10.0, 18.0),
                 width: 2.55,
                 lane_change_duration: 4.5,
@@ -366,7 +440,7 @@ impl Default for Params {
                 delta: 4.0,
                 coolness: 0.99,
                 max_decel: 6.0,
-                politeness: Uniform { min: 0.3, max: 0.5 },
+                politeness: Uniform { min: 0.3, max: 0.6 },
                 length: Normal::fixed(12.0),
                 width: 2.55,
                 lane_change_duration: 4.0,
@@ -401,13 +475,15 @@ impl Default for Params {
                 delta: 4.0,
                 coolness: 0.99,
                 max_decel: 6.0,
-                politeness: Uniform { min: 0.0, max: 0.5 },
+                politeness: Uniform { min: 0.2, max: 0.6 },
                 length: Normal::fixed(1.8),
                 width: 0.65,
                 lane_change_duration: 1.5,
                 heavy: false,
             },
-            // Pass 3 Section 4 [V]: v0 N(15.4, 3.9) km/h, length 1.2 m, a about 1.0.
+            // Pass 3 Section 4 / pass 7 Section 2.7 [V]: v0 N(15.4, 3.9) km/h, clamped
+            // to the legal maximum of the region: 25 km/h (FR, NL, ES, AT, BE) by
+            // default; set v_max.max to 20 km/h for DE, IT, DK, SE.
             escooter: VehicleClassParams {
                 v0_factor: Normal::fixed(1.0),
                 v_max: Normal::new(15.4 * KMH, 3.9 * KMH, 9.0 * KMH, 25.0 * KMH),
@@ -418,29 +494,40 @@ impl Default for Params {
                 delta: 4.0,
                 coolness: 0.99,
                 max_decel: 5.0,
-                politeness: Uniform { min: 0.0, max: 0.5 },
+                politeness: Uniform { min: 0.2, max: 0.6 },
                 length: Normal::fixed(1.2),
                 width: 0.6,
                 lane_change_duration: 1.5,
                 heavy: false,
             },
+            driver_types: DriverTypeParams {
+                share_timid: 0.15,
+                share_aggressive: 0.15,
+                timid: DriverTypeFactors { time_gap: 1.8 / 1.5, min_gap: 4.0 / 2.0, accel: 1.0 / 1.4, decel: 1.0 / 2.0, v0: 0.9 },
+                aggressive: DriverTypeFactors { time_gap: 1.0 / 1.5, min_gap: 1.0 / 2.0, accel: 2.0 / 1.4, decel: 3.0 / 2.0, v0: 1.1 },
+            },
+            time_gap_drift: TimeGapDriftParams { enabled: true, tau: 30.0, sd: 0.15, min: 0.5, max: 1.9 },
             mobil: MobilParams {
-                b_safe: 4.0,
-                a_thr: 0.2,
-                a_bias_kerb: 0.0,
+                b_safe: 3.0,
+                b_safe_aggressive: 4.0,
+                a_thr: 0.1,
+                keep_side_law: false,
+                a_bias: 0.3,
                 cooldown: 4.0,
                 mandatory_horizon: 120.0,
                 courtesy_decel: 2.0,
+                stranded_wait: 20.0,
             },
             junction: JunctionParams {
                 major_far_turn: GapPair { t_c: 4.1, t_f: 2.2 },
                 minor_near_turn: GapPair { t_c: 6.2, t_f: 3.3 },
                 minor_through: GapPair { t_c: 6.5, t_f: 4.0 },
                 minor_far_turn: GapPair { t_c: 7.1, t_f: 3.5 },
-                roundabout_entry: GapPair { t_c: 4.0, t_f: 2.6 },
+                roundabout_entry: GapPair { t_c: 4.98, t_f: 2.61 },
+                roundabout_entry_multi: GapPair { t_c: 4.55, t_f: 2.54 },
                 heavy_tc_add_one_lane: 1.0,
                 heavy_tc_add_multi_lane: 2.0,
-                tc_driver_factor: Normal::new(1.0, 0.1, 0.75, 1.25),
+                tc_driver_factor: Normal::new(1.0, 0.13, 0.7, 1.3),
                 conflict_headway: 1.0,
                 foe_horizon: 12.0,
                 request_time: 6.0,
@@ -473,8 +560,13 @@ impl Default for Params {
                 relaxation_time: 0.54,
                 neighbour_radius: 6.0,
                 max_accel: 5.0,
-                crossing_start_time: 2.0,
+                crossing_start_time: 3.0,
+                group_row_time: 2.0,
+                group_row_width: 8.0 * 0.3048,
                 driver_yield_at_ref: 0.404,
+                courtesy_yield_at_ref: 0.20,
+                yield_raised_logit: 1.0,
+                yield_narrowed_logit: 0.7,
                 driver_yield_ref_speed: 25.0 * 0.44704,
                 // ln(0.79) per mph = -0.2357 per mph = -0.5273 per m/s.
                 driver_yield_speed_coef: -0.5273,
@@ -488,9 +580,9 @@ impl Default for Params {
                 lateral_speed: 0.6,
             },
             transit: TransitParams {
-                board_smart_card: 2.7,
+                board_smart_card: 2.75,
                 board_cash: 4.4,
-                board_free: 1.7,
+                board_free: 1.75,
                 alight: 1.0,
                 door_open_close: 3.5,
                 crowding_penalty: 0.5,
@@ -552,7 +644,15 @@ impl Params {
                 e.push(format!("{name}: time_gap, min_gap and length must be positive"));
             }
         }
-        if self.mobil.b_safe >= self.car.max_decel {
+        let dt = &self.driver_types;
+        if dt.share_timid < 0.0 || dt.share_aggressive < 0.0 || dt.share_timid + dt.share_aggressive > 1.0 {
+            e.push("driver_types shares must be in [0, 1] and sum to at most 1".into());
+        }
+        let d = &self.time_gap_drift;
+        if d.enabled && (d.tau <= 0.0 || d.sd < 0.0 || d.min <= 0.0 || d.max < d.min) {
+            e.push("time_gap_drift: tau > 0, sd >= 0, 0 < min <= max".into());
+        }
+        if self.mobil.b_safe_aggressive >= self.car.max_decel {
             e.push("mobil.b_safe must be below the maximum deceleration (baseline 3.2)".into());
         }
         e

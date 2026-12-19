@@ -56,6 +56,11 @@ pub fn iidm(p: &Idm, v: f64, v0: f64, gap: f64, v_lead: f64) -> f64 {
     if !gap.is_finite() {
         return a_free;
     }
+    // Extra rule (Treiber & Kesting 2026, pass 6 Section 1.3): a stopped
+    // vehicle closer than s0 stays stopped. It wins over all other rules.
+    if v <= 0.0 && gap < p.s0 {
+        return 0.0;
+    }
     let s = gap.max(MIN_GAP);
     let z = desired_gap(p, v, v - v_lead) / s;
     let v0 = v0.max(0.01);
@@ -96,6 +101,9 @@ pub fn cah(v: f64, v_lead: f64, a_lead: f64, gap: f64, a_max: f64) -> f64 {
 /// The result is clamped to [-b_max, a].
 pub fn acc(p: &Idm, v: f64, v0: f64, gap: f64, v_lead: f64, a_lead: f64) -> f64 {
     let a_iidm = iidm(p, v, v0, gap, v_lead);
+    if v <= 0.0 && gap.is_finite() && gap < p.s0 {
+        return 0.0; // stopped-and-close rule wins (see `iidm`)
+    }
     if !gap.is_finite() || p.coolness <= 0.0 {
         return a_iidm.clamp(-p.b_max, p.a);
     }
@@ -274,5 +282,15 @@ mod tests {
         assert!((time_to_cover(8.0, 0.0, 2.0, 100.0) - 8f64.sqrt()).abs() < 1e-12);
         // Reaches v_max = 2 after 1 m (t = 1 s), then 9 m at 2 m/s.
         assert!((time_to_cover(10.0, 0.0, 2.0, 2.0) - 5.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stopped_and_close_stays_stopped() {
+        let p = Idm { t_gap: 1.0, s0: 2.0, a: 1.5, b: 2.0, delta: 4.0, coolness: 0.99, b_max: 9.0 };
+        // Leader moving away fast: without the rule CAH could give a positive value.
+        assert_eq!(acc(&p, 0.0, 13.9, 1.0, 5.0, 1.5), 0.0);
+        assert_eq!(iidm(&p, 0.0, 13.9, 1.0, 5.0), 0.0);
+        // At s0 or more the vehicle may start.
+        assert!(acc(&p, 0.0, 13.9, 6.0, 5.0, 1.5) > 0.0);
     }
 }

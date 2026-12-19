@@ -127,11 +127,11 @@ mod tests {
     #[test]
     fn dwell_formula() {
         let p = Params::default().transit;
-        // 10 boarders at 2.7 s, 4 alighters at 1.0 s through another door: 3.5 + 27 = 30.5 s.
+        // 10 boarders at 2.75 s, 4 alighters at 1.0 s through another door: 3.5 + 27.5 = 31 s.
         let d = dwell_estimate(&line(), 10, 4, 20, &p);
-        assert!((d - 30.5).abs() < 1e-9, "{d}");
+        assert!((d - 31.0).abs() < 1e-9, "{d}");
         // Crowded (load 50 > 1.4 x 30 = 42): +0.5 s per boarder.
         let d = dwell_estimate(&line(), 10, 0, 45, &p);
-        assert!((d - (3.5 + 10.0 * 3.2)).abs() < 1e-9, "{d}");
+        assert!((d - (3.5 + 10.0 * 3.25)).abs() < 1e-9, "{d}");
     }
 }

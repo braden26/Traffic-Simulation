@@ -25,6 +25,16 @@ fn main() {
             }
             (g, 2700.0)
         }
+        "awsc" | "unc" => {
+            let control = if which == "awsc" { NodeControl::AllWayStop } else { NodeControl::Uncontrolled };
+            let mut g = scenarios::grid(2, 2, 120.0, control, vec![LaneSpec::road()], ControlMode::FixedTime, Params::default(), 9);
+            let entries = g.entries.clone();
+            let exits = g.exits.clone();
+            for (i, &e) in entries.iter().enumerate() {
+                g.sim.add_flow(VehicleClass::Car, e, exits[(i + 3) % exits.len()], 150.0, 0.0, 1200.0);
+            }
+            (g, 1800.0)
+        }
         _ => {
             let mut p = Params::default();
             p.sim.left_hand_traffic = true;
@@ -45,6 +55,15 @@ fn main() {
     let mut reported = false;
     while g.sim.time < t_end {
         g.sim.step();
+        if let (Ok(ids), Ok(t0), Ok(t1)) = (std::env::var("TRACE_VEH"), std::env::var("TRACE_T0"), std::env::var("TRACE_T1")) {
+            let (t0, t1): (f64, f64) = (t0.parse().unwrap(), t1.parse().unwrap());
+            if g.sim.time >= t0 && g.sim.time <= t1 {
+                for id in ids.split(',').map(|x| x.parse::<usize>().unwrap()) {
+                    let v = &g.sim.vehicles[id];
+                    println!("t={:.2} veh {} {:?} lane {} s {:.2} v {:.2} a {:.2} plan {:?} committed {:?} T {:.2} s0 {:.1} type {:?}", g.sim.time, id, v.class, v.lane, v.s, v.v, v.a, v.plan_next, v.committed, v.driver.idm_t, v.driver.idm_s0, v.driver.dtype);
+                }
+            }
+        }
         if !reported && g.sim.vehicles.iter().any(|v| v.alive && v.stuck_time > limit) {
             reported = true;
             println!("t={}", g.sim.time);

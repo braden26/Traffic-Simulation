@@ -386,6 +386,11 @@ impl Simulation {
                         if !(k.i_yield || yield_all) {
                             continue;
                         }
+                        // All-way stop: the order is first-stopped first-served
+                        // (checked above); an uncommitted foe must stop and wait.
+                        if control == NodeControl::AllWayStop {
+                            continue;
+                        }
                         if win.t_in > jp.foe_horizon {
                             continue;
                         }
@@ -440,22 +445,19 @@ impl Simulation {
                 }
                 continue;
             }
-            if !po.waiting || !veh_yields {
+            // Courtesy stops happen at unmarked crossings too.
+            if !po.waiting || (!veh_yields && cr.control != CrossingControl::Uncontrolled) {
                 continue;
             }
             // A waiting pedestrian whose path crosses my zone.
             let yields = match cr.control {
                 CrossingControl::Signal => walk_green,
-                CrossingControl::Zebra => {
+                CrossingControl::Zebra | CrossingControl::Uncontrolled => {
                     let v = &self.vehicles[id];
-                    let pp = &self.params.pedestrian;
-                    let logit = (pp.driver_yield_at_ref / (1.0 - pp.driver_yield_at_ref)).ln()
-                        + pp.driver_yield_speed_coef * (v.v - pp.driver_yield_ref_speed);
-                    let prob = 1.0 / (1.0 + (-logit).exp());
+                    let prob = driver_yield_probability(&self.params.pedestrian, cr.control, cr.design, v.v);
                     // One draw per (driver, pedestrian) encounter.
-                    keyed_u01(self.seed, stream::PED_YIELD, v.agent_key, po.ped as u64) < prob
+                    keyed_u01(self.seed, stream::PED_YIELD, v.agent_key, self.peds[po.ped].key) < prob
                 }
-                CrossingControl::Uncontrolled => false,
             };
             if yields {
                 return false;
@@ -463,6 +465,26 @@ impl Simulation {
         }
         true
     }
+}
+
+/// Probability that a driver at speed `v` (m/s) yields to a waiting pedestrian
+/// at an unsignalised crossing (pass 7 Section 2.2):
+/// logit = logit(base at ref speed) + design terms + coef * (v - v_ref).
+/// The base is the zebra value (legal priority, stripes) or the courtesy value.
+pub fn driver_yield_probability(pp: &crate::params::PedestrianParams, control: CrossingControl, design: crate::network::CrossingDesign, v: f64) -> f64 {
+    let base = match control {
+        CrossingControl::Zebra => pp.driver_yield_at_ref,
+        _ => pp.courtesy_yield_at_ref,
+    }
+    .clamp(1e-6, 1.0 - 1e-6);
+    let mut logit = (base / (1.0 - base)).ln() + pp.driver_yield_speed_coef * (v - pp.driver_yield_ref_speed);
+    if design.raised {
+        logit += pp.yield_raised_logit;
+    }
+    if design.narrowed {
+        logit += pp.yield_narrowed_logit;
+    }
+    1.0 / (1.0 + (-logit).exp())
 }
 
 /// Occupancy window of a pedestrian for the zone [b, e] (a->b frame) of a crossing.
