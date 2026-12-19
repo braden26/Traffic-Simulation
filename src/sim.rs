@@ -531,12 +531,19 @@ impl Simulation {
 
     /// Lateral overlap test between a vehicle and an occupancy entry.
     pub(crate) fn lat_overlap(&self, me: &Vehicle, my_lat: f64, o: &Occ) -> bool {
+        // Two motor vehicles in one lane always interact: a car that has begun a
+        // lane change is committed to the target lane (MOBIL assumes the new
+        // follower reacts at once), and its shadow stays in the old lane until
+        // the change ends. Lateral filtering applies only to micro-vehicles.
+        if !me.class.is_micro() && !o.micro {
+            return true;
+        }
         let cp = &self.params.cyclist;
         let clearance = match (me.class.is_micro(), o.micro) {
             (true, true) => cp.bike_bike_clearance,
             (false, true) => me.driver.pass_clearance,
             (true, false) => 0.3,
-            (false, false) => 0.2,
+            (false, false) => unreachable!(),
         };
         (my_lat - o.lat).abs() < (me.driver.width + o.width) / 2.0 + clearance
     }
@@ -915,6 +922,10 @@ impl Simulation {
                 let (n_cost, _) = self.lane_cost(id, n);
                 let mandatory = cur_cost > 0 && n_cost < cur_cost && (side as i32) == cur_dir;
                 if n_cost > cur_cost && remaining < mp.mandatory_horizon * (n_cost as f64 + 1.0) {
+                    continue;
+                }
+                // A transit vehicle does not leave the lane of its next stop.
+                if n_cost > cur_cost && v.transit.is_some() {
                     continue;
                 }
                 if !mandatory && remaining < 20.0 {
@@ -1448,8 +1459,15 @@ impl Simulation {
                         }
                     }
                     PathRef::Crossing(x) => {
-                        if self.crossing_occ[x].iter().any(|p| p.on && p.s + p.radius > k.other_begin + 0.1 && p.s - p.radius < k.other_end - 0.1) {
+                        if let Some(p) = self.crossing_occ[x].iter().find(|p| p.on && p.s + p.radius > k.other_begin + 0.1 && p.s - p.radius < k.other_end - 0.1) {
                             pc += 1;
+                            if std::env::var_os("TS_DEBUG").is_some() {
+                                let v = &self.vehicles[inside[0]];
+                                eprintln!(
+                                    "t={:.2} ped conflict crossing {} ctl {:?} lane {} veh {} s {:.2} v {:.2} a {:.2} committed {:?} | ped {} s {:.2} dir {} speed {:.2} committed {} area [{:.2},{:.2}] my [{:.2},{:.2}]",
+                                    self.time, x, self.net.crossings[x].control, l, v.id, v.s, v.v, v.a, v.committed, p.ped, p.s, p.dir, p.speed, p.committed, k.other_begin, k.other_end, k.my_begin, k.my_end
+                                );
+                            }
                         }
                     }
                 }

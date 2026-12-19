@@ -163,14 +163,10 @@ impl Simulation {
         for k in &cr.conflicts {
             let PathRef::Lane(c) = k.other else { continue };
             let Some(mine) = ped_window(&me, k.my_begin, k.my_end, cr.length) else { continue };
-            let mut users: Vec<usize> = self.occ[c].iter().filter(|o| o.main).map(|o| o.veh).collect();
-            if let Some(from) = self.net.lanes[c].from_lane {
-                users.extend(self.occ[from].iter().filter(|o| o.main && self.vehicles[o.veh].plan_next == Some(c)).map(|o| o.veh));
-            }
-            for u in users {
+            for u in self.users_of_connector(c) {
                 let w = &self.vehicles[u];
                 let Some(win) = self.vehicle_window(u, c, k.other_begin, k.other_end, true) else { continue };
-                let committed = w.committed == Some(c) || w.lane == c;
+                let committed = w.committed == Some(c) || self.dist_to_connector(u, c).map_or(false, |d| d <= 0.0);
                 if committed {
                     if win.overlaps(&mine, h) {
                         return (false, false);
@@ -184,7 +180,9 @@ impl Simulation {
                 } else {
                     // Priority crossing: avoid vehicles that cannot stop.
                     let d = self.dist_to_connector(u, c).unwrap_or(0.0) + k.other_begin;
-                    let can_stop = d > w.v * w.v / (2.0 * 3.0) + 1.0;
+                    // Stopping distance at 3 m/s2 plus 0.5 s reaction; a stopped
+                    // vehicle can always stay stopped.
+                    let can_stop = w.v < 0.5 || d > w.v * w.v / (2.0 * 3.0) + 0.5 * w.v;
                     if !can_stop && win.overlaps(&mine, h) {
                         return (false, false);
                     }
@@ -202,13 +200,13 @@ impl Simulation {
             return true;
         }
         let pp = &self.params.pedestrian;
-        let u_early = keyed_u01(self.seed, stream::PED_VIOLATION, pid as u64 ^ (p.depart_time.to_bits()), 0);
+        let u_early = keyed_u01(self.seed, stream::PED_VIOLATION, p.key, 0);
         if wait < 10.0 && u_early < pp.red_violation_early {
             // Tolerance spread over the first 10 s.
             return wait >= 10.0 * u_early / pp.red_violation_early;
         }
         if wait > 20.0 {
-            let u = keyed_u01(self.seed, stream::PED_VIOLATION, pid as u64, self.tick);
+            let u = keyed_u01(self.seed, stream::PED_VIOLATION, p.key, self.tick);
             return u < pp.red_violation_late_rate * self.params.sim.dt;
         }
         false
@@ -270,6 +268,7 @@ impl Simulation {
         }
         // Forces.
         let mut acc = vec![Vec2::ZERO; n];
+        let mut hold: Vec<Option<f64>> = vec![None; n];
         for pid in 0..n {
             let p = &self.peds[pid];
             if !p.alive {
@@ -332,6 +331,41 @@ impl Simulation {
                     dir = Vec2::ZERO;
                 }
             }
+            // Safety net on a crossing: do not step into a lane strip that a
+            // vehicle body occupies now (the vehicle may have slowed after the
+            // commit). Wait at the strip edge until it is clear.
+            if let Some(x) = edge.crossing {
+                for k in &self.net.crossings[x].conflicts {
+                    let PathRef::Lane(c) = k.other else { continue };
+                    let (zb, ze) = if forward { (k.my_begin, k.my_end) } else { (len - k.my_end, len - k.my_begin) };
+                    let front = s_dir + p.radius;
+                    if front > zb + 0.05 || zb - front > 1.5 {
+                        continue; // inside already (keep clearing) or not near yet
+                    }
+                    // Time for me to clear the strip if I go on now.
+                    let t_clear = (ze - (s_dir - p.radius)) / p.v_pref.max(0.5);
+                    let h = self.params.junction.conflict_headway;
+                    let vehicle_due = self.users_of_connector(c).into_iter().any(|u| {
+                        let w = &self.vehicles[u];
+                        let committed = w.committed == Some(c) || self.dist_to_connector(u, c).map_or(false, |d| d <= 0.0);
+                        committed
+                            && self
+                                .vehicle_window(u, c, k.other_begin, k.other_end, true)
+                                .map_or(false, |win| win.t_in < t_clear + h)
+                    });
+                    if vehicle_due || self.path_occupied(PathRef::Lane(c), k.other_begin, k.other_end, usize::MAX) {
+                        let st = zb - p.radius - 0.05;
+                        hold[pid] = Some(hold[pid].map_or(st, |h: f64| h.min(st)));
+                    }
+                }
+                if let Some(st) = hold[pid] {
+                    let remaining = (st - s_dir).max(0.0);
+                    speed = speed.min(remaining / pp.relaxation_time.max(0.1));
+                    if remaining < 0.05 {
+                        dir = Vec2::ZERO;
+                    }
+                }
+            }
             let goal = (dir * speed - p.vel) * (1.0 / pp.relaxation_time);
             acc[pid] = goal + force;
         }
@@ -363,7 +397,21 @@ impl Simulation {
                     p.vel = p.vel - nrm * vn;
                 }
             }
-            let _ = forward;
+            // Hard stop at a held strip edge.
+            if let Some(st) = hold[pid] {
+                let (s_now, _) = edge.geom.project(p.pos);
+                let s_dir_now = if forward { s_now } else { edge.geom.length() - s_now };
+                if s_dir_now > st {
+                    let s_geom = if forward { st } else { edge.geom.length() - st };
+                    let (_, lat_now) = edge.geom.project(p.pos);
+                    let t = edge.geom.tangent_at(s_geom);
+                    p.pos = edge.geom.point_at(s_geom) + t.perp_left() * lat_now;
+                    let vt = p.vel.dot(t);
+                    if vt * (if forward { 1.0 } else { -1.0 }) > 0.0 {
+                        p.vel = p.vel - t * vt;
+                    }
+                }
+            }
         }
         // Edge transitions and arrivals.
         for pid in 0..n {

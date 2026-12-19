@@ -46,6 +46,26 @@ impl Simulation {
         if v.lane == c {
             return Some(-v.s);
         }
+        // Body still over `c`: the front has moved on, the tail has not.
+        // (Same walk as the occupancy index: stop once the rear is on a lane.)
+        let mut front = v.s;
+        let mut rear = v.s - v.driver.length;
+        for t in v.tail.iter().flatten() {
+            if rear >= 0.0 {
+                break;
+            }
+            let tl = self.net.lanes[*t].length;
+            front += tl;
+            rear += tl;
+            if *t == c {
+                return Some(-front);
+            }
+        }
+        // Lane-change shadow in the lane being left.
+        if v.lc_from == Some(c) {
+            let scale = self.net.lanes[c].length / self.net.lanes[v.lane].length;
+            return Some(-v.s * scale);
+        }
         let from = self.net.lanes[c].from_lane?;
         if v.lane == from && v.plan_next == Some(c) {
             return Some(self.net.lanes[from].length - v.s);
@@ -73,12 +93,29 @@ impl Simulation {
 
     /// Vehicles relevant to a connector path: on it (not yet past the zone end)
     /// or approaching it on its from-lane with it as their plan.
-    fn users_of_connector(&self, c: LaneId) -> Vec<VehicleId> {
-        let mut out: Vec<VehicleId> = self.occ[c].iter().filter(|o| o.main).map(|o| o.veh).collect();
+    pub(crate) fn users_of_connector(&self, c: LaneId) -> Vec<VehicleId> {
+        // Every body on `c` (main entries, tails and lane-change shadows).
+        let mut out: Vec<VehicleId> = Vec::new();
+        for o in &self.occ[c] {
+            if !out.contains(&o.veh) {
+                out.push(o.veh);
+            }
+        }
         if let Some(from) = self.net.lanes[c].from_lane {
+            // Front to back. Vehicles queued behind a stopped, uncommitted motor
+            // vehicle cannot arrive before it moves: leave them out (their free
+            // arrival estimate would be false and could block foes for ever).
+            let jp = &self.params.junction;
             for o in &self.occ[from] {
-                if o.main && self.vehicles[o.veh].plan_next == Some(c) {
+                if !o.main {
+                    continue;
+                }
+                let w = &self.vehicles[o.veh];
+                if w.plan_next == Some(c) {
                     out.push(o.veh);
+                }
+                if !o.micro && w.committed.is_none() && w.v < jp.stop_speed.max(1.0) {
+                    break;
                 }
             }
         }
@@ -116,9 +153,12 @@ impl Simulation {
             }
             let Some(c) = v.plan_next else { continue };
             let Some(node) = self.net.lanes[c].node else { continue };
-            // Signal nodes do not need the token: the controller orders them.
-            if self.net.lanes[c].signal_group.is_some() {
-                continue;
+            // At a signal only a vehicle with a green aspect can hold the token
+            // (e.g. two opposing permissive turns that each yield to the other).
+            if let Some(g) = self.net.lanes[c].signal_group {
+                if self.signals.aspect(g) != Aspect::Green {
+                    continue;
+                }
             }
             if best[node].map_or(true, |(w, _)| v.wait_time > w) {
                 best[node] = Some((v.wait_time, id));
@@ -153,6 +193,19 @@ impl Simulation {
             }
             let v = &self.vehicles[id];
             let request = self.request_distance(id);
+            // Only the front vehicle of a queue decides: a vehicle behind an
+            // uncommitted leader cannot enter first, and a commit with a free
+            // arrival estimate would block foes with a false window.
+            let behind_uncommitted = self.occ[v.lane].iter().any(|o| {
+                o.main && o.veh != id && o.pos > v.s && self.vehicles[o.veh].committed.is_none() && self.lat_overlap(v, v.lat, o)
+            });
+            if behind_uncommitted {
+                if v.committed.is_some() && d > 0.0 {
+                    self.vehicles[id].committed = None;
+                    self.release_reservation(id);
+                }
+                continue;
+            }
             if v.committed == Some(c) {
                 // Re-check the signal for committed vehicles that have not entered.
                 if !self.signal_still_ok(id, c, d) {
@@ -272,7 +325,7 @@ impl Simulation {
                 }
                 for u in self.users_of_connector(other) {
                     let w = &self.vehicles[u];
-                    if w.committed.is_none() && w.stopped_at_line && (w.stop_time < my_t || (w.stop_time == my_t && u < id)) {
+                    if w.committed.is_none() && w.lane != other && self.dist_to_connector(u, other).map_or(false, |d| d > 0.0) && w.stopped_at_line && (w.stop_time < my_t || (w.stop_time == my_t && u < id)) {
                         return false;
                     }
                 }
@@ -322,7 +375,7 @@ impl Simulation {
                         }
                         let w = &self.vehicles[u];
                         let Some(win) = self.vehicle_window(u, o, k.other_begin, k.other_end, true) else { continue };
-                        let committed = w.committed == Some(o) || w.lane == o;
+                        let committed = w.committed == Some(o) || self.dist_to_connector(u, o).map_or(false, |d| d <= 0.0);
                         if committed {
                             if win.overlaps(&mine, h) {
                                 return false;

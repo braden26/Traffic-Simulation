@@ -157,3 +157,165 @@ fn all_way_stop_and_uncontrolled_resolve_without_deadlock() {
         assert!(st.arrived as f64 > 0.9 * st.spawned as f64, "{control:?}: arrived {} of {}", st.arrived, st.spawned);
     }
 }
+
+fn assert_safe(sim: &traffic_sim::Simulation, what: &str) {
+    let st = &sim.stats;
+    assert_eq!(st.overlaps, 0, "{what}: vehicle overlaps");
+    assert_eq!(st.conflict_overlaps, 0, "{what}: two vehicles inside one conflict area");
+    assert_eq!(st.ped_conflicts, 0, "{what}: vehicle and pedestrian inside one conflict area");
+    let stuck = sim.vehicles.iter().filter(|v| v.alive && v.stuck_time > 300.0).count();
+    assert_eq!(stuck, 0, "{what}: vehicles stuck for 5 minutes");
+}
+
+#[test]
+fn multilane_max_pressure_grid_with_lane_changes() {
+    let lanes = vec![LaneSpec::road(), LaneSpec::motor()];
+    let mut g = scenarios::grid(3, 3, 200.0, NodeControl::Signal, lanes, ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 }, Params::default(), 21);
+    let entries = g.entries.clone();
+    let exits = g.exits.clone();
+    for (i, &e) in entries.iter().enumerate() {
+        for k in [3, 6, 9] {
+            g.sim.add_flow(VehicleClass::Car, e, exits[(i + k) % exits.len()], 80.0, 0.0, 1800.0);
+        }
+        g.sim.add_flow(VehicleClass::Truck, e, exits[(i + 4) % exits.len()], 15.0, 0.0, 1800.0);
+    }
+    let wn = g.walk_nodes.clone();
+    for i in 0..wn.len().min(6) {
+        g.sim.add_ped_flow(wn[i], wn[(i + wn.len() / 2) % wn.len()], 40.0, 0.0, 1800.0);
+    }
+    g.sim.run_for(2700.0);
+    eprintln!("{:?} active {}", g.sim.stats, g.sim.active_vehicles());
+    assert_safe(&g.sim, "max-pressure grid");
+    assert!(g.sim.stats.lane_changes > 100, "lane changes {}", g.sim.stats.lane_changes);
+    assert!(g.sim.stats.arrived as f64 > 0.95 * g.sim.stats.spawned as f64);
+}
+
+#[test]
+fn zebra_crossings_with_pedestrians_and_left_hand_traffic() {
+    for lht in [false, true] {
+        let mut p = Params::default();
+        p.sim.left_hand_traffic = lht;
+        let mut g = scenarios::grid(2, 2, 150.0, NodeControl::Uncontrolled, vec![LaneSpec::road()], ControlMode::FixedTime, p, 5);
+        let entries = g.entries.clone();
+        let exits = g.exits.clone();
+        for (i, &e) in entries.iter().enumerate() {
+            g.sim.add_flow(VehicleClass::Car, e, exits[(i + 3) % exits.len()], 100.0, 0.0, 1500.0);
+            g.sim.add_flow(VehicleClass::Bicycle, e, exits[(i + 2) % exits.len()], 20.0, 0.0, 1500.0);
+        }
+        let wn = g.walk_nodes.clone();
+        for i in 0..wn.len() {
+            g.sim.add_ped_flow(wn[i], wn[(i + wn.len() / 2) % wn.len()], 30.0, 0.0, 1500.0);
+        }
+        g.sim.run_for(2100.0);
+        eprintln!("lht={lht}: {:?}", g.sim.stats);
+        assert_safe(&g.sim, if lht { "LHT zebra grid" } else { "RHT zebra grid" });
+        assert!(g.sim.stats.ped_arrived as f64 > 0.9 * g.sim.stats.ped_spawned as f64);
+        assert!(g.sim.stats.arrived as f64 > 0.9 * g.sim.stats.spawned as f64);
+    }
+}
+
+#[test]
+fn bus_line_boards_passengers_and_traffic_passes_the_stop() {
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::transit::{Fare, Line};
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let m = b.add_node(Vec2::new(600.0, 0.0), NodeControl::Priority);
+    let e = b.add_node(Vec2::new(1200.0, 0.0), NodeControl::Priority);
+    let l1 = b.add_link(LinkSpec::new(a, m, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let l2 = b.add_link(LinkSpec::new(m, e, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let net = b.build(&p).unwrap();
+    let mut sim = traffic_sim::Simulation::new(net, p, 4);
+    let s1 = sim.add_stop("A", sim.net.links[l1].lanes[0], 300.0, false);
+    let s2 = sim.add_stop("B", sim.net.links[l2].lanes[0], 300.0, true);
+    let line = sim.add_line(Line {
+        id: 0,
+        name: "10".into(),
+        class: VehicleClass::Bus,
+        route: vec![l1, l2],
+        stops: vec![s1, s2],
+        fare: Fare::SmartCard,
+        board_streams: 1,
+        alight_streams: 1,
+        capacity: 80,
+        seats: 30,
+        alight_share: 0.3,
+        signal_priority: false,
+    });
+    sim.set_stop_demand(s1, line, 120.0);
+    sim.set_stop_demand(s2, line, 60.0);
+    sim.add_flow(VehicleClass::Car, l1, l2, 600.0, 0.0, 1800.0);
+    let mut t_next = 0.0;
+    while sim.time < 2400.0 {
+        if sim.time >= t_next && sim.time < 1800.0 {
+            sim.dispatch(line);
+            t_next += 300.0;
+        }
+        sim.step();
+    }
+    eprintln!("{:?}", sim.stats);
+    assert_safe(&sim, "bus corridor");
+    assert!(sim.stats.boardings > 30, "boardings {}", sim.stats.boardings);
+    assert!(sim.stats.alightings > 0);
+    assert!(sim.stats.lane_changes > 0, "cars must pass the stopped bus");
+    assert!(sim.stats.arrived as f64 > 0.95 * sim.stats.spawned as f64);
+}
+
+#[test]
+fn turn_on_red_only_where_allowed() {
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::signals::auto_plan;
+    let run = |allowed: bool| -> u64 {
+        let mut p = Params::default();
+        p.signal.turn_on_red = allowed;
+        let mut b = NetworkBuilder::new();
+        let c = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Signal);
+        let w = b.add_node(Vec2::new(-300.0, 0.0), NodeControl::Priority);
+        let e = b.add_node(Vec2::new(300.0, 0.0), NodeControl::Priority);
+        let s = b.add_node(Vec2::new(0.0, -300.0), NodeControl::Priority);
+        let n = b.add_node(Vec2::new(0.0, 300.0), NodeControl::Priority);
+        let (wi, _wo) = b.add_road(w, c, vec![LaneSpec::motor()], 0, 0.0);
+        let (_eo, ei) = b.add_road(c, e, vec![LaneSpec::motor()], 0, 0.0);
+        let (si, _so) = b.add_road(s, c, vec![LaneSpec::motor()], 0, 0.0);
+        let (no, _ni) = b.add_road(c, n, vec![LaneSpec::motor()], 0, 0.0);
+        let _ = (ei, no);
+        let mut net = b.build(&p).unwrap();
+        // East-west first (phase A), so the southern approach starts on red.
+        let mut ctl = auto_plan(&mut net, c, ControlMode::FixedTime, &p);
+        for ph in &mut ctl.phases {
+            ph.green = 40.0;
+        }
+        let mut sim = traffic_sim::Simulation::new(net, p, 8);
+        sim.add_controller(ctl);
+        // Southern approach turning right (near side, RHT) towards the east.
+        sim.add_flow(VehicleClass::Car, si, _eo, 300.0, 0.0, 600.0);
+        sim.add_flow(VehicleClass::Car, wi, _eo, 300.0, 0.0, 600.0);
+        // Count right-turners that enter during red.
+        let mut entered_on_red = 0;
+        let mut prev: Vec<u64> = vec![];
+        for _ in 0..(900.0 / 0.25) as usize {
+            sim.step();
+            let mut now = vec![];
+            for v in sim.vehicles.iter().filter(|v| v.alive) {
+                let l = &sim.net.lanes[v.lane];
+                if l.is_connector() && sim.net.lanes[l.from_lane.unwrap()].link == Some(si) {
+                    now.push(v.agent_key);
+                    if !prev.contains(&v.agent_key) {
+                        let g = l.signal_group.unwrap();
+                        if sim.signals.aspect(g).is_red() {
+                            entered_on_red += 1;
+                        }
+                    }
+                }
+            }
+            prev = now;
+        }
+        assert_safe(&sim, "turn on red");
+        entered_on_red
+    };
+    assert_eq!(run(false), 0, "no turn on red when the region prohibits it");
+    assert!(run(true) > 5, "turn on red after a stop where allowed");
+}

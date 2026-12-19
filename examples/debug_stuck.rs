@@ -1,0 +1,61 @@
+//! Debug helper: run a test scenario and print vehicles that stop for long.
+use traffic_sim::network::{LaneSpec, NodeControl};
+use traffic_sim::signals::ControlMode;
+use traffic_sim::vehicle::VehicleClass;
+use traffic_sim::{scenarios, Params};
+
+fn main() {
+    let which = std::env::args().nth(1).unwrap_or_default();
+    let limit: f64 = std::env::args().nth(2).and_then(|x| x.parse().ok()).unwrap_or(120.0);
+    let (mut g, t_end) = match which.as_str() {
+        "mp" => {
+            let lanes = vec![LaneSpec::road(), LaneSpec::motor()];
+            let mut g = scenarios::grid(3, 3, 200.0, NodeControl::Signal, lanes, ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 }, Params::default(), 21);
+            let entries = g.entries.clone();
+            let exits = g.exits.clone();
+            for (i, &e) in entries.iter().enumerate() {
+                for k in [3, 6, 9] {
+                    g.sim.add_flow(VehicleClass::Car, e, exits[(i + k) % exits.len()], 80.0, 0.0, 1800.0);
+                }
+                g.sim.add_flow(VehicleClass::Truck, e, exits[(i + 4) % exits.len()], 15.0, 0.0, 1800.0);
+            }
+            let wn = g.walk_nodes.clone();
+            for i in 0..wn.len().min(6) {
+                g.sim.add_ped_flow(wn[i], wn[(i + wn.len() / 2) % wn.len()], 40.0, 0.0, 1800.0);
+            }
+            (g, 2700.0)
+        }
+        _ => {
+            let mut p = Params::default();
+            p.sim.left_hand_traffic = true;
+            let mut g = scenarios::grid(2, 2, 150.0, NodeControl::Uncontrolled, vec![LaneSpec::road()], ControlMode::FixedTime, p, 5);
+            let entries = g.entries.clone();
+            let exits = g.exits.clone();
+            for (i, &e) in entries.iter().enumerate() {
+                g.sim.add_flow(VehicleClass::Car, e, exits[(i + 3) % exits.len()], 100.0, 0.0, 1500.0);
+                g.sim.add_flow(VehicleClass::Bicycle, e, exits[(i + 2) % exits.len()], 20.0, 0.0, 1500.0);
+            }
+            let wn = g.walk_nodes.clone();
+            for i in 0..wn.len() {
+                g.sim.add_ped_flow(wn[i], wn[(i + wn.len() / 2) % wn.len()], 30.0, 0.0, 1500.0);
+            }
+            (g, 2100.0)
+        }
+    };
+    let mut reported = false;
+    while g.sim.time < t_end {
+        g.sim.step();
+        if !reported && g.sim.vehicles.iter().any(|v| v.alive && v.stuck_time > limit) {
+            reported = true;
+            println!("t={}", g.sim.time);
+            for v in g.sim.vehicles.iter().filter(|v| v.alive && v.stuck_time > limit / 2.0) {
+                let l = &g.sim.net.lanes[v.lane];
+                println!(
+                    "veh {} {:?} lane {} conn {} len {:.1} s {:.2} lat {:.2} v {:.2} a {:.2} plan {:?} committed {:?} wait {:.1} stuck {:.1} lc {:?}",
+                    v.id, v.class, v.lane, l.is_connector(), l.length, v.s, v.lat, v.v, v.a, v.plan_next, v.committed, v.wait_time, v.stuck_time, v.lc_from
+                );
+            }
+        }
+    }
+    println!("{:?}", g.sim.stats);
+}
