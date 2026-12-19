@@ -198,7 +198,7 @@ from national manuals or studies. Methods differ; use as relative values.
 
 | Country / manual | Saturation flow |
 |---|---|
-| USA (HCM 6/7) | 1,900 pc/h/ln [K]; older TRB value 1,800 |
+| USA (HCM 6/7) | 1,900 pc/h/ln [V, pass 6]; 1,750 for areas < 250,000 people; older TRB value 1,800 |
 | Canada (CCG 2008) | 1,500-2,100 |
 | Germany (HBS) | 2,000 |
 | Denmark (DANCAP) | 2,000 |
@@ -255,8 +255,9 @@ Recommended design [D]: a **lane-free mode** for these regions.
 ### 5.3 Motorcycle-dominated traffic [K]
 
 Vietnam, Indonesia, Taiwan, Thailand and parts of India and China have very
-high two-wheeler shares (Vietnam motorization in cars is only 43 vehicles per
-1,000 people [V] because motorcycles are the main vehicle). Taiwan uses
+high two-wheeler shares (Vietnam has only 43 vehicles per 1,000 people in the
+list in Section 7.1 [V]; that list mostly counts four-wheeled vehicles, so
+motorcycles are missing from it [K]). Taiwan uses
 **motorcycle waiting boxes** ahead of the stop line and two-stage left turns
 for scooters. Use the lane-free mode and add motorcycle boxes as a junction
 feature.
@@ -308,7 +309,9 @@ only 4-way 90° junctions.
 
 ### 7.1 Motor vehicles per 1,000 people [V]
 
-Source: Wikipedia list (checked 2026-12). Year in brackets.
+Source: Wikipedia list (checked 2026-12). Year in brackets. Review note: the
+list mostly excludes motorcycles and mopeds, so it understates motorization
+in South-East Asia, India and Taiwan [K].
 
 | Country | Vehicles/1,000 | Country | Vehicles/1,000 |
 |---|---|---|---|
@@ -362,7 +365,9 @@ years differ).
 
 Notes:
 - Asian values are old (2005-2014). Chinese cycling shares in that period
-  dropped and then rose again with e-bikes (Section 8.2).
+  dropped and then rose again with e-bikes (Section 8.2) [K].
+- Review note: Mexico City walk 1% is almost certainly a survey definition
+  (walk-only trips not counted), not real behaviour. Do not use it as a target.
 - Use these as **calibration targets for region presets**, not as fixed
   outputs. Mode share in the game must emerge from the player's network and
   policies.
@@ -529,9 +534,9 @@ estimates from this pass; calibrate in testing.
 | Urban speed default | 25-35 mph | 50 km/h, 30 trend | 30 mph, 20 trend | 60 statutory, 30 residential | 30-60 | 50 | 50 | 30-80 |
 | Lane discipline | strict | strict | strict | strict | medium | lane-free mode | strict | medium |
 | Two-wheeler share | very low | low (bikes high in NL/DK) | low | medium (bikes) | high (e-bikes) | very high (motorcycles) | very low | medium |
-| Ped yield base | 0.40 | 0.6-0.8 [K] | 0.6-0.8 [K] | 0.53 | low [K] | low [K] | medium [K] | low [K] |
+| Ped yield base (see pass 7 §2.2: design matters more) | 0.40 | 0.04-0.33 measured (Sweden, Estonia, Switzerland) [V pass 7] | zebra 0.88-0.96; courtesy 0.05-0.97 by design [V pass 7] | 0.53 | low [K] | low [K] | medium [K] | low [K] |
 | Ped red violation | medium | low (DE) – medium | medium | low | medium-high (0.19) | high | medium | high |
-| Ped speed factor | 1.00 | 1.00-1.05 | 1.00 | 1.00 | 0.90 | 0.85-0.90 | 1.00 | 0.85-0.90 |
+| Ped speed factor (pass 6: prefer space-need factor; free speed varies little) | 1.00 | 1.00-1.05 | 1.00 | 1.00 | 0.90 | 0.85-0.90 | 1.00 | 0.85-0.90 |
 | Main transit | bus, light rail, few metros | tram + metro + S-Bahn | bus, metro (London) | heavy rail + metro | metro + bus + e-bike feeder | bus, metro growing, informal | bus, trams (Melbourne), heavy rail | BRT, metro, informal |
 | Car ownership (per 1,000) | 750-800 | 510-670 | 580 | 720 (low use in cities) | 330 | 40-100 | 780-880 | 400-450 |
 

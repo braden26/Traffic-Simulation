@@ -83,7 +83,7 @@ The fetch of the main source failed in this pass. Design from first principles:
 
 - A delivery vehicle stops at the curb if a loading zone is free. Otherwise
   it stops in the travel lane (double parking) for a dwell time sampled
-  from a distribution (median ≈ 5-10 min) [low confidence; research later].
+  from a distribution: deliveries median ≈ 10 min, 81% ≤ 30 min; service vehicles median ≈ 25 min, 27% ≥ 1 h [V pass 7, Seattle curb study]. If no legal space, ≈ 40% park illegally.
 - A stopped vehicle in a lane is an obstacle with v = 0. Followers must
   change lane (mandatory change) or wait. This reduces capacity in a natural
   way. No special capacity factor is needed in micro.
@@ -95,9 +95,9 @@ The fetch of the main source failed in this pass. Design from first principles:
 | Check | Result |
 |---|---|
 | IDM vs IIDM vs ACC | Use **ACC blend on IIDM** (pass 2). Baseline Section 2 is superseded on this point |
-| Default T | Baseline 1.0 s and ACC paper 1.5 s. **Decision [D]: city T = 1.2 s mean**, calibrate to 1.9 s discharge headway |
+| Default T | Baseline 1.0 s and ACC paper 1.5 s. **Decision [D]: city T = 1.2 s mean**, calibrate to 1.9 s discharge headway. **Pass 7: changed to T 1.0 s, a 1.5-1.8 m/s² after calibration (see 06 §2.9)** |
 | Step size | Baseline 0.2-0.5 s; pass 2 0.25 s; MOSS uses 1 s. **Keep 0.25 s for micro** because our junction logic needs it |
-| Pedestrian critical gap | Baseline said 4-6 s; pass 2 gives `W / v_walk + 2 s`. Use the formula. It gives ≈ 6 s for a 7 m crossing |
+| Pedestrian critical gap | Baseline said 4-6 s; HCM gives `L / S_p + 3.0 s` (pass 7). Use the formula with the pedestrian's own speed. It gives ≈ 8.2 s for a 7 m crossing at 1.34 m/s, ≈ 9.5 s at the 1.07 m/s design speed (pass 7 fix: was "≈ 6 s", then "≈ 7.2 s" with t_s = 2 s) |
 | Bicycle speed | Experiment 4 m/s; urban 15-20 km/h; e-scooter 15.4 km/h. Consistent. Use a per-type distribution |
 | Rail headway | TCQSM 3rd ed. [V]: ≈ 30 trains/h fixed block. CBTC value still [K]. **Open** |
 | Value of time | Pass 3 multipliers [V]. Transfer penalty still [K]. **Open** |
@@ -105,27 +105,29 @@ The fetch of the main source failed in this pass. Design from first principles:
 
 ## 6. Parameter registry (first version)
 
+**Superseded in part by pass 6 (`05-flow-theory-and-primary-sources.md`, Sections 7-8).**
+
 All defaults in one place. The code must read these from a data file, not
 hard-code them.
 
 | Agent | Parameter | Default | Source |
 |---|---|---|---|
 | Car | v0 | speed limit x N(1.0, 0.1) | [D] |
-| Car | T | N(1.2, 0.25) s, clamp 0.8-2.0 | [D] from [K]/[V] |
+| Car | T | driver-type mixture (pass 6 §1.2) + slow drift 0.5-1.9 s | [D] from [V] (pass 6) |
 | Car | s0 | 2 m | [V] |
-| Car | a | 1.2 m/s² | [D] between 1.0 [K] and 1.4 [V] |
+| Car | a | by driver type: 1.0 / 1.4 / 2.0 m/s² | [V] (pass 6) |
 | Car | b | 2.0 m/s² | [V] |
 | Car | c (coolness) | 0.99 | [V] |
-| Car | MOBIL p | U(0, 0.5) | [V] |
-| Car | b_safe | 4 m/s² | [V] |
-| Car | a_thr | 0.2 m/s² | [V] |
+| Car | MOBIL p | U(0.2, 0.6) | [D] from [V] (pass 6; paper range 0-1) |
+| Car | b_safe | 3-4 m/s² | [V] (paper 4; textbook 2) |
+| Car | a_thr | 0.1 m/s²; keep-side bias 0.3 m/s² | [V] (pass 6 correction) |
 | Car | max decel | 9 m/s² | [V] |
 | Truck | v0 / T / s0 / a / b | 85 km/h / 2.0 s / 4 m / 0.7 / 2.0 | [V] |
-| Bus | dwell per boarding (smart card) | 2.7 s | [V] |
+| Bus | dwell per boarding (smart card) | 2.75 s (TCQSM default; LA measured 2.7 s) | [V] |
 | Bus | dwell per alighting (rear door) | 0.5-1.6 s | [V] |
 | Bus | door open+close | 2-5 s | [V] |
-| Pedestrian | v0 | N(1.34, 0.26) m/s | [K] |
-| Pedestrian | jam density | 5.4 p/m² | [K] |
+| Pedestrian | v0 | N(1.34, 0.26) m/s | [V] (pass 6) |
+| Pedestrian | jam density | 5.4 p/m² | [V] (pass 6) |
 | Cyclist | v0 | 15-20 km/h (e-bike 20-25) | [K] |
 | Cyclist | a / max decel | 1.0-1.5 / 6 m/s² | [D] / [V] |
 | E-scooter | v0 | N(15.4, 3.9) km/h | [V] |
@@ -134,7 +136,7 @@ hard-code them.
 | Rail | door flow | 1.1-1.5 s/passenger/door stream | [V] |
 | Signal | yellow | ITE formula | [V] |
 | Junction | ped yield rate (US) | 0.40 | [V] |
-| Ped | red violation base | 0.19 | [V] |
+| Ped | red violation base | 0.19 (Suzhou, China; region-dependent) | [V] |
 
 ## 7. What to do next
 

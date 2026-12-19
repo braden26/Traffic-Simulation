@@ -62,7 +62,7 @@ Source: Wardman, Chintakayala & de Jong (2016), *Transportation Research A*
 | Wait time | 1.50 | 1.76 |
 | Headway (service interval) | 0.63 | 0.46 |
 | Parking search time | 1.71 | — |
-| Congested car time vs free-flow time | 1.42 | 1.42 |
+| Congested car time, relative to free-flow car time (the paper found congested time ≈ IVT, so free-flow time is valued lower) | 1.42 | 1.42 |
 | GDP elasticity of value of time | ≈ 1.0 | |
 
 Bus users value in-vehicle time ≈ 31% lower than the base group; car and
@@ -71,10 +71,10 @@ rail users ≈ 46% higher (this is partly a self-selection effect by income) [V]
 ### 2.2 Generalized cost [D]
 
 ```
-GC = VoT * ( IVT * k_mode * k_crowd
+GC = VoT * ( IVT_free * k_mode * k_crowd
+           + 1.42 * IVT_congested          (car only; review fix: was "+1.42 * congested_extra", which double-counted)
            + 1.45 * walk
            + 1.50 * wait
-           + 1.42 * congested_extra
            + 1.71 * parking_search
            + transfer_penalty * n_transfers )
      + money_cost
@@ -82,9 +82,11 @@ GC = VoT * ( IVT * k_mode * k_crowd
 
 - VoT (value of time) per citizen: scale with the citizen's income
   (elasticity ≈ 1.0) [V].
+- Use **either** the headway term (0.63 × headway, [V]) **or** an explicit wait
+  (wait ≈ headway / 2 × 1.50 = 0.75 × headway), not both (review note).
 - Wait time for frequent service ≈ headway / 2 [K]. For long headways
   (> ≈ 12 min), people use timetables; cap the wait [K].
-- Transfer penalty: ≈ 5-15 min of IVT per transfer [K; verify in a later pass].
+- Transfer penalty: ≈ 15 min of IVT per transfer, plus the walk and wait time [V pass 7: Garcia-Martinez et al. 2018 give 15.2-17.7 min].
 - Crowding multiplier k_crowd: rises above seated capacity [K].
 
 Mode choice: nested logit. Nests: {car, taxi/ride-hail}, {walk, bike,
