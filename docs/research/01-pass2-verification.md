@@ -58,6 +58,8 @@ if v > v0:
           = a_free                                 if z <  1
 ```
 
+Extra rule (pass 6, [V]): dv/dt = 0 if v = 0 and s < s0; this rule wins.
+
 Effect: equilibrium gap is s* (not larger) when traffic is free. A vehicle
 above v0 (for example, after a speed-limit drop) slows smoothly, near b, not
 with an exaggerated brake.
@@ -156,7 +158,7 @@ Source: Dutta et al., arXiv 2304.05062 (Lyon).
 4. Meso layer: estimate search time from occupancy with a curve that rises
    steeply above ≈ 85% occupancy. Add the search distance to link flow.
 5. Game result: correct parking pricing (target ≈ 85% occupancy) reduces
-   cruising traffic. This is the Shoup rule [K].
+   cruising traffic. Correction (pass 6): the 85% value is from Dowling (2019, Seattle); Shoup's rule is "1-2 free spaces per block".
 
 ## 5. Rail and light rail capacity [V]
 

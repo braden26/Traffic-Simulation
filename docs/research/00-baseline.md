@@ -7,9 +7,9 @@ buses, pedestrians, cyclists, trams, light rail, subway.
 This document uses short sentences in the style of Simplified Technical English.
 
 > **Update:** Later passes refine this baseline. Where they differ, the later
-> pass wins. See `01-pass2-verification.md`, `02-pass3-scale-demand.md` and
-> `03-pass4-signals-weather-consistency.md` (Section 6 there is the current
-> parameter registry).
+> pass wins. See `01-pass2-verification.md`, `02-pass3-scale-demand.md`,
+> `03-pass4-signals-weather-consistency.md`, `04-regional-comparison.md` and
+> `05-flow-theory-and-primary-sources.md` (Section 8 there is the correction log).
 
 ## 0. How to read this document
 
@@ -135,10 +135,10 @@ Primed values are after the change. All accelerations come from IDM.
 
 | Parameter | Value |
 |---|---|
-| politeness p | 0 to 0.5 (0 = selfish, 1 = altruistic) |
-| b_safe | 4 m/s² (must be below max deceleration ≈ 9 m/s²) |
-| a_thr | 0.2 m/s² (must be below the smallest IDM "a" of all vehicle types) |
-| a_bias (keep-right rule) | 0.2 m/s² (only for countries with keep-right rule) |
+| politeness p | 0 to 1 in the paper; realistic 0.2-1 (corrected in pass 6; was 0-0.5) |
+| b_safe | 4 m/s² in the paper (textbook: 2 m/s²); below max deceleration ≈ 9 m/s² |
+| a_thr (Δa_th) | **0.1 m/s²** in the paper (corrected in pass 6; 0.2 is the online-demo value) |
+| a_bias (keep-right rule) | **0.3 m/s²** in the paper (corrected in pass 6; 0.2 is the online-demo value) |
 
 ### 3.3 Additions for city traffic [D]
 
@@ -201,7 +201,7 @@ MOBIL is a discretionary-change model. City traffic needs more:
 |---|---|---|
 | Basic | Fixed-time. Webster cycle `C0 = (1.5L + 5) / (1 - Y)` [K] | L = total lost time, Y = sum of critical flow ratios |
 | Medium | Actuated (gap-out / max-out with detectors) | Good default for players |
-| Advanced | **Max-pressure** (Varaiya 2013) | Decentralized. Needs only local queue counts. Proven to stabilize queues when demand is feasible. Recent work adds pedestrian queues (arXiv 2406.19305) |
+| Advanced | **Max-pressure** (Varaiya 2013) | Decentralized. Needs only local queue counts. Proven to stabilize queues when demand is feasible **only if link storage is unlimited** (pass 6). Recent work adds pedestrian queues (arXiv 2406.19305) |
 | Transit | Transit signal priority (green extension / early green) | Needed for trams and BRT |
 
 ---

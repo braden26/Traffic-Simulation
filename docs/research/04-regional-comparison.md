@@ -531,7 +531,7 @@ estimates from this pass; calibrate in testing.
 | Two-wheeler share | very low | low (bikes high in NL/DK) | low | medium (bikes) | high (e-bikes) | very high (motorcycles) | very low | medium |
 | Ped yield base | 0.40 | 0.6-0.8 [K] | 0.6-0.8 [K] | 0.53 | low [K] | low [K] | medium [K] | low [K] |
 | Ped red violation | medium | low (DE) – medium | medium | low | medium-high (0.19) | high | medium | high |
-| Ped speed factor | 1.00 | 1.00-1.05 | 1.00 | 1.00 | 0.90 | 0.85-0.90 | 1.00 | 0.85-0.90 |
+| Ped speed factor (pass 6: prefer space-need factor; free speed varies little) | 1.00 | 1.00-1.05 | 1.00 | 1.00 | 0.90 | 0.85-0.90 | 1.00 | 0.85-0.90 |
 | Main transit | bus, light rail, few metros | tram + metro + S-Bahn | bus, metro (London) | heavy rail + metro | metro + bus + e-bike feeder | bus, metro growing, informal | bus, trams (Melbourne), heavy rail | BRT, metro, informal |
 | Car ownership (per 1,000) | 750-800 | 510-670 | 580 | 720 (low use in cities) | 330 | 40-100 | 780-880 | 400-450 |
 

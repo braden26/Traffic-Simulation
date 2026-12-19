@@ -105,26 +105,28 @@ The fetch of the main source failed in this pass. Design from first principles:
 
 ## 6. Parameter registry (first version)
 
+**Superseded in part by pass 6 (`05-flow-theory-and-primary-sources.md`, Sections 7-8).**
+
 All defaults in one place. The code must read these from a data file, not
 hard-code them.
 
 | Agent | Parameter | Default | Source |
 |---|---|---|---|
 | Car | v0 | speed limit x N(1.0, 0.1) | [D] |
-| Car | T | N(1.2, 0.25) s, clamp 0.8-2.0 | [D] from [K]/[V] |
+| Car | T | driver-type mixture (pass 6 §1.2) + slow drift 0.5-1.9 s | [D] from [V] (pass 6) |
 | Car | s0 | 2 m | [V] |
-| Car | a | 1.2 m/s² | [D] between 1.0 [K] and 1.4 [V] |
+| Car | a | by driver type: 1.0 / 1.4 / 2.0 m/s² | [V] (pass 6) |
 | Car | b | 2.0 m/s² | [V] |
 | Car | c (coolness) | 0.99 | [V] |
-| Car | MOBIL p | U(0, 0.5) | [V] |
-| Car | b_safe | 4 m/s² | [V] |
-| Car | a_thr | 0.2 m/s² | [V] |
+| Car | MOBIL p | U(0.2, 0.6) | [D] from [V] (pass 6; paper range 0-1) |
+| Car | b_safe | 3-4 m/s² | [V] (paper 4; textbook 2) |
+| Car | a_thr | 0.1 m/s²; keep-side bias 0.3 m/s² | [V] (pass 6 correction) |
 | Car | max decel | 9 m/s² | [V] |
 | Truck | v0 / T / s0 / a / b | 85 km/h / 2.0 s / 4 m / 0.7 / 2.0 | [V] |
 | Bus | dwell per boarding (smart card) | 2.7 s | [V] |
 | Bus | dwell per alighting (rear door) | 0.5-1.6 s | [V] |
 | Bus | door open+close | 2-5 s | [V] |
-| Pedestrian | v0 | N(1.34, 0.26) m/s | [K] |
+| Pedestrian | v0 | N(1.34, 0.26) m/s | [V] (pass 6) |
 | Pedestrian | jam density | 5.4 p/m² | [K] |
 | Cyclist | v0 | 15-20 km/h (e-bike 20-25) | [K] |
 | Cyclist | a / max decel | 1.0-1.5 / 6 m/s² | [D] / [V] |
