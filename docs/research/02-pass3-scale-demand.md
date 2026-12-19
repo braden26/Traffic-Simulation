@@ -86,7 +86,7 @@ GC = VoT * ( IVT_free * k_mode * k_crowd
   (wait ≈ headway / 2 × 1.50 = 0.75 × headway), not both (review note).
 - Wait time for frequent service ≈ headway / 2 [K]. For long headways
   (> ≈ 12 min), people use timetables; cap the wait [K].
-- Transfer penalty: ≈ 5-15 min of IVT per transfer [K; verify in a later pass].
+- Transfer penalty: ≈ 15 min of IVT per transfer, plus the walk and wait time [V pass 7: Garcia-Martinez et al. 2018 give 15.2-17.7 min].
 - Crowding multiplier k_crowd: rises above seated capacity [K].
 
 Mode choice: nested logit. Nests: {car, taxi/ride-hail}, {walk, bike,

@@ -132,7 +132,7 @@ P(yield) = logistic(beta0 + beta_speed * v + beta_lanes * n_lanes + beta_marking
   city policy setting (enforcement, raised crossings, signs).
 - If the driver does not yield, the pedestrian uses gap acceptance. Critical
   gap ≈ crossing time + safety margin: `t_c = W / v_walk + t_start` with
-  t_start ≈ 2 s [K, HCM pedestrian method]. W = crossing width.
+  t_start = 3.0 s [V pass 7, HCM t_s; was "≈ 2 s"]. W = crossing width. Groups: +2 s per extra row (pass 7, Section 2.1).
 - A vehicle that yields stops before the crossing with IIDM, with a virtual
   stopped leader at the stop line.
 

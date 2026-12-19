@@ -534,7 +534,7 @@ estimates from this pass; calibrate in testing.
 | Urban speed default | 25-35 mph | 50 km/h, 30 trend | 30 mph, 20 trend | 60 statutory, 30 residential | 30-60 | 50 | 50 | 30-80 |
 | Lane discipline | strict | strict | strict | strict | medium | lane-free mode | strict | medium |
 | Two-wheeler share | very low | low (bikes high in NL/DK) | low | medium (bikes) | high (e-bikes) | very high (motorcycles) | very low | medium |
-| Ped yield base | 0.40 | 0.6-0.8 [K] | 0.6-0.8 [K] | 0.53 | low [K] | low [K] | medium [K] | low [K] |
+| Ped yield base (see pass 7 §2.2: design matters more) | 0.40 | 0.04-0.33 measured (Sweden, Estonia, Switzerland) [V pass 7] | zebra 0.88-0.96; courtesy 0.05-0.97 by design [V pass 7] | 0.53 | low [K] | low [K] | medium [K] | low [K] |
 | Ped red violation | medium | low (DE) – medium | medium | low | medium-high (0.19) | high | medium | high |
 | Ped speed factor (pass 6: prefer space-need factor; free speed varies little) | 1.00 | 1.00-1.05 | 1.00 | 1.00 | 0.90 | 0.85-0.90 | 1.00 | 0.85-0.90 |
 | Main transit | bus, light rail, few metros | tram + metro + S-Bahn | bus, metro (London) | heavy rail + metro | metro + bus + e-bike feeder | bus, metro growing, informal | bus, trams (Melbourne), heavy rail | BRT, metro, informal |

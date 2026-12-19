@@ -83,7 +83,7 @@ The fetch of the main source failed in this pass. Design from first principles:
 
 - A delivery vehicle stops at the curb if a loading zone is free. Otherwise
   it stops in the travel lane (double parking) for a dwell time sampled
-  from a distribution (median ≈ 5-10 min) [low confidence; research later].
+  from a distribution: deliveries median ≈ 10 min, 81% ≤ 30 min; service vehicles median ≈ 25 min, 27% ≥ 1 h [V pass 7, Seattle curb study]. If no legal space, ≈ 40% park illegally.
 - A stopped vehicle in a lane is an obstacle with v = 0. Followers must
   change lane (mandatory change) or wait. This reduces capacity in a natural
   way. No special capacity factor is needed in micro.
@@ -95,9 +95,9 @@ The fetch of the main source failed in this pass. Design from first principles:
 | Check | Result |
 |---|---|
 | IDM vs IIDM vs ACC | Use **ACC blend on IIDM** (pass 2). Baseline Section 2 is superseded on this point |
-| Default T | Baseline 1.0 s and ACC paper 1.5 s. **Decision [D]: city T = 1.2 s mean**, calibrate to 1.9 s discharge headway |
+| Default T | Baseline 1.0 s and ACC paper 1.5 s. **Decision [D]: city T = 1.2 s mean**, calibrate to 1.9 s discharge headway. **Pass 7: changed to T 1.0 s, a 1.5-1.8 m/s² after calibration (see 06 §2.9)** |
 | Step size | Baseline 0.2-0.5 s; pass 2 0.25 s; MOSS uses 1 s. **Keep 0.25 s for micro** because our junction logic needs it |
-| Pedestrian critical gap | Baseline said 4-6 s; pass 2 gives `W / v_walk + 2 s`. Use the formula. It gives ≈ 7.2 s for a 7 m crossing at 1.34 m/s (review fix: was "≈ 6 s") |
+| Pedestrian critical gap | Baseline said 4-6 s; HCM gives `L / S_p + 3.0 s` (pass 7). Use the formula with the pedestrian's own speed. It gives ≈ 8.2 s for a 7 m crossing at 1.34 m/s, ≈ 9.5 s at the 1.07 m/s design speed (pass 7 fix: was "≈ 6 s", then "≈ 7.2 s" with t_s = 2 s) |
 | Bicycle speed | Experiment 4 m/s; urban 15-20 km/h; e-scooter 15.4 km/h. Consistent. Use a per-type distribution |
 | Rail headway | TCQSM 3rd ed. [V]: ≈ 30 trains/h fixed block. CBTC value still [K]. **Open** |
 | Value of time | Pass 3 multipliers [V]. Transfer penalty still [K]. **Open** |

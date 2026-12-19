@@ -9,7 +9,8 @@ This document uses short sentences in the style of Simplified Technical English.
 > **Update:** Later passes refine this baseline. Where they differ, the later
 > pass wins. See `01-pass2-verification.md`, `02-pass3-scale-demand.md`,
 > `03-pass4-signals-weather-consistency.md`, `04-regional-comparison.md` and
-> `05-flow-theory-and-primary-sources.md` (Section 8 there is the correction log).
+> `05-flow-theory-and-primary-sources.md` (Section 8 there is the correction log) and
+> `06-review-and-gap-research.md` (full review; current parameter registry in Section 3).
 
 ## 0. How to read this document
 
@@ -241,7 +242,7 @@ Use a per-agent speed distribution.
   crossers if the design wants realism.
 - At zebra crossings (unsignalized): vehicles must yield. Pedestrians use a
   gap-acceptance rule when vehicles do not yield (the critical gap is about
-  `W / v_walk + ≈2 s` - see pass 2, Section 3.2).
+  `W / v_walk + 3.0 s` (HCM t_s) - see pass 2, Section 3.2, and pass 7, Section 2.1).
 - Turning vehicles yield to pedestrians on the parallel crossing. This is a
   conflict area in the junction model (Section 4.1).
 
