@@ -97,7 +97,7 @@ The fetch of the main source failed in this pass. Design from first principles:
 | IDM vs IIDM vs ACC | Use **ACC blend on IIDM** (pass 2). Baseline Section 2 is superseded on this point |
 | Default T | Baseline 1.0 s and ACC paper 1.5 s. **Decision [D]: city T = 1.2 s mean**, calibrate to 1.9 s discharge headway |
 | Step size | Baseline 0.2-0.5 s; pass 2 0.25 s; MOSS uses 1 s. **Keep 0.25 s for micro** because our junction logic needs it |
-| Pedestrian critical gap | Baseline said 4-6 s; pass 2 gives `W / v_walk + 2 s`. Use the formula. It gives ≈ 6 s for a 7 m crossing |
+| Pedestrian critical gap | Baseline said 4-6 s; pass 2 gives `W / v_walk + 2 s`. Use the formula. It gives ≈ 7.2 s for a 7 m crossing at 1.34 m/s (review fix: was "≈ 6 s") |
 | Bicycle speed | Experiment 4 m/s; urban 15-20 km/h; e-scooter 15.4 km/h. Consistent. Use a per-type distribution |
 | Rail headway | TCQSM 3rd ed. [V]: ≈ 30 trains/h fixed block. CBTC value still [K]. **Open** |
 | Value of time | Pass 3 multipliers [V]. Transfer penalty still [K]. **Open** |
@@ -123,11 +123,11 @@ hard-code them.
 | Car | a_thr | 0.1 m/s²; keep-side bias 0.3 m/s² | [V] (pass 6 correction) |
 | Car | max decel | 9 m/s² | [V] |
 | Truck | v0 / T / s0 / a / b | 85 km/h / 2.0 s / 4 m / 0.7 / 2.0 | [V] |
-| Bus | dwell per boarding (smart card) | 2.7 s | [V] |
+| Bus | dwell per boarding (smart card) | 2.75 s (TCQSM default; LA measured 2.7 s) | [V] |
 | Bus | dwell per alighting (rear door) | 0.5-1.6 s | [V] |
 | Bus | door open+close | 2-5 s | [V] |
 | Pedestrian | v0 | N(1.34, 0.26) m/s | [V] (pass 6) |
-| Pedestrian | jam density | 5.4 p/m² | [K] |
+| Pedestrian | jam density | 5.4 p/m² | [V] (pass 6) |
 | Cyclist | v0 | 15-20 km/h (e-bike 20-25) | [K] |
 | Cyclist | a / max decel | 1.0-1.5 / 6 m/s² | [D] / [V] |
 | E-scooter | v0 | N(15.4, 3.9) km/h | [V] |
@@ -136,7 +136,7 @@ hard-code them.
 | Rail | door flow | 1.1-1.5 s/passenger/door stream | [V] |
 | Signal | yellow | ITE formula | [V] |
 | Junction | ped yield rate (US) | 0.40 | [V] |
-| Ped | red violation base | 0.19 | [V] |
+| Ped | red violation base | 0.19 (Suzhou, China; region-dependent) | [V] |
 
 ## 7. What to do next
 

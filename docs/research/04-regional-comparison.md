@@ -198,7 +198,7 @@ from national manuals or studies. Methods differ; use as relative values.
 
 | Country / manual | Saturation flow |
 |---|---|
-| USA (HCM 6/7) | 1,900 pc/h/ln [K]; older TRB value 1,800 |
+| USA (HCM 6/7) | 1,900 pc/h/ln [V, pass 6]; 1,750 for areas < 250,000 people; older TRB value 1,800 |
 | Canada (CCG 2008) | 1,500-2,100 |
 | Germany (HBS) | 2,000 |
 | Denmark (DANCAP) | 2,000 |
@@ -255,8 +255,9 @@ Recommended design [D]: a **lane-free mode** for these regions.
 ### 5.3 Motorcycle-dominated traffic [K]
 
 Vietnam, Indonesia, Taiwan, Thailand and parts of India and China have very
-high two-wheeler shares (Vietnam motorization in cars is only 43 vehicles per
-1,000 people [V] because motorcycles are the main vehicle). Taiwan uses
+high two-wheeler shares (Vietnam has only 43 vehicles per 1,000 people in the
+list in Section 7.1 [V]; that list mostly counts four-wheeled vehicles, so
+motorcycles are missing from it [K]). Taiwan uses
 **motorcycle waiting boxes** ahead of the stop line and two-stage left turns
 for scooters. Use the lane-free mode and add motorcycle boxes as a junction
 feature.
@@ -308,7 +309,9 @@ only 4-way 90° junctions.
 
 ### 7.1 Motor vehicles per 1,000 people [V]
 
-Source: Wikipedia list (checked 2026-12). Year in brackets.
+Source: Wikipedia list (checked 2026-12). Year in brackets. Review note: the
+list mostly excludes motorcycles and mopeds, so it understates motorization
+in South-East Asia, India and Taiwan [K].
 
 | Country | Vehicles/1,000 | Country | Vehicles/1,000 |
 |---|---|---|---|
@@ -362,7 +365,9 @@ years differ).
 
 Notes:
 - Asian values are old (2005-2014). Chinese cycling shares in that period
-  dropped and then rose again with e-bikes (Section 8.2).
+  dropped and then rose again with e-bikes (Section 8.2) [K].
+- Review note: Mexico City walk 1% is almost certainly a survey definition
+  (walk-only trips not counted), not real behaviour. Do not use it as a target.
 - Use these as **calibration targets for region presets**, not as fixed
   outputs. Mode share in the game must emerge from the player's network and
   policies.

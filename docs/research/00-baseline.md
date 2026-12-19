@@ -93,11 +93,11 @@ From the 2025 review:
    Driver Model with Wiener-process noise, Lindorfer et al. 2018).
    For a game: per-driver random T, v0 factor, a, and politeness are enough.
 4. **Collision-free only if braking limits are not exceeded.** Clamp
-   deceleration to a physical maximum (≈ 8-9 m/s²) [K]. If you want crashes as
+   deceleration to a physical maximum (≈ 9 m/s² on dry road, MOBIL paper) [V]. If you want crashes as
    a game mechanic, generate them from a separate event model (Section 8),
    not from the car-following model.
 
-### 2.4 Numerical integration [K]
+### 2.4 Numerical integration [V, pass 2]
 
 - Use the **ballistic update** (constant acceleration per step), not plain
   Euler. Treiber & Kanagaraj (2015) show it is more accurate for the same step
@@ -149,7 +149,7 @@ MOBIL is a discretionary-change model. City traffic needs more:
   junction gets smaller. If the vehicle cannot change lane, it slows down
   and waits for a gap. Do not let it teleport.
 - **Lane assignment by look-ahead.** Pick the target lane several links ahead.
-  Cities: Skylines (first game) had a known problem: vehicles used the
+  Cities: Skylines (first game) had a widely reported problem [K, player reports, not verified]: vehicles used the
   shortest path and stayed in one lane. Cities: Skylines II spreads vehicles
   over all suitable lanes [V, Paradox "Traffic AI" feature page]. Our model
   must do the same.
@@ -177,11 +177,11 @@ MOBIL is a discretionary-change model. City traffic needs more:
 
 ### 4.2 Capacity targets (use for validation)
 
-- Base saturation flow at signals: **1,900 pc/h/ln** (HCM 6th/7th ed.) [K].
+- Base saturation flow at signals: **1,900 pc/h/ln** (HCM default) [V, pass 6]; 1,750 for areas < 250,000 people.
   This is ≈ 1.9 s headway per vehicle in a discharging queue.
-- Start-up lost time ≈ 2 s per phase [K].
+- Start-up lost time 2.0 s; extension of effective green 2.0 s [V, pass 6].
 - Unsignalized (two-way stop) gap acceptance, HCM base values for a two-lane
-  major road [K]:
+  major road [V-sec, pass 6: consistent with HCM ranges 4.1-7.5 s and 2.2-4.0 s; field values can be much higher]:
 
 | Minor movement | Critical headway t_c | Follow-up headway t_f |
 |---|---|---|
@@ -192,14 +192,14 @@ MOBIL is a discretionary-change model. City traffic needs more:
 
   Adjustments [V]: add 1.0 s (one lane per direction) or 2.0 s (two or three
   lanes per direction) times the heavy-vehicle share to t_c.
-- Single-lane roundabout entry capacity (HCM 6th ed.) [K]:
+- Single-lane roundabout entry capacity (HCM 6th ed.) [V, pass 2]:
   `c = 1380 * exp(-1.02e-3 * v_c)` pc/h, where v_c = circulating flow in pc/h.
 
 ### 4.3 Signal control
 
 | Level | Method | Notes |
 |---|---|---|
-| Basic | Fixed-time. Webster cycle `C0 = (1.5L + 5) / (1 - Y)` [K] | L = total lost time, Y = sum of critical flow ratios |
+| Basic | Fixed-time. Webster cycle `C0 = (1.5L + 5) / (1 - Y)` [V, pass 6] | L = total lost time, Y = sum of critical flow ratios |
 | Medium | Actuated (gap-out / max-out with detectors) | Good default for players |
 | Advanced | **Max-pressure** (Varaiya 2013) | Decentralized. Needs only local queue counts. Proven to stabilize queues when demand is feasible **only if link storage is unlimited** (pass 6). Recent work adds pedestrian queues (arXiv 2406.19305) |
 | Transit | Transit signal priority (green extension / early green) | Needed for trams and BRT |
@@ -214,7 +214,7 @@ MOBIL is a discretionary-change model. City traffic needs more:
   between people. It is now superseded for interaction. **Karamouzas, Skinner &
   Guy (PRL 2014)** measured real crowd data and found that the interaction
   energy follows a **power law of time-to-collision, not distance** [V].
-  Form [K]: `E(tau) = k / tau^2 * exp(-tau / tau0)`, with tau0 ≈ 3 s.
+  Form [V, pass 6]: `E(tau) = k / tau^2 * exp(-tau / tau0)`, with tau0 ≈ 3 s.
 - For a game with many people, use **ORCA / RVO2** (velocity obstacles,
   reciprocal) or a time-to-collision force model. Both are anticipatory.
   RVO2 is an open-source library built for real-time multi-agent use.
@@ -226,13 +226,13 @@ MOBIL is a discretionary-change model. City traffic needs more:
 
 | Quantity | Value | Tag |
 |---|---|---|
-| Free walking speed (mean) | 1.34 m/s (SD ≈ 0.26) | [K] Weidmann 1993 |
-| Jam density | 5.4 persons/m² | [K] Weidmann 1993 |
-| Speed-density (Kladek form) | `v = v0 * (1 - exp(-1.913 * (1/rho - 1/5.4)))` | [K] |
-| Max specific flow | ≈ 1.2-1.3 persons/(m·s) at ≈ 1.75-2 p/m² | [K] |
-| Crossing speed for signal timing | 1.07 m/s (3.5 ft/s) | [K] US MUTCD 2009 |
+| Free walking speed (mean) | 1.34 m/s (SD 0.26) | [V, pass 6] Weidmann 1993 |
+| Jam density | 5.4 persons/m² | [V, pass 6] Weidmann 1993 |
+| Speed-density (Kladek form) | `v = v0 * (1 - exp(-1.913 * (1/rho - 1/5.4)))` | [V, pass 6] |
+| Max specific flow | 1.23 persons/(m·s) at 1.75 p/m², 0.70 m/s | [V, pass 6] |
+| Crossing speed for signal timing | 1.07 m/s (3.5 ft/s) | [V, pass 6] US MUTCD (2009 text) |
 
-Variation: older and mobility-impaired people walk slower (0.9-1.0 m/s) [K].
+Variation [V, pass 6, Weidmann]: age 70 ≈ 72% and age 80 ≈ 50% of mean speed; men ≈ 11% faster than women.
 Use a per-agent speed distribution.
 
 ### 5.3 Pedestrian-vehicle interaction [D]
@@ -241,7 +241,7 @@ Use a per-agent speed distribution.
   crossers if the design wants realism.
 - At zebra crossings (unsignalized): vehicles must yield. Pedestrians use a
   gap-acceptance rule when vehicles do not yield (the critical gap is about
-  4-6 s in the literature [K]; to be researched in pass 2).
+  `W / v_walk + ≈2 s` - see pass 2, Section 3.2).
 - Turning vehicles yield to pedestrians on the parallel crossing. This is a
   conflict area in the junction model (Section 4.1).
 
@@ -287,7 +287,7 @@ Research for the 4th edition (TCRP RRD 116, Bunker) gives these values:
 
 | Item | Value |
 |---|---|
-| Boarding, smart card | 2.7 s/passenger (Los Angeles); 1.8 s low end of range |
+| Boarding, smart card | TCQSM default 2.75 s/passenger; Los Angeles 2.7 s; proposed low end of range 1.8 s |
 | Boarding, cash | 4.2-4.6 s/passenger |
 | Boarding, no fare | 1.6-1.75 s/passenger |
 | Alighting, rear door | 0.5-1.6 s/passenger |
@@ -399,7 +399,7 @@ Build a headless test harness from day one. Test these emergent results:
 | Signal queue discharge | ≈ 1,800-2,000 veh/h/ln, ≈ 1.9 s headway |
 | Freeway lane capacity | ≈ 1,900-2,400 veh/h/ln (depends on T) |
 | Free-flow speed | equals v0 distribution |
-| Stop-and-go waves | travel upstream at ≈ 15-20 km/h [K] |
+| Stop-and-go waves | travel upstream at ≈ 15-20 km/h (motorway) and ≈ 20-23 km/h (urban queues) [V, pass 6] |
 | No collisions | zero overlaps in 24 h of simulated time |
 | No permanent gridlock | deadlock detector fires < X times per hour |
 | Pedestrian FD | matches Weidmann curve within ± 10% |

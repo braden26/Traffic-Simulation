@@ -23,6 +23,8 @@ exact equations for the models we will implement.
 
 ### 2.1 Parameter sets
 
+> Superseded by pass 6 (`05-...`, Section 1.2), which lists only verified sets.
+
 | Parameter | Set A: "City" (TFD book) [K] | Set B: "ACC paper", car [V] | Set B, truck [V] |
 |---|---|---|---|
 | v0 | 54 km/h | 120 km/h | 85 km/h |
@@ -33,15 +35,15 @@ exact equations for the models we will implement.
 | delta | 4 | 4 | 4 |
 | c (coolness) | — | 0.99 | 0.99 |
 
-Original IDM calibration example (Wikipedia, from the 2000 paper) [V]:
-v0 30 m/s, T 1.5 s, a 0.73 m/s², b 1.67 m/s², s0 2 m, length 5 m.
+Original IDM calibration example (2000 paper, read in pass 6) [V]:
+v0 120 km/h, T **1.6 s** (Wikipedia says 1.5 s), a 0.73 m/s², b 1.67 m/s², s0 2 m, length 5 m.
 
 Recommendation [D]: city streets use v0 = speed limit x driver factor
 (normal distribution, mean 1.0, SD 0.1, clamp 0.8-1.2), T = 1.2 s (SD 0.25),
 a = 1.2 m/s², b = 2.0 m/s². Calibrate T so that the signal discharge
 headway is ≈ 1.9 s (Section 9 of the baseline).
 
-### 2.2 IIDM (use instead of the plain IDM) [K]
+### 2.2 IIDM (use instead of the plain IDM) [V, pass 6]
 
 Source: Treiber & Kesting, *Traffic Flow Dynamics* (2013), Section 11.3.6.
 
@@ -232,8 +234,11 @@ c = entry capacity (pce/h), v_c = circulating flow (pce/h).
 Local critical headway measurements ≈ 3.3-4.2 s [V]. A pedestrian crossing
 plus a second circulating lane can add more than 2 s to the critical gap [V].
 
-Use [D]: the micro model uses gap acceptance with t_c ≈ 4.0 s and
-t_f ≈ 2.6 s [K]. Check that the emergent capacity matches these curves.
+Use [D]: the micro model uses gap acceptance. The HCM curve `c = A·exp(-B·v_c)`
+has `A = 3600 / t_f` and `B = (t_c - t_f/2) / 3600`. So the single-lane curve
+implies **t_f ≈ 2.61 s and t_c ≈ 4.98 s** (review correction: the earlier
+text said t_c ≈ 4.0 s, which was wrong). The multilane curve (1420, 0.91e-3)
+implies t_f ≈ 2.54 s, t_c ≈ 4.55 s. Check that the emergent capacity matches these curves.
 The meso layer uses the curves directly.
 
 ## 8. Remaining open items (moved to pass 3)
