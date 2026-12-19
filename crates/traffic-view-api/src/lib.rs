@@ -1,0 +1,637 @@
+//! Read-only view data for the traffic simulation.
+//!
+//! The simulation core fills these plain data types from its own state. A
+//! viewer (the browser debug view in `viewer/`, or a game engine later) reads
+//! them. Nothing in this crate depends on the simulation core, and the core
+//! does not depend on any viewer, so either side can be replaced.
+//!
+//! # Conventions
+//! - Units: metres, seconds, metres per second, radians.
+//! - Axes: `x` points east, `y` points north (right-handed, y up).
+//!   Viewers that draw with y down must flip `y`.
+//! - `heading` is measured counter-clockwise from the +x axis, in radians.
+//! - An agent's `(x, y)` is the centre of its footprint rectangle.
+//!
+//! # Recording format (JSON Lines)
+//! A recording is UTF-8 text, one JSON object per line:
+//! - line 1: `{"type":"network", ...NetworkView}`
+//! - every later line: `{"type":"frame", ...FrameView}`, in time order.
+//!
+//! Use [`RecordingWriter`] to write one and [`read_recording`] to read one.
+
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Write};
+
+/// Version of the view schema. Increase it when a change breaks old readers.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// A 2D point in world metres: `[x, y]`.
+pub type Point = [f64; 2];
+
+// ---------------------------------------------------------------------------
+// Static network
+// ---------------------------------------------------------------------------
+
+/// The static layout. Send it once, and again only if the network changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkView {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub lanes: Vec<LaneView>,
+    #[serde(default)]
+    pub junctions: Vec<JunctionView>,
+    #[serde(default)]
+    pub stops: Vec<StopView>,
+    #[serde(default)]
+    pub signals: Vec<SignalView>,
+    /// Junction conflict points (debug only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ConflictView>,
+}
+
+impl Default for NetworkView {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            lanes: Vec::new(),
+            junctions: Vec::new(),
+            stops: Vec::new(),
+            signals: Vec::new(),
+            conflicts: Vec::new(),
+        }
+    }
+}
+
+/// One lane (or path) as a centre-line polyline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaneView {
+    pub id: u32,
+    pub kind: LaneKind,
+    /// Full lane width in metres.
+    pub width: f64,
+    /// Centre line, in the direction of travel (for one-way lanes).
+    pub points: Vec<Point>,
+    /// For [`LaneKind::Crosswalk`]: how the crossing is controlled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossing: Option<CrossingControl>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossingControl {
+    /// Zebra: pedestrians have priority.
+    Zebra,
+    /// Controlled by a pedestrian signal.
+    Signalised,
+    /// No priority for pedestrians (gap acceptance).
+    Uncontrolled,
+}
+
+/// A point where two movements through a junction conflict (debug only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConflictView {
+    pub id: u32,
+    pub position: Point,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneKind {
+    /// General traffic lane.
+    Road,
+    /// Bus-only lane.
+    Bus,
+    /// Cycle lane or cycle track.
+    Bike,
+    /// Footway or sidewalk.
+    Sidewalk,
+    /// Pedestrian crossing over a road.
+    Crosswalk,
+    /// Street-running or segregated tram / light-rail track.
+    Tram,
+    /// Heavy rail, metro or subway track.
+    Rail,
+    /// Shared space (pedestrians, cycles and slow vehicles mix).
+    Shared,
+}
+
+/// The area of a junction, as a closed polygon (do not repeat the first point).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JunctionView {
+    pub id: u32,
+    pub polygon: Vec<Point>,
+}
+
+/// A transit stop or station platform.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StopView {
+    pub id: u32,
+    pub kind: StopKind,
+    pub position: Point,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopKind {
+    Bus,
+    Tram,
+    Rail,
+    Subway,
+}
+
+/// A signal head (or stop line with a signal). Its state is in each frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalView {
+    pub id: u32,
+    /// Where to draw the head (usually the middle of the stop line).
+    pub position: Point,
+    /// Direction that the controlled traffic faces, radians from +x.
+    pub heading: f64,
+    /// Which traffic this head controls.
+    pub controls: SignalTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalTarget {
+    Vehicle,
+    Bike,
+    Pedestrian,
+    Tram,
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic frames
+// ---------------------------------------------------------------------------
+
+/// All moving state at one simulation time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrameView {
+    /// Simulation time in seconds.
+    pub t: f64,
+    #[serde(default)]
+    pub agents: Vec<AgentView>,
+    /// States of the signals in [`NetworkView::signals`], by id. A signal
+    /// that is not listed keeps its last state.
+    #[serde(default)]
+    pub signals: Vec<SignalStateView>,
+}
+
+/// One moving agent. `id` must stay the same for the agent's whole life,
+/// so that viewers can interpolate between frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentView {
+    pub id: u64,
+    pub kind: AgentKind,
+    pub x: f64,
+    pub y: f64,
+    /// Radians, counter-clockwise from +x.
+    pub heading: f64,
+    /// Footprint length along `heading`, metres.
+    pub length: f64,
+    /// Footprint width, metres.
+    pub width: f64,
+    /// Speed, m/s (not negative).
+    pub speed: f64,
+    /// Bit set of `flags::*` values.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub flags: u32,
+    /// Lane the agent is on, if any ([`LaneView::id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<u32>,
+    /// Distance along that lane's centre line, metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s: Option<f64>,
+    /// Lateral offset from the centre line, metres, positive to the left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
+    /// Transit only: passengers on board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<u32>,
+    /// Transit only: total capacity (seated plus standing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Car,
+    Truck,
+    Bus,
+    Bike,
+    Pedestrian,
+    Tram,
+    /// Light rail, metro, subway or heavy-rail train (one consist).
+    Train,
+}
+
+/// Bit flags for [`AgentView::flags`].
+pub mod flags {
+    /// Agent decelerates harder than comfortable braking.
+    pub const BRAKING: u32 = 1 << 0;
+    /// Agent waits (queue, red signal, gap acceptance).
+    pub const WAITING: u32 = 1 << 1;
+    /// Agent changes lane now.
+    pub const LANE_CHANGE: u32 = 1 << 2;
+    /// Transit vehicle has doors open (dwell at a stop).
+    pub const DOORS_OPEN: u32 = 1 << 3;
+    /// Agent is inside a junction conflict area.
+    pub const IN_JUNCTION: u32 = 1 << 4;
+    /// Agent is underground (subway); viewers may draw it faded.
+    pub const UNDERGROUND: u32 = 1 << 5;
+    /// Transit vehicle dwells at a stop (doors may still be closed).
+    pub const DWELLING: u32 = 1 << 6;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalStateView {
+    pub id: u32,
+    pub state: SignalState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalState {
+    Red,
+    /// Amber / yellow change interval.
+    Amber,
+    Green,
+    /// Red and amber together (used in some countries before green).
+    RedAmber,
+    /// Pedestrian "walk".
+    Walk,
+    /// Pedestrian clearance ("flashing don't walk").
+    Flashing,
+    /// Pedestrian "don't walk".
+    DontWalk,
+    Off,
+}
+
+// ---------------------------------------------------------------------------
+// Interface for the core
+// ---------------------------------------------------------------------------
+
+/// Implement this on the simulation state to make it viewable.
+/// Both methods only read the simulation.
+pub trait ViewSource {
+    /// The static network layout.
+    fn network_view(&self) -> NetworkView;
+    /// Fill `out` with the current frame. `out` is cleared first by the
+    /// caller-facing helper [`ViewSource::frame_view`]; implementors may
+    /// reuse its allocations.
+    fn fill_frame_view(&self, out: &mut FrameView);
+
+    /// The current frame as a new value.
+    fn frame_view(&self) -> FrameView {
+        let mut f = FrameView::default();
+        self.fill_frame_view(&mut f);
+        f
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recording
+// ---------------------------------------------------------------------------
+
+/// One line of a recording.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Record {
+    Network(NetworkView),
+    Frame(FrameView),
+}
+
+/// Writes a JSON Lines recording. The network line is written at creation.
+pub struct RecordingWriter<W: Write> {
+    out: W,
+    last_t: f64,
+}
+
+impl<W: Write> RecordingWriter<W> {
+    pub fn new(mut out: W, network: &NetworkView) -> io::Result<Self> {
+        write_record(&mut out, &Record::Network(network.clone()))?;
+        Ok(Self {
+            out,
+            last_t: f64::NEG_INFINITY,
+        })
+    }
+
+    /// Write one frame. Frames must be in non-decreasing time order.
+    pub fn write_frame(&mut self, frame: &FrameView) -> io::Result<()> {
+        if frame.t.is_nan() || frame.t < self.last_t {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("frame time {} is before previous {}", frame.t, self.last_t),
+            ));
+        }
+        self.last_t = frame.t;
+        write_record(&mut self.out, &Record::Frame(frame.clone()))
+    }
+
+    pub fn finish(mut self) -> io::Result<W> {
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+fn write_record<W: Write>(out: &mut W, rec: &Record) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, rec)?;
+    out.write_all(b"\n")
+}
+
+/// A recording read back into memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recording {
+    pub network: NetworkView,
+    pub frames: Vec<FrameView>,
+}
+
+/// Read a JSON Lines recording. Blank lines are ignored.
+pub fn read_recording<R: BufRead>(input: R) -> io::Result<Recording> {
+    let mut network = None;
+    let mut frames = Vec::new();
+    for (i, line) in input.lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: Record = serde_json::from_str(&line).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("line {}: {e}", i + 1))
+        })?;
+        match rec {
+            Record::Network(n) => {
+                if n.schema_version > SCHEMA_VERSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "schema version {} is newer than supported {}",
+                            n.schema_version, SCHEMA_VERSION
+                        ),
+                    ));
+                }
+                network = Some(n);
+            }
+            Record::Frame(f) => frames.push(f),
+        }
+    }
+    let network = network.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "recording has no network line")
+    })?;
+    Ok(Recording { network, frames })
+}
+
+// ---------------------------------------------------------------------------
+// Debug checks
+// ---------------------------------------------------------------------------
+
+/// The four corners of an agent's footprint rectangle.
+pub fn footprint(a: &AgentView) -> [Point; 4] {
+    let (s, c) = a.heading.sin_cos();
+    let hl = a.length * 0.5;
+    let hw = a.width * 0.5;
+    let fx = [c * hl, s * hl];
+    let sx = [-s * hw, c * hw];
+    [
+        [a.x + fx[0] + sx[0], a.y + fx[1] + sx[1]],
+        [a.x + fx[0] - sx[0], a.y + fx[1] - sx[1]],
+        [a.x - fx[0] - sx[0], a.y - fx[1] - sx[1]],
+        [a.x - fx[0] + sx[0], a.y - fx[1] + sx[1]],
+    ]
+}
+
+/// True if the footprints of `a` and `b` overlap (separating axis test).
+/// Rectangles that only touch at an edge do not overlap.
+pub fn footprints_overlap(a: &AgentView, b: &AgentView) -> bool {
+    let pa = footprint(a);
+    let pb = footprint(b);
+    for poly in [&pa, &pb] {
+        for i in 0..2 {
+            let e = [poly[i + 1][0] - poly[i][0], poly[i + 1][1] - poly[i][1]];
+            let axis = [-e[1], e[0]];
+            let proj = |p: &Point| p[0] * axis[0] + p[1] * axis[1];
+            let (mut amin, mut amax) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in &pa {
+                let v = proj(p);
+                amin = amin.min(v);
+                amax = amax.max(v);
+            }
+            let (mut bmin, mut bmax) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in &pb {
+                let v = proj(p);
+                bmin = bmin.min(v);
+                bmax = bmax.max(v);
+            }
+            if amax <= bmin || bmax <= amin {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// True if an overlap between these two kinds is a fault to report.
+/// Pedestrians may crowd each other, and units of a train or tram are drawn
+/// as one agent, so only overlaps that involve a vehicle are faults.
+pub fn overlap_is_fault(a: AgentKind, b: AgentKind) -> bool {
+    !(a == AgentKind::Pedestrian && b == AgentKind::Pedestrian)
+}
+
+/// Pairs of agent ids whose footprints overlap, where [`overlap_is_fault`]
+/// is true and both agents are on the same level (both or neither have
+/// [`flags::UNDERGROUND`]). Each pair is reported once, smaller id first. Uses a uniform
+/// grid, so the cost is close to linear in the number of agents.
+pub fn find_overlaps(frame: &FrameView) -> Vec<(u64, u64)> {
+    use std::collections::HashMap;
+    const CELL: f64 = 8.0;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, a) in frame.agents.iter().enumerate() {
+        let r = 0.5 * a.length.hypot(a.width);
+        let x0 = ((a.x - r) / CELL).floor() as i64;
+        let x1 = ((a.x + r) / CELL).floor() as i64;
+        let y0 = ((a.y - r) / CELL).floor() as i64;
+        let y1 = ((a.y + r) / CELL).floor() as i64;
+        for cx in x0..=x1 {
+            for cy in y0..=y1 {
+                grid.entry((cx, cy)).or_default().push(i);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for cell in grid.values() {
+        for (k, &i) in cell.iter().enumerate() {
+            for &j in &cell[k + 1..] {
+                let (a, b) = (&frame.agents[i], &frame.agents[j]);
+                if !overlap_is_fault(a.kind, b.kind)
+                    || (a.flags ^ b.flags) & flags::UNDERGROUND != 0
+                {
+                    continue;
+                }
+                let key = if a.id < b.id {
+                    (a.id, b.id)
+                } else {
+                    (b.id, a.id)
+                };
+                if seen.contains(&key) {
+                    continue;
+                }
+                if footprints_overlap(a, b) {
+                    seen.insert(key);
+                    out.push(key);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn car(id: u64, x: f64, y: f64, heading: f64) -> AgentView {
+        AgentView {
+            id,
+            kind: AgentKind::Car,
+            x,
+            y,
+            heading,
+            length: 4.5,
+            width: 1.8,
+            speed: 10.0,
+            flags: 0,
+            lane: None,
+            s: None,
+            offset: None,
+            load: None,
+            capacity: None,
+        }
+    }
+
+    #[test]
+    fn footprint_corners_are_correct() {
+        let c = footprint(&car(1, 0.0, 0.0, 0.0));
+        assert_eq!(c[0], [2.25, 0.9]);
+        assert_eq!(c[2], [-2.25, -0.9]);
+        let r = footprint(&car(1, 0.0, 0.0, std::f64::consts::FRAC_PI_2));
+        assert!((r[0][0] - -0.9).abs() < 1e-12 && (r[0][1] - 2.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn overlap_detection() {
+        // Bumper to bumper with 0.1 m gap: no overlap.
+        assert!(!footprints_overlap(
+            &car(1, 0.0, 0.0, 0.0),
+            &car(2, 4.6, 0.0, 0.0)
+        ));
+        // Exactly touching: no overlap.
+        assert!(!footprints_overlap(
+            &car(1, 0.0, 0.0, 0.0),
+            &car(2, 4.5, 0.0, 0.0)
+        ));
+        // 0.1 m into each other: overlap.
+        assert!(footprints_overlap(
+            &car(1, 0.0, 0.0, 0.0),
+            &car(2, 4.4, 0.0, 0.0)
+        ));
+        // Adjacent lanes 3.5 m apart: no overlap.
+        assert!(!footprints_overlap(
+            &car(1, 0.0, 0.0, 0.0),
+            &car(2, 1.0, 3.5, 0.0)
+        ));
+        // Crossing at right angles in a junction: overlap.
+        assert!(footprints_overlap(
+            &car(1, 0.0, 0.0, 0.0),
+            &car(2, 0.0, 0.0, std::f64::consts::FRAC_PI_2)
+        ));
+        // Rotated case where bounding boxes overlap but rectangles do not.
+        assert!(!footprints_overlap(
+            &car(1, 0.0, 0.0, std::f64::consts::FRAC_PI_4),
+            &car(2, 2.6, -2.6, std::f64::consts::FRAC_PI_4)
+        ));
+    }
+
+    #[test]
+    fn find_overlaps_skips_pedestrian_pairs_and_dedups() {
+        let mut p1 = car(10, 100.0, 100.0, 0.0);
+        p1.kind = AgentKind::Pedestrian;
+        p1.length = 0.5;
+        p1.width = 0.5;
+        let mut p2 = p1.clone();
+        p2.id = 11;
+        p2.x += 0.1;
+        let frame = FrameView {
+            t: 0.0,
+            agents: vec![
+                car(3, 0.0, 0.0, 0.0),
+                car(1, 7.9, 0.0, 0.0), // spans a grid cell edge, overlaps id 2
+                car(2, 4.0, 0.0, 0.0),
+                p1,
+                p2,
+            ],
+            signals: vec![],
+        };
+        assert_eq!(find_overlaps(&frame), vec![(1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn recording_round_trip() {
+        let net = NetworkView {
+            lanes: vec![LaneView {
+                id: 1,
+                kind: LaneKind::Road,
+                width: 3.5,
+                points: vec![[0.0, 0.0], [100.0, 0.0]],
+                crossing: None,
+            }],
+            signals: vec![SignalView {
+                id: 7,
+                position: [90.0, 0.0],
+                heading: 0.0,
+                controls: SignalTarget::Vehicle,
+            }],
+            ..Default::default()
+        };
+        let mut w = RecordingWriter::new(Vec::new(), &net).unwrap();
+        let f0 = FrameView {
+            t: 0.0,
+            agents: vec![car(1, 5.0, 0.0, 0.0)],
+            signals: vec![SignalStateView {
+                id: 7,
+                state: SignalState::Red,
+            }],
+        };
+        let mut f1 = f0.clone();
+        f1.t = 0.25;
+        w.write_frame(&f0).unwrap();
+        w.write_frame(&f1).unwrap();
+        assert!(w.write_frame(&f0).is_err(), "time order is enforced");
+        let bytes = w.finish().unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text
+            .lines()
+            .next()
+            .unwrap()
+            .starts_with(r#"{"type":"network""#));
+        let rec = read_recording(&bytes[..]).unwrap();
+        assert_eq!(rec.network, net);
+        assert_eq!(rec.frames, vec![f0, f1]);
+    }
+
+    #[test]
+    fn rejects_newer_schema() {
+        let line = format!(
+            "{{\"type\":\"network\",\"schema_version\":{}}}\n",
+            SCHEMA_VERSION + 1
+        );
+        assert!(read_recording(line.as_bytes()).is_err());
+    }
+}
