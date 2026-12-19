@@ -266,7 +266,7 @@ fn bus_line_boards_passengers_and_traffic_passes_the_stop() {
 #[test]
 fn turn_on_red_only_where_allowed() {
     use traffic_sim::geom::Vec2;
-    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::network::NetworkBuilder;
     use traffic_sim::signals::auto_plan;
     let run = |allowed: bool| -> u64 {
         let mut p = Params::default();
