@@ -1,0 +1,208 @@
+//! Vehicle classes and per-vehicle state.
+
+use crate::car_following::Idm;
+use crate::network::{modes, LaneId, LinkId, ModeMask};
+use crate::params::{Params, VehicleClassParams};
+use crate::rng::SplitMix64;
+use serde::{Deserialize, Serialize};
+
+pub type VehicleId = usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VehicleClass {
+    Car,
+    Truck,
+    Bus,
+    Tram,
+    Bicycle,
+    EScooter,
+}
+
+impl VehicleClass {
+    pub fn mask(self) -> ModeMask {
+        match self {
+            VehicleClass::Car => modes::CAR,
+            VehicleClass::Truck => modes::TRUCK,
+            VehicleClass::Bus => modes::BUS,
+            VehicleClass::Tram => modes::TRAM,
+            VehicleClass::Bicycle => modes::BICYCLE,
+            VehicleClass::EScooter => modes::ESCOOTER,
+        }
+    }
+    pub fn is_micro(self) -> bool {
+        matches!(self, VehicleClass::Bicycle | VehicleClass::EScooter)
+    }
+    pub fn params(self, p: &Params) -> &VehicleClassParams {
+        match self {
+            VehicleClass::Car => &p.car,
+            VehicleClass::Truck => &p.truck,
+            VehicleClass::Bus => &p.bus,
+            VehicleClass::Tram => &p.tram,
+            VehicleClass::Bicycle => &p.bicycle,
+            VehicleClass::EScooter => &p.escooter,
+        }
+    }
+    pub fn can_change_lane(self) -> bool {
+        self != VehicleClass::Tram
+    }
+}
+
+/// Driver and vehicle parameters sampled at spawn.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Driver {
+    pub idm_t: f64,
+    pub idm_s0: f64,
+    pub idm_a: f64,
+    pub idm_b: f64,
+    pub idm_delta: f64,
+    pub coolness: f64,
+    pub max_decel: f64,
+    pub v0_factor: f64,
+    pub v_max: f64,
+    pub politeness: f64,
+    pub length: f64,
+    pub width: f64,
+    pub lc_duration: f64,
+    /// Critical-gap scale (driver heterogeneity).
+    pub tc_factor: f64,
+    /// Deceleration the driver accepts to stop at yellow (m/s^2).
+    pub yellow_decel: f64,
+    /// Lateral clearance this driver keeps when passing a cyclist (m).
+    pub pass_clearance: f64,
+    pub heavy: bool,
+}
+
+impl Driver {
+    pub fn sample(class: VehicleClass, p: &Params, rng: &mut SplitMix64) -> Driver {
+        let c = class.params(p);
+        let w = &p.weather;
+        Driver {
+            idm_t: c.time_gap.sample(rng) * w.time_gap_factor,
+            idm_s0: c.min_gap,
+            idm_a: c.accel.sample(rng),
+            idm_b: c.decel * w.decel_factor,
+            idm_delta: c.delta,
+            coolness: c.coolness,
+            max_decel: c.max_decel,
+            v0_factor: c.v0_factor.sample(rng) * w.free_speed_factor,
+            v_max: c.v_max.sample(rng),
+            politeness: c.politeness.sample(rng),
+            length: c.length.sample(rng),
+            width: c.width,
+            lc_duration: c.lane_change_duration,
+            tc_factor: p.junction.tc_driver_factor.sample(rng),
+            yellow_decel: p.signal.yellow_stop_decel.sample(rng),
+            pass_clearance: p.cyclist.car_pass_clearance.sample(rng),
+            heavy: c.heavy,
+        }
+    }
+
+    pub fn idm(&self) -> Idm {
+        Idm {
+            t_gap: self.idm_t,
+            s0: self.idm_s0,
+            a: self.idm_a,
+            b: self.idm_b,
+            delta: self.idm_delta,
+            coolness: self.coolness,
+            b_max: self.max_decel,
+        }
+    }
+
+    /// Desired speed on a lane with the given limit.
+    pub fn desired_speed(&self, limit: f64) -> f64 {
+        (limit * self.v0_factor).min(self.v_max).max(0.5)
+    }
+}
+
+/// Stop-and-dwell state of a bus or tram.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransitState {
+    pub line: usize,
+    /// Index into the line's stop list of the next stop to serve.
+    pub next_stop: usize,
+    pub load: u32,
+    pub capacity: u32,
+    pub seats: u32,
+    pub dwell: Option<Dwell>,
+    /// Bus is in a bay (off the travel lane).
+    pub in_bay: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DwellPhase {
+    Opening,
+    Exchange,
+    Closing,
+    /// Doors closed, waiting for a gap to leave a bay.
+    Leaving,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Dwell {
+    pub stop: usize,
+    pub phase: DwellPhase,
+    pub timer: f64,
+    pub alight_remaining: u32,
+    pub alight_progress: f64,
+    pub board_progress: f64,
+    pub total_time: f64,
+    pub boarded: u32,
+    pub alighted: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Vehicle {
+    pub id: VehicleId,
+    pub alive: bool,
+    pub class: VehicleClass,
+    pub driver: Driver,
+    // Kinematics.
+    pub lane: LaneId,
+    /// Front bumper position along the lane (m).
+    pub s: f64,
+    pub v: f64,
+    pub a: f64,
+    /// Lateral offset from the lane centre (m), positive towards the road centre.
+    pub lat: f64,
+    // Lane change.
+    pub lc_from: Option<LaneId>,
+    pub last_lc_time: f64,
+    // Route.
+    pub route: Vec<LinkId>,
+    pub route_idx: usize,
+    /// Next lane on the plan (connector at the end of a link lane, or the
+    /// exit lane of a connector).
+    pub plan_next: Option<LaneId>,
+    // Junction.
+    pub committed: Option<LaneId>,
+    pub amber_go: Option<bool>,
+    pub stopped_at_line: bool,
+    pub stop_time: f64,
+    pub wait_time: f64,
+    /// Previous lanes that the vehicle body may still cover.
+    pub tail: [Option<LaneId>; 2],
+    // Bookkeeping.
+    pub depart_time: f64,
+    pub enter_link_time: f64,
+    pub stuck_time: f64,
+    pub transit: Option<TransitState>,
+    /// Space reserved on the exit lane of the committed connector: (lane, metres).
+    pub reservation: Option<(LaneId, f64)>,
+    /// +1 if the current lane change goes towards the road centre, -1 towards the kerb.
+    pub lc_side: f64,
+    /// Driver decided to yield to pedestrians at the current crossing approach (keyed draw).
+    pub agent_key: u64,
+}
+
+impl Vehicle {
+    pub fn rear(&self) -> f64 {
+        self.s - self.driver.length
+    }
+    pub fn current_link(&self) -> LinkId {
+        self.route[self.route_idx]
+    }
+    pub fn is_last_link(&self) -> bool {
+        self.route_idx + 1 >= self.route.len()
+    }
+}

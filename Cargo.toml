@@ -1,0 +1,17 @@
+[package]
+name = "traffic_sim"
+version = "0.1.0"
+edition = "2021"
+description = "Multimodal microscopic traffic simulation core for a city-builder game"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 2

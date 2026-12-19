@@ -1,0 +1,1233 @@
+//! Lane-level road network, junction connectors, conflict areas, and the
+//! pedestrian walk graph.
+//!
+//! Structure (baseline Section 4.1):
+//! * A **link** is a directed road section between two nodes. It has parallel
+//!   lanes. Lane index 0 is the kerb-side lane.
+//! * A **connector** is a lane inside a junction from one link lane to another.
+//!   Vehicles are always on a lane: a link lane or a connector.
+//! * **Conflict areas** are precomputed where connectors (or pedestrian
+//!   crossings) cross or merge. Each side of a conflict knows whether it must
+//!   yield.
+//! * The **walk graph** has sidewalk edges and crossing edges.
+//!
+//! Traffic side: lateral offsets use a "kerb side" sign so that left-hand
+//! traffic is a mirror of right-hand traffic.
+
+use crate::geom::{bezier_connector, intersect, signed_angle, Polyline, Vec2};
+use crate::params::{GapPair, Params};
+use serde::{Deserialize, Serialize};
+
+pub type NodeId = usize;
+pub type LinkId = usize;
+pub type LaneId = usize;
+pub type CrossingId = usize;
+pub type WalkNodeId = usize;
+pub type WalkEdgeId = usize;
+pub type GroupId = usize;
+
+/// Bit mask of vehicle classes allowed on a lane.
+pub type ModeMask = u8;
+
+pub mod modes {
+    use super::ModeMask;
+    pub const CAR: ModeMask = 1;
+    pub const TRUCK: ModeMask = 2;
+    pub const BUS: ModeMask = 4;
+    pub const TRAM: ModeMask = 8;
+    pub const BICYCLE: ModeMask = 16;
+    pub const ESCOOTER: ModeMask = 32;
+    pub const MOTOR: ModeMask = CAR | TRUCK | BUS;
+    pub const MICRO: ModeMask = BICYCLE | ESCOOTER;
+    pub const ALL: ModeMask = MOTOR | MICRO | TRAM;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeControl {
+    /// Major/minor priority. Links with a higher `priority` value have
+    /// priority. Minor approaches have a yield or stop sign (link `sign`).
+    Priority,
+    /// Traffic signals. Permissive movements yield by movement rank.
+    Signal,
+    /// All-way stop: first come, first served.
+    AllWayStop,
+    /// No signs: priority to the vehicle from the kerb side
+    /// ("right before left" in right-hand traffic).
+    Uncontrolled,
+    /// Roundabout node: circulating links (higher priority) have priority;
+    /// entries yield with roundabout gaps.
+    Roundabout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sign {
+    None,
+    Yield,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Turn {
+    Straight,
+    /// Turn towards the kerb side (right turn in right-hand traffic).
+    Near,
+    /// Turn across opposing traffic (left turn in right-hand traffic).
+    Far,
+    UTurn,
+}
+
+impl Turn {
+    fn rank(self) -> u8 {
+        match self {
+            Turn::Straight => 0,
+            Turn::Near => 1,
+            Turn::Far => 2,
+            Turn::UTurn => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossingControl {
+    /// Marked, unsignalised crossing: drivers must yield (compliance is
+    /// modelled by the driver yield probability).
+    Zebra,
+    /// Signalised crossing. The group is set by the signal plan.
+    Signal,
+    /// Unmarked: pedestrians yield to vehicles (gap acceptance).
+    Uncontrolled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LaneSpec {
+    pub width: f64,
+    pub modes: ModeMask,
+    pub speed_limit: f64,
+}
+
+impl LaneSpec {
+    /// General traffic lane, cars and bicycles mixed, 50 km/h, 3.25 m.
+    pub fn road() -> Self {
+        Self { width: 3.25, modes: modes::MOTOR | modes::MICRO, speed_limit: 50.0 / 3.6 }
+    }
+    /// Motor traffic only.
+    pub fn motor() -> Self {
+        Self { width: 3.25, modes: modes::MOTOR, speed_limit: 50.0 / 3.6 }
+    }
+    /// Dedicated cycle lane (bicycles and e-scooters).
+    pub fn bike() -> Self {
+        Self { width: 1.8, modes: modes::MICRO, speed_limit: 30.0 / 3.6 }
+    }
+    /// Bus lane (buses and bicycles).
+    pub fn bus() -> Self {
+        Self { width: 3.25, modes: modes::BUS | modes::MICRO, speed_limit: 50.0 / 3.6 }
+    }
+    /// Segregated tram track.
+    pub fn tram() -> Self {
+        Self { width: 3.0, modes: modes::TRAM, speed_limit: 50.0 / 3.6 }
+    }
+    /// Shared lane with embedded tram track.
+    pub fn road_tram() -> Self {
+        Self { width: 3.5, modes: modes::MOTOR | modes::TRAM, speed_limit: 50.0 / 3.6 }
+    }
+    pub fn with_speed(mut self, v: f64) -> Self {
+        self.speed_limit = v;
+        self
+    }
+    pub fn with_width(mut self, w: f64) -> Self {
+        self.width = w;
+        self
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkSpec {
+    pub from: NodeId,
+    pub to: NodeId,
+    /// Lanes from kerb (index 0) to centre.
+    pub lanes: Vec<LaneSpec>,
+    /// Intermediate shape points (not including node positions).
+    pub shape: Vec<Vec2>,
+    /// Priority level at the downstream node (higher wins).
+    pub priority: i32,
+    /// Sign at the downstream end if this is a minor approach.
+    pub sign: Sign,
+    /// Sidewalk width on the kerb side (0 = none).
+    pub sidewalk: f64,
+}
+
+impl LinkSpec {
+    pub fn new(from: NodeId, to: NodeId, lanes: Vec<LaneSpec>) -> Self {
+        Self { from, to, lanes, shape: Vec::new(), priority: 0, sign: Sign::Yield, sidewalk: 0.0 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Node {
+    pub id: NodeId,
+    pub pos: Vec2,
+    pub control: NodeControl,
+    pub in_links: Vec<LinkId>,
+    pub out_links: Vec<LinkId>,
+    pub connectors: Vec<LaneId>,
+    pub crossings: Vec<CrossingId>,
+    /// Distance from the node centre to the stop lines (m). 0 at boundary nodes.
+    pub radius: f64,
+    /// True if the node is a network boundary (vehicles enter or leave here).
+    pub boundary: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Link {
+    pub id: LinkId,
+    pub from: NodeId,
+    pub to: NodeId,
+    /// Reference line (road centre for two-way roads), node to node.
+    pub reference: Polyline,
+    pub lanes: Vec<LaneId>,
+    pub priority: i32,
+    pub sign: Sign,
+    pub reverse: Option<LinkId>,
+    /// Length of the kerb lane (m).
+    pub length: f64,
+    pub speed_limit: f64,
+    pub sidewalk: f64,
+    /// Walk edge along this link's kerb side, if any.
+    pub sidewalk_edge: Option<WalkEdgeId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaneKind {
+    Road,
+    Connector,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PathRef {
+    Lane(LaneId),
+    Crossing(CrossingId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictKind {
+    Cross,
+    Merge,
+}
+
+/// One conflict area seen from one path.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Conflict {
+    pub other: PathRef,
+    /// Zone on my path (arc length, m).
+    pub my_begin: f64,
+    pub my_end: f64,
+    /// Zone on the other path.
+    pub other_begin: f64,
+    pub other_end: f64,
+    /// True if I must yield to users of the other path.
+    pub i_yield: bool,
+    pub kind: ConflictKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Lane {
+    pub id: LaneId,
+    pub kind: LaneKind,
+    pub link: Option<LinkId>,
+    /// Index inside the link (0 = kerb). 0 for connectors.
+    pub index: usize,
+    /// Junction of a connector.
+    pub node: Option<NodeId>,
+    pub geom: Polyline,
+    pub length: f64,
+    pub width: f64,
+    pub modes: ModeMask,
+    pub speed_limit: f64,
+    pub next: Vec<LaneId>,
+    pub prev: Vec<LaneId>,
+    /// Neighbour lane towards the road centre.
+    pub inner: Option<LaneId>,
+    /// Neighbour lane towards the kerb.
+    pub outer: Option<LaneId>,
+    // Connector data.
+    pub from_lane: Option<LaneId>,
+    pub to_lane: Option<LaneId>,
+    pub turn: Turn,
+    pub signal_group: Option<GroupId>,
+    pub sign: Sign,
+    pub conflicts: Vec<Conflict>,
+    /// Critical and follow-up headway if this movement yields to vehicles.
+    pub gap: Option<GapPair>,
+    /// Number of lanes per direction on the conflicting major road (for the
+    /// HCM heavy-vehicle adjustment).
+    pub major_lanes: usize,
+}
+
+impl Lane {
+    pub fn is_connector(&self) -> bool {
+        self.kind == LaneKind::Connector
+    }
+    pub fn allows(&self, m: ModeMask) -> bool {
+        self.modes & m != 0
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Crossing {
+    pub id: CrossingId,
+    pub node: NodeId,
+    pub geom: Polyline,
+    pub length: f64,
+    pub width: f64,
+    pub control: CrossingControl,
+    pub signal_group: Option<GroupId>,
+    pub walk_edge: WalkEdgeId,
+    pub conflicts: Vec<Conflict>,
+    /// Link whose carriageway this crossing spans (either direction).
+    pub road_links: Vec<LinkId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalkNode {
+    pub id: WalkNodeId,
+    pub pos: Vec2,
+    pub edges: Vec<WalkEdgeId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalkEdge {
+    pub id: WalkEdgeId,
+    pub a: WalkNodeId,
+    pub b: WalkNodeId,
+    /// Geometry from a to b.
+    pub geom: Polyline,
+    pub width: f64,
+    pub crossing: Option<CrossingId>,
+}
+
+impl WalkEdge {
+    pub fn other(&self, n: WalkNodeId) -> WalkNodeId {
+        if n == self.a {
+            self.b
+        } else {
+            self.a
+        }
+    }
+}
+
+/// Signal group: a set of connectors and crossings that always show the same aspect.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignalGroupDef {
+    pub id: GroupId,
+    pub node: NodeId,
+    pub connectors: Vec<LaneId>,
+    pub crossings: Vec<CrossingId>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NetworkBuilder {
+    nodes: Vec<(Vec2, NodeControl)>,
+    links: Vec<LinkSpec>,
+    crossing_requests: Vec<(NodeId, CrossingControl)>,
+    manual_connections: Vec<(LinkId, usize, LinkId, usize)>,
+    walk_nodes: Vec<Vec2>,
+    walk_edges: Vec<(WalkNodeId, WalkNodeId, f64)>,
+    pub crossing_width: f64,
+}
+
+#[derive(Debug)]
+pub struct BuildError(pub String);
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "network build error: {}", self.0)
+    }
+}
+impl std::error::Error for BuildError {}
+
+impl NetworkBuilder {
+    pub fn new() -> Self {
+        Self { crossing_width: 3.0, ..Default::default() }
+    }
+
+    pub fn add_node(&mut self, pos: Vec2, control: NodeControl) -> NodeId {
+        self.nodes.push((pos, control));
+        self.nodes.len() - 1
+    }
+
+    pub fn add_link(&mut self, spec: LinkSpec) -> LinkId {
+        self.links.push(spec);
+        self.links.len() - 1
+    }
+
+    /// Two-way road: returns (a->b, b->a). Both directions get the same lanes.
+    pub fn add_road(&mut self, a: NodeId, b: NodeId, lanes: Vec<LaneSpec>, priority: i32, sidewalk: f64) -> (LinkId, LinkId) {
+        let mut f = LinkSpec::new(a, b, lanes.clone());
+        f.priority = priority;
+        f.sidewalk = sidewalk;
+        let mut r = LinkSpec::new(b, a, lanes);
+        r.priority = priority;
+        r.sidewalk = sidewalk;
+        (self.add_link(f), self.add_link(r))
+    }
+
+    pub fn link_spec_mut(&mut self, l: LinkId) -> &mut LinkSpec {
+        &mut self.links[l]
+    }
+
+    /// Create a pedestrian crossing across every road at this node.
+    pub fn add_crossings(&mut self, node: NodeId, control: CrossingControl) {
+        self.crossing_requests.push((node, control));
+    }
+
+    /// Manual lane connection. If a node has any manual connection, automatic
+    /// connections are not generated for that node.
+    pub fn connect(&mut self, in_link: LinkId, in_lane: usize, out_link: LinkId, out_lane: usize) {
+        self.manual_connections.push((in_link, in_lane, out_link, out_lane));
+    }
+
+    pub fn add_walk_node(&mut self, pos: Vec2) -> WalkNodeId {
+        self.walk_nodes.push(pos);
+        self.walk_nodes.len() - 1
+    }
+
+    pub fn add_walk_edge(&mut self, a: WalkNodeId, b: WalkNodeId, width: f64) {
+        self.walk_edges.push((a, b, width));
+    }
+
+    pub fn build(self, params: &Params) -> Result<Network, BuildError> {
+        Network::build(self, params)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Network {
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    pub lanes: Vec<Lane>,
+    pub crossings: Vec<Crossing>,
+    pub walk_nodes: Vec<WalkNode>,
+    pub walk_edges: Vec<WalkEdge>,
+    pub signal_groups: Vec<SignalGroupDef>,
+    pub left_hand_traffic: bool,
+}
+
+/// One road end at a node (a road = link plus its reverse link).
+#[derive(Clone, Debug)]
+struct RoadEnd {
+    /// Link entering the node (if any).
+    inbound: Option<LinkId>,
+    /// Link leaving the node (if any).
+    outbound: Option<LinkId>,
+    /// Unit direction from the node centre along the road.
+    dir: Vec2,
+    /// Half width of the road on the "left of dir" side and the "right of dir" side.
+    half_left: f64,
+    half_right: f64,
+    sidewalk_left: f64,
+    sidewalk_right: f64,
+}
+
+impl Network {
+    /// Sign that converts "towards kerb" into the left-positive geometric
+    /// offset: right-hand traffic has the kerb on the right (negative).
+    pub fn kerb_sign(&self) -> f64 {
+        if self.left_hand_traffic {
+            1.0
+        } else {
+            -1.0
+        }
+    }
+
+    fn build(b: NetworkBuilder, params: &Params) -> Result<Network, BuildError> {
+        let lht = params.sim.left_hand_traffic;
+        let kerb = if lht { 1.0 } else { -1.0 };
+        let mut net = Network {
+            nodes: b
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, &(pos, control))| Node {
+                    id: i,
+                    pos,
+                    control,
+                    in_links: vec![],
+                    out_links: vec![],
+                    connectors: vec![],
+                    crossings: vec![],
+                    radius: 0.0,
+                    boundary: false,
+                })
+                .collect(),
+            links: Vec::new(),
+            lanes: Vec::new(),
+            crossings: Vec::new(),
+            walk_nodes: Vec::new(),
+            walk_edges: Vec::new(),
+            signal_groups: Vec::new(),
+            left_hand_traffic: lht,
+        };
+
+        // 1. Links and their reference lines.
+        for (i, s) in b.links.iter().enumerate() {
+            if s.from >= net.nodes.len() || s.to >= net.nodes.len() || s.from == s.to {
+                return Err(BuildError(format!("link {i}: bad nodes")));
+            }
+            if s.lanes.is_empty() {
+                return Err(BuildError(format!("link {i}: no lanes")));
+            }
+            let mut pts = vec![net.nodes[s.from].pos];
+            pts.extend(s.shape.iter().copied());
+            pts.push(net.nodes[s.to].pos);
+            let reference = Polyline::new(pts);
+            let speed = s.lanes.iter().map(|l| l.speed_limit).fold(0.0, f64::max);
+            net.links.push(Link {
+                id: i,
+                from: s.from,
+                to: s.to,
+                reference,
+                lanes: vec![],
+                priority: s.priority,
+                sign: s.sign,
+                reverse: None,
+                length: 0.0,
+                speed_limit: speed,
+                sidewalk: s.sidewalk,
+                sidewalk_edge: None,
+            });
+            net.nodes[s.from].out_links.push(i);
+            net.nodes[s.to].in_links.push(i);
+        }
+        // Reverse links: same node pair, opposite direction, same shape reversed.
+        for i in 0..net.links.len() {
+            let (f, t) = (net.links[i].from, net.links[i].to);
+            let rev = (0..net.links.len()).find(|&j| {
+                j != i && net.links[j].from == t && net.links[j].to == f && {
+                    let a = net.links[i].reference.points();
+                    let bpts = net.links[j].reference.points();
+                    a.len() == bpts.len() && a.iter().zip(bpts.iter().rev()).all(|(p, q)| p.distance(*q) < 1e-6)
+                }
+            });
+            net.links[i].reverse = rev;
+        }
+
+        // 2. Road ends per node, node radius, boundary flag.
+        let road_ends: Vec<Vec<RoadEnd>> = (0..net.nodes.len()).map(|n| net.road_ends(n, &b.links)).collect();
+        let crossing_nodes: Vec<bool> =
+            (0..net.nodes.len()).map(|n| b.crossing_requests.iter().any(|&(cn, _)| cn == n)).collect();
+        for n in 0..net.nodes.len() {
+            let ends = &road_ends[n];
+            let boundary = ends.len() <= 1;
+            net.nodes[n].boundary = boundary;
+            if boundary {
+                net.nodes[n].radius = 0.0;
+                continue;
+            }
+            let half = ends.iter().map(|e| e.half_left.max(e.half_right)).fold(0.0, f64::max);
+            let extra = if crossing_nodes[n] { b.crossing_width + 1.5 } else { 1.5 };
+            net.nodes[n].radius = if ends.len() == 2 && !crossing_nodes[n] {
+                // A plain joint between two roads: small junction area.
+                (half * 0.5).max(1.0)
+            } else {
+                half + extra
+            };
+        }
+
+        // 3. Lanes of each link.
+        for li in 0..net.links.len() {
+            let spec = &b.links[li];
+            let two_way = net.links[li].reverse.is_some();
+            let total: f64 = spec.lanes.iter().map(|l| l.width).sum();
+            let r_from = net.nodes[spec.from].radius;
+            let r_to = net.nodes[spec.to].radius;
+            let reference = net.links[li].reference.clone();
+            let mut ids = Vec::new();
+            for (idx, ls) in spec.lanes.iter().enumerate() {
+                let inner_w: f64 = spec.lanes[idx + 1..].iter().map(|l| l.width).sum();
+                let from_centre = inner_w + ls.width / 2.0;
+                let off = if two_way { from_centre } else { from_centre - total / 2.0 };
+                let full = reference.offset(kerb * off);
+                let len = full.length();
+                if len - r_from - r_to < 5.0 {
+                    return Err(BuildError(format!(
+                        "link {li}: too short ({len:.1} m) for junction radii {r_from:.1} + {r_to:.1} m"
+                    )));
+                }
+                let geom = full.trimmed(r_from, len - r_to);
+                let id = net.lanes.len();
+                net.lanes.push(Lane {
+                    id,
+                    kind: LaneKind::Road,
+                    link: Some(li),
+                    index: idx,
+                    node: None,
+                    length: geom.length(),
+                    geom,
+                    width: ls.width,
+                    modes: ls.modes,
+                    speed_limit: ls.speed_limit,
+                    next: vec![],
+                    prev: vec![],
+                    inner: None,
+                    outer: None,
+                    from_lane: None,
+                    to_lane: None,
+                    turn: Turn::Straight,
+                    signal_group: None,
+                    sign: Sign::None,
+                    conflicts: vec![],
+                    gap: None,
+                    major_lanes: 0,
+                });
+                ids.push(id);
+            }
+            for k in 0..ids.len() {
+                if k > 0 {
+                    net.lanes[ids[k]].outer = Some(ids[k - 1]);
+                }
+                if k + 1 < ids.len() {
+                    net.lanes[ids[k]].inner = Some(ids[k + 1]);
+                }
+            }
+            net.links[li].length = net.lanes[ids[0]].length;
+            net.links[li].lanes = ids;
+        }
+
+        // 4. Connectors.
+        let mut pairs: Vec<(LaneId, LaneId, ModeMask)> = Vec::new();
+        let manual_nodes: Vec<NodeId> = b.manual_connections.iter().map(|&(il, _, _, _)| net.links[il].to).collect();
+        for &(il, ia, ol, oa) in &b.manual_connections {
+            if net.links[il].to != net.links[ol].from {
+                return Err(BuildError(format!("manual connection {il}->{ol}: links do not meet")));
+            }
+            let a = *net.links[il].lanes.get(ia).ok_or_else(|| BuildError("bad in lane".into()))?;
+            let c = *net.links[ol].lanes.get(oa).ok_or_else(|| BuildError("bad out lane".into()))?;
+            let m = net.lanes[a].modes & net.lanes[c].modes;
+            if m == 0 {
+                return Err(BuildError(format!("manual connection {il}->{ol}: no common mode")));
+            }
+            pairs.push((a, c, m));
+        }
+        for n in 0..net.nodes.len() {
+            if net.nodes[n].boundary || manual_nodes.contains(&n) {
+                continue;
+            }
+            net.auto_connect(n, &mut pairs);
+        }
+        for (a, c, m) in pairs {
+            net.add_connector(a, c, m, &b.links, params);
+        }
+
+        // 5. Walk graph: user nodes/edges, sidewalks, crossings.
+        for p in &b.walk_nodes {
+            let id = net.walk_nodes.len();
+            net.walk_nodes.push(WalkNode { id, pos: *p, edges: vec![] });
+        }
+        for &(a, c, w) in &b.walk_edges {
+            if a >= net.walk_nodes.len() || c >= net.walk_nodes.len() {
+                return Err(BuildError("walk edge with bad node".into()));
+            }
+            let g = Polyline::new(vec![net.walk_nodes[a].pos, net.walk_nodes[c].pos]);
+            net.add_walk_edge(a, c, g, w, None);
+        }
+        let crossing_ctl: Vec<Option<CrossingControl>> = (0..net.nodes.len())
+            .map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c))
+            .collect();
+        net.build_sidewalks_and_crossings(&road_ends, &crossing_ctl, b.crossing_width);
+
+        // 6. Conflicts.
+        for n in 0..net.nodes.len() {
+            net.compute_conflicts(n);
+        }
+        net.assign_gaps(params);
+        Ok(net)
+    }
+
+    fn road_ends(&self, n: NodeId, specs: &[LinkSpec]) -> Vec<RoadEnd> {
+        let mut ends: Vec<RoadEnd> = Vec::new();
+        let kerb_right = !self.left_hand_traffic;
+        let width = |l: LinkId| specs[l].lanes.iter().map(|x| x.width).sum::<f64>();
+        let mut handle = |l: LinkId, inbound: bool| {
+            let link = &self.links[l];
+            let dir = if inbound { -link.reference.end_dir() } else { link.reference.start_dir() };
+            if let Some(e) = ends.iter_mut().find(|e| {
+                let other = e.inbound.or(e.outbound).unwrap();
+                self.links[other].reverse == Some(l)
+            }) {
+                if inbound {
+                    e.inbound = Some(l);
+                } else {
+                    e.outbound = Some(l);
+                }
+                return;
+            }
+            ends.push(RoadEnd {
+                inbound: if inbound { Some(l) } else { None },
+                outbound: if inbound { None } else { Some(l) },
+                dir,
+                half_left: 0.0,
+                half_right: 0.0,
+                sidewalk_left: 0.0,
+                sidewalk_right: 0.0,
+            });
+        };
+        for &l in &self.nodes[n].in_links {
+            handle(l, true);
+        }
+        for &l in &self.nodes[n].out_links {
+            handle(l, false);
+        }
+        // Widths. Looking from the node along `dir`: the outbound link drives
+        // along dir, so its kerb is on the right of dir (RHT). The inbound link
+        // drives against dir, so its kerb is on the left of dir (RHT).
+        for e in &mut ends {
+            let two_way = e.inbound.is_some() && e.outbound.is_some();
+            let (l, r, sl, sr);
+            if two_way {
+                let wo = width(e.outbound.unwrap());
+                let wi = width(e.inbound.unwrap());
+                let so = specs[e.outbound.unwrap()].sidewalk;
+                let si = specs[e.inbound.unwrap()].sidewalk;
+                if kerb_right {
+                    (r, l, sr, sl) = (wo, wi, so, si);
+                } else {
+                    (l, r, sl, sr) = (wo, wi, so, si);
+                }
+            } else {
+                let link = e.inbound.or(e.outbound).unwrap();
+                let w = width(link) / 2.0;
+                let s = specs[link].sidewalk;
+                // One-way road: sidewalk on both sides if requested.
+                (l, r, sl, sr) = (w, w, s, s);
+            }
+            e.half_left = l;
+            e.half_right = r;
+            e.sidewalk_left = sl;
+            e.sidewalk_right = sr;
+        }
+        ends
+    }
+
+    /// Turn type from the incoming direction to the outgoing direction.
+    pub fn classify_turn(&self, d_in: Vec2, d_out: Vec2) -> Turn {
+        let ang = signed_angle(d_in, d_out);
+        let deg = ang.to_degrees();
+        if deg.abs() < 30.0 {
+            Turn::Straight
+        } else if deg.abs() > 150.0 {
+            Turn::UTurn
+        } else {
+            let left = deg > 0.0;
+            // Right-hand traffic: left turn crosses opposing traffic (far).
+            if left != self.left_hand_traffic {
+                Turn::Far
+            } else {
+                Turn::Near
+            }
+        }
+    }
+
+    fn auto_connect(&self, n: NodeId, pairs: &mut Vec<(LaneId, LaneId, ModeMask)>) {
+        let node = &self.nodes[n];
+        let categories = [modes::MOTOR, modes::MICRO, modes::TRAM];
+        let mut local: Vec<(LaneId, LaneId, ModeMask)> = Vec::new();
+        for &il in &node.in_links {
+            for &ol in &node.out_links {
+                if self.links[il].reverse == Some(ol) {
+                    continue; // no U-turns by default
+                }
+                let d_in = self.links[il].reference.end_dir();
+                let d_out = self.links[ol].reference.start_dir();
+                let turn = self.classify_turn(d_in, d_out);
+                if turn == Turn::UTurn {
+                    continue;
+                }
+                for &cat in &categories {
+                    let ins: Vec<LaneId> =
+                        self.links[il].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
+                    let outs: Vec<LaneId> =
+                        self.links[ol].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
+                    if ins.is_empty() || outs.is_empty() {
+                        continue;
+                    }
+                    let mut add = |a: LaneId, c: LaneId| {
+                        let m = self.lanes[a].modes & self.lanes[c].modes & cat;
+                        if m == 0 {
+                            return;
+                        }
+                        if let Some(e) = local.iter_mut().find(|e| e.0 == a && e.1 == c) {
+                            e.2 |= m;
+                        } else {
+                            local.push((a, c, m));
+                        }
+                    };
+                    match turn {
+                        Turn::Near => add(ins[0], outs[0]),
+                        Turn::Far => add(*ins.last().unwrap(), *outs.last().unwrap()),
+                        Turn::Straight => {
+                            for (i, &a) in ins.iter().enumerate() {
+                                let c = outs[i.min(outs.len() - 1)];
+                                add(a, c);
+                            }
+                        }
+                        Turn::UTurn => {}
+                    }
+                }
+            }
+        }
+        pairs.extend(local);
+    }
+
+    fn add_connector(&mut self, a: LaneId, c: LaneId, m: ModeMask, specs: &[LinkSpec], params: &Params) {
+        let la = &self.lanes[a];
+        let lc = &self.lanes[c];
+        let node = self.links[la.link.unwrap()].to;
+        let p0 = la.geom.last();
+        let d0 = la.geom.end_dir();
+        let p3 = lc.geom.first();
+        let d3 = lc.geom.start_dir();
+        let geom = if signed_angle(d0, d3).abs() < 0.02 && signed_angle(d0, p3 - p0).abs() < 0.02 {
+            Polyline::new(vec![p0, p3])
+        } else {
+            bezier_connector(p0, d0, p3, d3, 12)
+        };
+        let turn = self.classify_turn(d0, d3);
+        let r = geom.min_radius();
+        let v_turn = (params.junction.turn_lateral_accel * r).sqrt();
+        let speed = la.speed_limit.min(lc.speed_limit).min(v_turn).max(2.0);
+        let in_link = la.link.unwrap();
+        let sign = match self.nodes[node].control {
+            NodeControl::AllWayStop => Sign::Stop,
+            NodeControl::Priority | NodeControl::Roundabout => {
+                let max_p = self.nodes[node].in_links.iter().map(|&l| self.links[l].priority).max().unwrap_or(0);
+                if self.links[in_link].priority < max_p {
+                    specs[in_link].sign
+                } else {
+                    Sign::None
+                }
+            }
+            _ => Sign::None,
+        };
+        let id = self.lanes.len();
+        let width = la.width;
+        self.lanes.push(Lane {
+            id,
+            kind: LaneKind::Connector,
+            link: None,
+            index: 0,
+            node: Some(node),
+            length: geom.length(),
+            geom,
+            width,
+            modes: m,
+            speed_limit: speed,
+            next: vec![c],
+            prev: vec![a],
+            inner: None,
+            outer: None,
+            from_lane: Some(a),
+            to_lane: Some(c),
+            turn,
+            signal_group: None,
+            sign,
+            conflicts: vec![],
+            gap: None,
+            major_lanes: 0,
+        });
+        self.lanes[a].next.push(id);
+        self.lanes[c].prev.push(id);
+        self.nodes[node].connectors.push(id);
+    }
+
+    fn add_walk_edge(&mut self, a: WalkNodeId, b: WalkNodeId, geom: Polyline, width: f64, crossing: Option<CrossingId>) -> WalkEdgeId {
+        let id = self.walk_edges.len();
+        self.walk_edges.push(WalkEdge { id, a, b, geom, width, crossing });
+        self.walk_nodes[a].edges.push(id);
+        self.walk_nodes[b].edges.push(id);
+        id
+    }
+
+    fn walk_node_at(&mut self, p: Vec2) -> WalkNodeId {
+        if let Some(n) = self.walk_nodes.iter().find(|w| w.pos.distance(p) < 0.5) {
+            return n.id;
+        }
+        let id = self.walk_nodes.len();
+        self.walk_nodes.push(WalkNode { id, pos: p, edges: vec![] });
+        id
+    }
+
+    /// Sidewalks along roads with `sidewalk > 0`, corners around junctions,
+    /// and crossings where requested.
+    fn build_sidewalks_and_crossings(&mut self, road_ends: &[Vec<RoadEnd>], ctl: &[Option<CrossingControl>], cw: f64) {
+        // Distance from node centre of the crossing centre line / sidewalk end.
+        let end_dist = |net: &Network, n: NodeId| -> f64 {
+            let node = &net.nodes[n];
+            if node.boundary {
+                0.0
+            } else if ctl[n].is_some() {
+                (node.radius - cw / 2.0 - 1.0).max(0.5)
+            } else {
+                node.radius
+            }
+        };
+        // Sidewalk corner points at node n for each road end: (left point, right point).
+        let mut corner_pts: Vec<Vec<(Option<WalkNodeId>, Option<WalkNodeId>)>> = Vec::new();
+        for n in 0..self.nodes.len() {
+            let d = end_dist(self, n);
+            let centre = self.nodes[n].pos;
+            let mut v = Vec::new();
+            for e in &road_ends[n] {
+                let left_n = e.dir.perp_left();
+                let lp = if e.sidewalk_left > 0.0 {
+                    let p = centre + e.dir * d + left_n * (e.half_left + e.sidewalk_left / 2.0);
+                    Some(self.walk_node_at(p))
+                } else {
+                    None
+                };
+                let rp = if e.sidewalk_right > 0.0 {
+                    let p = centre + e.dir * d - left_n * (e.half_right + e.sidewalk_right / 2.0);
+                    Some(self.walk_node_at(p))
+                } else {
+                    None
+                };
+                v.push((lp, rp));
+            }
+            corner_pts.push(v);
+        }
+        // Sidewalk edges along each road: one per side, between the two node ends.
+        let mut done: Vec<LinkId> = Vec::new();
+        for n in 0..self.nodes.len() {
+            for (k, e) in road_ends[n].iter().enumerate() {
+                let any = e.outbound.or(e.inbound).unwrap();
+                let rep = self.links[any].reverse.map_or(any, |r| r.min(any));
+                if done.contains(&rep) {
+                    continue;
+                }
+                done.push(rep);
+                let other = if self.links[any].from == n { self.links[any].to } else { self.links[any].from };
+                // Find the road end at the other node.
+                let Some(k2) = road_ends[other].iter().position(|e2| {
+                    let a2 = e2.outbound.or(e2.inbound).unwrap();
+                    a2 == any || self.links[any].reverse == Some(a2)
+                }) else {
+                    continue;
+                };
+                // Left of dir at n is right of dir at the other node.
+                let pairs = [(corner_pts[n][k].0, corner_pts[other][k2].1, e.sidewalk_left), (corner_pts[n][k].1, corner_pts[other][k2].0, e.sidewalk_right)];
+                for (pa, pb, w) in pairs {
+                    if let (Some(a), Some(b)) = (pa, pb) {
+                        if a != b {
+                            let g = Polyline::new(vec![self.walk_nodes[a].pos, self.walk_nodes[b].pos]);
+                            let eid = self.add_walk_edge(a, b, g, w, None);
+                            // Remember the sidewalk on the kerb side of each link.
+                            for l in [e.outbound, e.inbound].into_iter().flatten() {
+                                if self.links[l].sidewalk_edge.is_none() {
+                                    let mid = self.links[l].reference.point_at(self.links[l].reference.length() / 2.0);
+                                    let (_, lat) = self.links[l].reference.project(self.walk_edges[eid].geom.point_at(self.walk_edges[eid].geom.length() / 2.0));
+                                    let _ = mid;
+                                    if lat * self.kerb_sign() > 0.0 {
+                                        self.links[l].sidewalk_edge = Some(eid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Corners: connect the left point of road k with the right point of the
+        // next road counter-clockwise.
+        for n in 0..self.nodes.len() {
+            let ends = &road_ends[n];
+            if ends.len() < 2 {
+                continue;
+            }
+            let mut order: Vec<usize> = (0..ends.len()).collect();
+            order.sort_by(|&i, &j| ends[i].dir.angle().partial_cmp(&ends[j].dir.angle()).unwrap());
+            for w in 0..order.len() {
+                let i = order[w];
+                let j = order[(w + 1) % order.len()];
+                if i == j {
+                    continue;
+                }
+                // Skip a corner larger than 180 degrees on a 2-road joint (the
+                // other side is the corner too; both are needed for straight roads).
+                if let (Some(a), Some(b)) = (corner_pts[n][i].0, corner_pts[n][j].1) {
+                    if a != b {
+                        let width = ends[i].sidewalk_left.min(ends[j].sidewalk_right);
+                        let g = Polyline::new(vec![self.walk_nodes[a].pos, self.walk_nodes[b].pos]);
+                        self.add_walk_edge(a, b, g, width, None);
+                    }
+                }
+            }
+        }
+        // Crossings across each road end.
+        for n in 0..self.nodes.len() {
+            let Some(control) = ctl[n] else { continue };
+            for (k, e) in road_ends[n].iter().enumerate() {
+                let centre = self.nodes[n].pos;
+                let d = end_dist(self, n);
+                let left_n = e.dir.perp_left();
+                let pa = corner_pts[n][k].1.map(|w| self.walk_nodes[w].pos).unwrap_or(centre + e.dir * d - left_n * (e.half_right + 1.0));
+                let pb = corner_pts[n][k].0.map(|w| self.walk_nodes[w].pos).unwrap_or(centre + e.dir * d + left_n * (e.half_left + 1.0));
+                let a = self.walk_node_at(pa);
+                let bnode = self.walk_node_at(pb);
+                let geom = Polyline::new(vec![self.walk_nodes[a].pos, self.walk_nodes[bnode].pos]);
+                let cid = self.crossings.len();
+                let edge = self.add_walk_edge(a, bnode, geom.clone(), cw, Some(cid));
+                let road_links = [e.inbound, e.outbound].into_iter().flatten().collect();
+                self.crossings.push(Crossing {
+                    id: cid,
+                    node: n,
+                    length: geom.length(),
+                    geom,
+                    width: cw,
+                    control,
+                    signal_group: None,
+                    walk_edge: edge,
+                    conflicts: vec![],
+                    road_links,
+                });
+                self.nodes[n].crossings.push(cid);
+            }
+        }
+    }
+
+    /// Precedence between two connectors at a node: true if `c1` yields to `c2`.
+    fn connector_yields(&self, c1: LaneId, c2: LaneId) -> bool {
+        let l1 = &self.lanes[c1];
+        let l2 = &self.lanes[c2];
+        let node = &self.nodes[l1.node.unwrap()];
+        let in1 = self.lanes[l1.from_lane.unwrap()].link.unwrap();
+        let in2 = self.lanes[l2.from_lane.unwrap()].link.unwrap();
+        if node.control == NodeControl::AllWayStop {
+            return false; // first come, first served at run time
+        }
+        if matches!(node.control, NodeControl::Priority | NodeControl::Roundabout) {
+            let (p1, p2) = (self.links[in1].priority, self.links[in2].priority);
+            if p1 != p2 {
+                return p1 < p2;
+            }
+        }
+        let (r1, r2) = (l1.turn.rank(), l2.turn.rank());
+        let d1 = self.lanes[l1.from_lane.unwrap()].geom.end_dir();
+        let d2 = self.lanes[l2.from_lane.unwrap()].geom.end_dir();
+        let cross = d1.cross(d2);
+        let same_or_opposite = cross.abs() < 0.5;
+        if node.control == NodeControl::Uncontrolled && !same_or_opposite {
+            // Priority to the kerb side: foe from the right (RHT) has cross > 0.
+            let foe_from_kerb = if self.left_hand_traffic { cross < 0.0 } else { cross > 0.0 };
+            return foe_from_kerb;
+        }
+        if r1 != r2 {
+            return r1 > r2;
+        }
+        if !same_or_opposite {
+            let foe_from_kerb = if self.left_hand_traffic { cross < 0.0 } else { cross > 0.0 };
+            return foe_from_kerb;
+        }
+        // Same approach direction or opposite, same rank: kerb lane first, then id.
+        let (i1, i2) = (self.lanes[l1.from_lane.unwrap()].index, self.lanes[l2.from_lane.unwrap()].index);
+        if i1 != i2 {
+            return i1 > i2;
+        }
+        c1 > c2
+    }
+
+    fn compute_conflicts(&mut self, n: NodeId) {
+        let conns = self.nodes[n].connectors.clone();
+        let mut new: Vec<(PathRef, Conflict)> = Vec::new();
+        for i in 0..conns.len() {
+            for j in i + 1..conns.len() {
+                let (a, b) = (conns[i], conns[j]);
+                let (la, lb) = (&self.lanes[a], &self.lanes[b]);
+                if la.from_lane == lb.from_lane {
+                    continue; // diverge: one queue on the approach lane
+                }
+                let a_yields = self.connector_yields(a, b);
+                if la.to_lane == lb.to_lane {
+                    let za = merge_zone(&la.geom, &lb.geom, (la.width + lb.width) / 2.0);
+                    let zb = merge_zone(&lb.geom, &la.geom, (la.width + lb.width) / 2.0);
+                    new.push((
+                        PathRef::Lane(a),
+                        Conflict { other: PathRef::Lane(b), my_begin: za, my_end: la.length, other_begin: zb, other_end: lb.length, i_yield: a_yields, kind: ConflictKind::Merge },
+                    ));
+                    new.push((
+                        PathRef::Lane(b),
+                        Conflict { other: PathRef::Lane(a), my_begin: zb, my_end: lb.length, other_begin: za, other_end: la.length, i_yield: !a_yields, kind: ConflictKind::Merge },
+                    ));
+                    continue;
+                }
+                if let Some((za, zb)) = crossing_zone(&la.geom, la.width, &lb.geom, lb.width) {
+                    new.push((
+                        PathRef::Lane(a),
+                        Conflict { other: PathRef::Lane(b), my_begin: za.0, my_end: za.1, other_begin: zb.0, other_end: zb.1, i_yield: a_yields, kind: ConflictKind::Cross },
+                    ));
+                    new.push((
+                        PathRef::Lane(b),
+                        Conflict { other: PathRef::Lane(a), my_begin: zb.0, my_end: zb.1, other_begin: za.0, other_end: za.1, i_yield: !a_yields, kind: ConflictKind::Cross },
+                    ));
+                }
+            }
+        }
+        // Crossings vs connectors.
+        for &cid in &self.nodes[n].crossings.clone() {
+            let cr = &self.crossings[cid];
+            for &c in &conns {
+                let l = &self.lanes[c];
+                if let Some((zl, zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
+                    let veh_yields = matches!(cr.control, CrossingControl::Zebra | CrossingControl::Signal);
+                    new.push((
+                        PathRef::Lane(c),
+                        Conflict { other: PathRef::Crossing(cid), my_begin: zl.0, my_end: zl.1, other_begin: zc.0, other_end: zc.1, i_yield: veh_yields, kind: ConflictKind::Cross },
+                    ));
+                    new.push((
+                        PathRef::Crossing(cid),
+                        Conflict { other: PathRef::Lane(c), my_begin: zc.0, my_end: zc.1, other_begin: zl.0, other_end: zl.1, i_yield: !veh_yields, kind: ConflictKind::Cross },
+                    ));
+                }
+            }
+        }
+        for (p, c) in new {
+            match p {
+                PathRef::Lane(l) => self.lanes[l].conflicts.push(c),
+                PathRef::Crossing(x) => self.crossings[x].conflicts.push(c),
+            }
+        }
+    }
+
+    /// Gap-acceptance parameters per connector (HCM movement types).
+    fn assign_gaps(&mut self, params: &Params) {
+        let jp = &params.junction;
+        for c in 0..self.lanes.len() {
+            if !self.lanes[c].is_connector() {
+                continue;
+            }
+            let yields_to_vehicle = self.lanes[c].conflicts.iter().any(|k| k.i_yield && matches!(k.other, PathRef::Lane(_)));
+            if !yields_to_vehicle {
+                continue;
+            }
+            let node = self.lanes[c].node.unwrap();
+            let in_link = self.lanes[self.lanes[c].from_lane.unwrap()].link.unwrap();
+            let max_p = self.nodes[node].in_links.iter().map(|&l| self.links[l].priority).max().unwrap_or(0);
+            let major = self.links[in_link].priority >= max_p;
+            let gap = match (self.nodes[node].control, major, self.lanes[c].turn) {
+                (NodeControl::Roundabout, false, _) => jp.roundabout_entry,
+                (NodeControl::Signal, _, _) => jp.major_far_turn,
+                (_, true, _) => jp.major_far_turn,
+                (_, false, Turn::Near) => jp.minor_near_turn,
+                (_, false, Turn::Straight) => jp.minor_through,
+                (_, false, _) => jp.minor_far_turn,
+            };
+            // Lanes per direction on the widest conflicting priority link.
+            let mut major_lanes = 1;
+            for k in &self.lanes[c].conflicts {
+                if let PathRef::Lane(o) = k.other {
+                    if k.i_yield {
+                        let ol = self.lanes[self.lanes[o].from_lane.unwrap()].link.unwrap();
+                        major_lanes = major_lanes.max(self.links[ol].lanes.iter().filter(|&&l| self.lanes[l].modes & modes::MOTOR != 0).count());
+                    }
+                }
+            }
+            self.lanes[c].gap = Some(gap);
+            self.lanes[c].major_lanes = major_lanes;
+        }
+    }
+
+    /// Create a signal group at a node with the given connectors and crossings.
+    pub fn add_signal_group(&mut self, node: NodeId, connectors: Vec<LaneId>, crossings: Vec<CrossingId>) -> GroupId {
+        let id = self.signal_groups.len();
+        for &c in &connectors {
+            assert_eq!(self.lanes[c].node, Some(node), "connector not at node");
+            self.lanes[c].signal_group = Some(id);
+        }
+        for &x in &crossings {
+            assert_eq!(self.crossings[x].node, node, "crossing not at node");
+            self.crossings[x].signal_group = Some(id);
+        }
+        self.signal_groups.push(SignalGroupDef { id, node, connectors, crossings });
+        id
+    }
+
+    /// Connectors from `in_link` to `out_link`.
+    pub fn connectors_between(&self, in_link: LinkId, out_link: LinkId) -> Vec<LaneId> {
+        let node = self.links[in_link].to;
+        self.nodes[node]
+            .connectors
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let l = &self.lanes[c];
+                self.lanes[l.from_lane.unwrap()].link == Some(in_link) && self.lanes[l.to_lane.unwrap()].link == Some(out_link)
+            })
+            .collect()
+    }
+
+    /// Links reachable from `link` through any connector that allows mode `m`.
+    pub fn successor_links(&self, link: LinkId, m: ModeMask) -> Vec<LinkId> {
+        let mut out = Vec::new();
+        for &lane in &self.links[link].lanes {
+            for &c in &self.lanes[lane].next {
+                if self.lanes[c].modes & m != 0 {
+                    let to = self.lanes[self.lanes[c].to_lane.unwrap()].link.unwrap();
+                    if !out.contains(&to) {
+                        out.push(to);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// World position and heading of a point on a lane with lateral offset
+    /// `lat` (positive towards the road centre).
+    pub fn lane_pose(&self, lane: LaneId, s: f64, lat: f64) -> (Vec2, f64) {
+        let g = &self.lanes[lane].geom;
+        let t = g.tangent_at(s);
+        let p = g.point_at(s) + t.perp_left() * (-self.kerb_sign() * lat);
+        (p, t.angle())
+    }
+
+    /// Total lateral distance between the centres of two neighbouring lanes.
+    pub fn lane_spacing(&self, a: LaneId, b: LaneId) -> f64 {
+        (self.lanes[a].width + self.lanes[b].width) / 2.0
+    }
+}
+
+/// Start of the merge zone on `a` (arc length) where `a` comes within
+/// distance `d` of `b` until its end.
+fn merge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
+    let len = a.length();
+    let step = 0.5;
+    let mut s = len;
+    while s > 0.0 {
+        let s_next = (s - step).max(0.0);
+        if b.distance_to(a.point_at(s_next)) >= d {
+            break;
+        }
+        s = s_next;
+    }
+    s.min(len - 1.0).max(0.0)
+}
+
+/// Conflict zone of two crossing paths. Returns ((a_begin, a_end), (b_begin, b_end)).
+fn crossing_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<((f64, f64), (f64, f64))> {
+    let hits = intersect(a, b);
+    if hits.is_empty() {
+        return None;
+    }
+    let mut za = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut zb = (f64::INFINITY, f64::NEG_INFINITY);
+    for h in hits {
+        let sin = h.angle.sin().abs().max(0.2);
+        let cot = (h.angle.cos() / sin).abs();
+        let ea = ((wb / 2.0) / sin + (wa / 2.0) * cot).min(10.0);
+        let eb = ((wa / 2.0) / sin + (wb / 2.0) * cot).min(10.0);
+        za = (za.0.min(h.s_a - ea), za.1.max(h.s_a + ea));
+        zb = (zb.0.min(h.s_b - eb), zb.1.max(h.s_b + eb));
+    }
+    let la = a.length();
+    let lb = b.length();
+    Some(((za.0.max(0.0), za.1.min(la)), (zb.0.max(0.0), zb.1.min(lb))))
+}
