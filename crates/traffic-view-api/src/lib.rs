@@ -36,6 +36,9 @@ pub type Point = [f64; 2];
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkView {
     pub schema_version: u32,
+    /// True where traffic keeps left (UK, Japan, India, ...).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub left_hand_traffic: bool,
     #[serde(default)]
     pub lanes: Vec<LaneView>,
     #[serde(default)]
@@ -53,6 +56,7 @@ impl Default for NetworkView {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            left_hand_traffic: false,
             lanes: Vec::new(),
             junctions: Vec::new(),
             stops: Vec::new(),
@@ -74,6 +78,17 @@ pub struct LaneView {
     /// For [`LaneKind::Crosswalk`]: how the crossing is controlled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crossing: Option<CrossingControl>,
+    /// True for a movement lane inside a junction (turn or through path).
+    /// Viewers draw these thin, because they overlap each other.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub connector: bool,
+    /// Speed limit, m/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit: Option<f64>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -213,6 +228,9 @@ pub struct AgentView {
     /// Transit only: total capacity (seated plus standing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
+    /// Acceleration, m/s^2 (negative when braking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accel: Option<f64>,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -226,6 +244,8 @@ pub enum AgentKind {
     Truck,
     Bus,
     Bike,
+    /// E-scooter or other small electric micromobility.
+    EScooter,
     Pedestrian,
     Tram,
     /// Light rail, metro, subway or heavy-rail train (one consist).
@@ -309,9 +329,15 @@ pub enum Record {
 }
 
 /// Writes a JSON Lines recording. The network line is written at creation.
+///
+/// By default, frames are rounded with [`round_frame`] before they are
+/// written (1 mm, 0.0001 rad), which makes recordings about 3 times smaller.
+/// Call [`RecordingWriter::exact`] to write full `f64` precision.
 pub struct RecordingWriter<W: Write> {
     out: W,
     last_t: f64,
+    round: bool,
+    scratch: FrameView,
 }
 
 impl<W: Write> RecordingWriter<W> {
@@ -320,7 +346,15 @@ impl<W: Write> RecordingWriter<W> {
         Ok(Self {
             out,
             last_t: f64::NEG_INFINITY,
+            round: true,
+            scratch: FrameView::default(),
         })
+    }
+
+    /// Write frames with full precision (no rounding).
+    pub fn exact(mut self) -> Self {
+        self.round = false;
+        self
     }
 
     /// Write one frame. Frames must be in non-decreasing time order.
@@ -332,12 +366,41 @@ impl<W: Write> RecordingWriter<W> {
             ));
         }
         self.last_t = frame.t;
-        write_record(&mut self.out, &Record::Frame(frame.clone()))
+        let mut f = std::mem::take(&mut self.scratch);
+        f.clone_from(frame);
+        if self.round {
+            round_frame(&mut f);
+        }
+        let rec = Record::Frame(f);
+        let res = write_record(&mut self.out, &rec);
+        if let Record::Frame(f) = rec {
+            self.scratch = f;
+        }
+        res
     }
 
     pub fn finish(mut self) -> io::Result<W> {
         self.out.flush()?;
         Ok(self.out)
+    }
+}
+
+/// Round a frame for storage: positions, `s` and `offset` to 1 mm, heading
+/// to 0.0001 rad, speed and acceleration to 0.001. Time is not changed.
+pub fn round_frame(f: &mut FrameView) {
+    fn r(x: f64, q: f64) -> f64 {
+        (x / q).round() * q
+    }
+    for a in &mut f.agents {
+        a.x = r(a.x, 1e-3);
+        a.y = r(a.y, 1e-3);
+        a.heading = r(a.heading, 1e-4);
+        a.speed = r(a.speed, 1e-3);
+        a.length = r(a.length, 1e-3);
+        a.width = r(a.width, 1e-3);
+        a.s = a.s.map(|v| r(v, 1e-3));
+        a.offset = a.offset.map(|v| r(v, 1e-3));
+        a.accel = a.accel.map(|v| r(v, 1e-3));
     }
 }
 
@@ -513,6 +576,7 @@ mod tests {
             offset: None,
             load: None,
             capacity: None,
+            accel: None,
         }
     }
 
@@ -591,6 +655,8 @@ mod tests {
                 width: 3.5,
                 points: vec![[0.0, 0.0], [100.0, 0.0]],
                 crossing: None,
+                connector: false,
+                speed_limit: Some(13.9),
             }],
             signals: vec![SignalView {
                 id: 7,
@@ -600,7 +666,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut w = RecordingWriter::new(Vec::new(), &net).unwrap();
+        let mut w = RecordingWriter::new(Vec::new(), &net).unwrap().exact();
         let f0 = FrameView {
             t: 0.0,
             agents: vec![car(1, 5.0, 0.0, 0.0)],
@@ -624,6 +690,24 @@ mod tests {
         let rec = read_recording(&bytes[..]).unwrap();
         assert_eq!(rec.network, net);
         assert_eq!(rec.frames, vec![f0, f1]);
+    }
+
+    #[test]
+    fn rounding_keeps_values_within_tolerance() {
+        let mut a = car(1, 1234.5678912, -0.0004, 1.23456789);
+        a.accel = Some(-1.234_56);
+        let mut f = FrameView {
+            t: 0.25,
+            agents: vec![a.clone()],
+            signals: vec![],
+        };
+        round_frame(&mut f);
+        let b = &f.agents[0];
+        assert!((b.x - a.x).abs() <= 0.0005 + 1e-9);
+        assert!((b.y - a.y).abs() <= 0.0005 + 1e-9);
+        assert!((b.heading - a.heading).abs() <= 0.00005 + 1e-9);
+        assert!((b.accel.unwrap() - -1.235).abs() < 1e-9);
+        assert_eq!(f.t, 0.25);
     }
 
     #[test]

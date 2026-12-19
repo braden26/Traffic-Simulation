@@ -20,6 +20,9 @@ file, so a game engine can replace it later without changes to the core.
    cargo run --release --example demo_recording -- 120 0.5 > demo.jsonl
    ```
    (arguments: duration in seconds, seconds between frames)
+
+   With the simulation core, use its `record` example (a 3 x 3 signal grid):
+   `cargo run --release --example record -- 600 0.5 > grid.jsonl`
 2. Open `viewer/index.html` in a browser. Drop `demo.jsonl` on the page, or
    click **Open**. When the page is served over HTTP, `index.html?src=demo.jsonl`
    also works.
@@ -37,7 +40,8 @@ Hover an agent to see its speed, lane, position along the lane, load and flags.
   heads (circle = vehicle, square = pedestrian) in their current state.
 - Agents as footprint rectangles (pedestrians as circles) with a front mark.
   Red rear dots = hard braking. Dashed white outline = doors open.
-  Underground agents are faded and can be hidden.
+  Underground agents are faded and can be hidden. Junction movement paths
+  (connectors) are thin guide lines.
 - **Checks:** agents whose footprints overlap get a red ring. "Scan all
   frames" lists every frame with an overlap; click one to jump to it.
   Pedestrian-to-pedestrian overlaps and overlaps between an underground and a

@@ -19,7 +19,7 @@
     shared:    { fill: "#6f6a58" },
   };
   const AGENT_COLOUR = {
-    car: "#5aa9ff", truck: "#f0a040", bus: "#e85d5d", bike: "#5fd38d",
+    car: "#5aa9ff", truck: "#f0a040", bus: "#e85d5d", bike: "#5fd38d", e_scooter: "#3fd0d0",
     pedestrian: "#f2f2f2", tram: "#b48cff", train: "#ffd24a",
   };
   const SIGNAL_COLOUR = {
@@ -272,8 +272,10 @@
     // shared space, then roads, then crossings on top.
     const order = ["rail", "sidewalk", "shared", "tram", "road", "bus", "bike", "crosswalk"];
     const lanes = n.lanes.slice().sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+    // Junction connectors overlap each other, so they are drawn last as thin
+    // guide lines (see below), not as full-width lanes.
     for (const l of lanes) {
-      if (l.points.length < 2) continue;
+      if (l.points.length < 2 || l.connector) continue;
       if (l.kind === "rail" && !showUnder) continue;
       const st = LANE_STYLE[l.kind] || LANE_STYLE.road;
       ctx.lineCap = "butt";
@@ -307,6 +309,13 @@
     for (const j of n.junctions) {
       if (j.polygon.length < 3) continue;
       polyline(j.polygon); ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.lineWidth = Math.max(0.12, px);
+    for (const l of n.lanes) {
+      if (!l.connector || l.points.length < 2) continue;
+      polyline(l.points); ctx.stroke();
     }
     if ($("optConflicts").checked) {
       ctx.fillStyle = "#ff00aa";
@@ -739,6 +748,7 @@
     load, findOverlaps, overlap, footprint,
     get recording() { return rec; },
     seek(t) { cur = t; draw(); },
+    lookAt(x, y, scale) { follow = null; cam.x = x; cam.y = y; if (scale) cam.scale = scale; draw(); },
     get time() { return cur; },
   };
 })();
