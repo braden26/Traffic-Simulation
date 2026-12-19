@@ -396,12 +396,15 @@ impl Default for Params {
             // T mean 1.0 s (TFD city set, pass 2 Set A) and a mean 1.5 m/s^2
             // give 1.95 s (1,850 veh/h), inside the 1,800-2,000 target
             // (baseline Section 9). See examples/calibrate.rs.
+            // Re-calibrated after pass 7 (driver-type mix, T drift, MOBIL): a 1.5
+            // gives 1,808 veh/h; a 1.6 gives 1,848 veh/h (1.95 s), inside the
+            // pass 7 registry range a 1.5-1.8 and target 1,850-1,900.
             car: VehicleClassParams {
                 v0_factor: Normal::new(1.0, 0.1, 0.8, 1.2),
                 v_max: Normal::fixed(180.0 * KMH),
                 time_gap: Normal::new(1.0, 0.25, 0.8, 2.0),
                 min_gap: 2.0,
-                accel: Normal::new(1.5, 0.15, 1.0, 2.0),
+                accel: Normal::new(1.6, 0.15, 1.0, 2.2),
                 decel: 2.0,
                 delta: 4.0,
                 coolness: 0.99,

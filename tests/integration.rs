@@ -319,3 +319,50 @@ fn turn_on_red_only_where_allowed() {
     assert_eq!(run(false), 0, "no turn on red when the region prohibits it");
     assert!(run(true) > 5, "turn on red after a stop where allowed");
 }
+
+/// Pass 7 validation (06 Section 2.9): mean acceleration from 0 to 40 km/h of
+/// vehicles that start from a standing queue at a signal is about 1.4-1.5 m/s^2
+/// (Long 2000: 1.44; Akcelik & Besley 2001: 1.53). Measured here for the
+/// first vehicle of the queue (1.47 m/s^2 at calibration). Accept 1.3-1.7.
+#[test]
+fn queue_start_acceleration_matches_field_data() {
+    let mut samples = Vec::new();
+    for seed in 1..=4 {
+        let (mut sim, l1, l2) = scenarios::signal_approach(400.0, 1, 40.0, 40.0, Params::default(), seed);
+        sim.add_flow(VehicleClass::Car, l1, l2, 1500.0, 0.0, 3600.0);
+        // Per vehicle key: time it last stood still, and whether it was measured.
+        let mut stood: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+        let mut done: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let v40 = 40.0 / 3.6;
+        for _ in 0..(1200.0 / 0.25) as usize {
+            sim.step();
+            for v in sim.vehicles.iter().filter(|v| v.alive && v.class == VehicleClass::Car) {
+                // Standing at the head of the queue (within 6 m of the stop
+                // line): the first vehicle, whose start no leader limits.
+                // (Vehicles further back are limited by their leaders: the
+                // second vehicle gives about 1.1 m/s^2 here.)
+                let head = v.route_idx == 0 && sim.net.lanes[v.lane].length - v.s < 6.0;
+                if v.v < 0.1 {
+                    if head {
+                        stood.insert(v.agent_key, sim.time);
+                    } else {
+                        stood.remove(&v.agent_key);
+                    }
+                } else if v.v >= v40 && !done.contains(&v.agent_key) {
+                    if let Some(t0) = stood.get(&v.agent_key) {
+                        let dt = sim.time - t0;
+                        // Only uninterrupted starts (no second stop, no long cruise).
+                        if dt < 20.0 {
+                            samples.push(v40 / dt);
+                        }
+                        done.insert(v.agent_key);
+                    }
+                }
+            }
+        }
+    }
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    eprintln!("queue start: {} samples, mean acceleration 0-40 km/h {mean:.2} m/s^2", samples.len());
+    assert!(samples.len() > 20);
+    assert!((1.3..=1.7).contains(&mean), "mean acceleration {mean:.2} m/s^2");
+}
