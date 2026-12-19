@@ -6,6 +6,11 @@ buses, pedestrians, cyclists, trams, light rail, subway.
 
 This document uses short sentences in the style of Simplified Technical English.
 
+> **Update:** Later passes refine this baseline. Where they differ, the later
+> pass wins. See `01-pass2-verification.md`, `02-pass3-scale-demand.md` and
+> `03-pass4-signals-weather-consistency.md` (Section 6 there is the current
+> parameter registry).
+
 ## 0. How to read this document
 
 Each value has a confidence tag:
