@@ -183,3 +183,245 @@ pub fn t_junction(sign: Sign, params: Params, seed: u64) -> TJunction {
     let net = b.build(&params).expect("T builds");
     TJunction { sim: Simulation::new(net, params, seed), west_in, west_out, east_in, east_out, south_in, south_out }
 }
+
+/// A small mixed city for demonstrations, with every mode of the core.
+///
+/// - A signalised arterial (west-east, two lanes each way, cars, trucks off)
+///   with a bus line and kerb stops (no bays: the walk network does not yet
+///   narrow the sidewalk at a bay).
+/// - A residential street to the north with all-way stops and zebra crossings.
+/// - A north-south tram street in the middle (segregated track beside a
+///   general lane) with a tram line and stops.
+/// - A subway loop under the arterial (moving block, two stations).
+/// - Cars, bicycles, e-scooters and pedestrians on every street.
+///
+/// Trucks are left out on purpose: long rigid bodies sweep outside their lane
+/// on tight turns (see docs/ARCHITECTURE.md, known limits).
+pub struct DemoCity {
+    pub sim: Simulation,
+    pub entries: Vec<LinkId>,
+    pub exits: Vec<LinkId>,
+    pub walk_nodes: Vec<usize>,
+    /// Transit dispatch schedule: (line, headway s, next dispatch time s).
+    pub schedule: Vec<(crate::transit::LineId, f64, f64)>,
+}
+
+impl DemoCity {
+    /// Dispatch transit vehicles that are due, then advance one step.
+    pub fn step(&mut self) {
+        for (line, headway, next) in &mut self.schedule {
+            if self.sim.time >= *next {
+                self.sim.dispatch(*line);
+                *next += *headway;
+            }
+        }
+        self.sim.step();
+    }
+}
+
+/// Build the demonstration city with demand from time 0 to `until` s.
+pub fn demo_city(params: Params, seed: u64, until: f64) -> DemoCity {
+    use crate::rail::{RailLine, Signalling, Station};
+    use crate::transit::{Fare, Line};
+    use crate::vehicle::VehicleClass;
+
+    let block = 160.0;
+    let stub = 120.0;
+    let mut b = NetworkBuilder::new();
+    // Junctions: row 0 = arterial (signals), row 1 = residential. The middle
+    // column is the tram street; its northern junction is signalised too.
+    let control = |i: usize, j: usize| if j == 0 || i == 1 { NodeControl::Signal } else { NodeControl::AllWayStop };
+    let mut nodes = [[0usize; 2]; 3];
+    for (i, col) in nodes.iter_mut().enumerate() {
+        for (j, n) in col.iter_mut().enumerate() {
+            *n = b.add_node(Vec2::new(i as f64 * block, j as f64 * block), control(i, j));
+        }
+    }
+    let arterial = vec![LaneSpec::road(), LaneSpec::motor()];
+    let street = vec![LaneSpec::road().with_speed(40.0 / 3.6)];
+    let tram_street = vec![LaneSpec::road().with_speed(40.0 / 3.6), LaneSpec::tram().with_speed(40.0 / 3.6)];
+    let lanes_of = |i: usize, vertical: bool, j: usize| -> Vec<LaneSpec> {
+        match (vertical, i, j) {
+            (false, _, 0) => arterial.clone(),
+            (false, _, _) => street.clone(),
+            (true, 1, _) => tram_street.clone(),
+            (true, _, _) => street.clone(),
+        }
+    };
+    let sidewalk = |j: usize| if j == 0 { 3.0 } else { 2.5 };
+    // Arterial links (west to east) for the bus line.
+    let mut art = Vec::new();
+    for j in 0..2 {
+        for i in 0..2 {
+            let (f, r) = b.add_road(nodes[i][j], nodes[i + 1][j], lanes_of(i, false, j), 0, sidewalk(j));
+            if j == 0 {
+                art.push((f, r));
+            }
+        }
+    }
+    let mut tram_mid = (0, 0);
+    for (i, col) in nodes.iter().enumerate() {
+        let (f, r) = b.add_road(col[0], col[1], lanes_of(i, true, 0), 0, 2.5);
+        if i == 1 {
+            tram_mid = (f, r);
+        }
+    }
+    // Boundary stubs: (link into the city, link out of it).
+    let mut entries = Vec::new();
+    let mut exits = Vec::new();
+    let mut add_stub = |b: &mut NetworkBuilder, n: NodeId, at: Vec2, dir: Vec2, lanes: Vec<LaneSpec>, sw: f64| -> (LinkId, LinkId) {
+        let e = b.add_node(at + dir * stub, NodeControl::Priority);
+        let (into, out) = b.add_road(e, n, lanes, 0, sw);
+        entries.push(into);
+        exits.push(out);
+        (into, out)
+    };
+    let p = |i: usize, j: usize| Vec2::new(i as f64 * block, j as f64 * block);
+    let art_w = add_stub(&mut b, nodes[0][0], p(0, 0), Vec2::new(-1.0, 0.0), arterial.clone(), 3.0);
+    let art_e = add_stub(&mut b, nodes[2][0], p(2, 0), Vec2::new(1.0, 0.0), arterial.clone(), 3.0);
+    add_stub(&mut b, nodes[0][1], p(0, 1), Vec2::new(-1.0, 0.0), street.clone(), 2.5);
+    add_stub(&mut b, nodes[2][1], p(2, 1), Vec2::new(1.0, 0.0), street.clone(), 2.5);
+    let mut tram_s = (0, 0);
+    let mut tram_n = (0, 0);
+    for i in 0..3 {
+        let lanes = if i == 1 { tram_street.clone() } else { street.clone() };
+        let s = add_stub(&mut b, nodes[i][0], p(i, 0), Vec2::new(0.0, -1.0), lanes.clone(), 2.5);
+        let n = add_stub(&mut b, nodes[i][1], p(i, 1), Vec2::new(0.0, 1.0), lanes, 2.5);
+        if i == 1 {
+            tram_s = s;
+            tram_n = n;
+        }
+    }
+    for (i, col) in nodes.iter().enumerate() {
+        for (j, &n) in col.iter().enumerate() {
+            let ctl = if control(i, j) == NodeControl::Signal { CrossingControl::Signal } else { CrossingControl::Zebra };
+            b.add_crossings(n, ctl);
+        }
+    }
+    let mut net = b.build(&params).expect("demo city builds");
+    let mut controllers = Vec::new();
+    for (i, col) in nodes.iter().enumerate() {
+        for (j, &n) in col.iter().enumerate() {
+            if control(i, j) == NodeControl::Signal {
+                controllers.push(auto_plan(&mut net, n, ControlMode::Actuated { passage_time: 3.0 }, &params));
+            }
+        }
+    }
+    let walk_nodes: Vec<usize> = net.walk_nodes.iter().filter(|w| w.edges.len() == 1).map(|w| w.id).collect();
+    let mut sim = Simulation::new(net, params, seed);
+    for c in controllers {
+        sim.add_controller(c);
+    }
+
+    // Bus line 10 along the arterial, both ways (kerb lane, index 0).
+    let mut schedule = Vec::new();
+    let kerb = |sim: &Simulation, l: LinkId| sim.net.links[l].lanes[0];
+    let bus = |name: &str, route: Vec<LinkId>, stops: Vec<usize>| Line {
+        id: 0,
+        name: name.into(),
+        class: VehicleClass::Bus,
+        route,
+        stops,
+        fare: Fare::SmartCard,
+        board_streams: 1,
+        alight_streams: 1,
+        capacity: 80,
+        seats: 30,
+        alight_share: 0.3,
+        signal_priority: true,
+    };
+    let len_of = |sim: &Simulation, l: LinkId| sim.net.lanes[kerb(sim, l)].length;
+    let (a0, a1) = (art[0], art[1]);
+    let s_e1 = sim.add_stop("Market (E)", kerb(&sim, a0.0), len_of(&sim, a0.0) * 0.6, false);
+    let s_e2 = sim.add_stop("Park (E)", kerb(&sim, a1.0), len_of(&sim, a1.0) * 0.6, false);
+    let s_w1 = sim.add_stop("Park (W)", kerb(&sim, a1.1), len_of(&sim, a1.1) * 0.6, false);
+    let s_w2 = sim.add_stop("Market (W)", kerb(&sim, a0.1), len_of(&sim, a0.1) * 0.6, false);
+    let east = sim.add_line(bus("10 east", vec![art_w.0, a0.0, a1.0, art_e.1], vec![s_e1, s_e2]));
+    let west = sim.add_line(bus("10 west", vec![art_e.0, a1.1, a0.1, art_w.1], vec![s_w1, s_w2]));
+    for (s, l) in [(s_e1, east), (s_e2, east), (s_w1, west), (s_w2, west)] {
+        sim.set_stop_demand(s, l, 240.0);
+    }
+    schedule.push((east, 150.0, 5.0));
+    schedule.push((west, 150.0, 80.0));
+
+    // Tram line T1 on the tram street, both ways (tram track, lane index 1).
+    let track = |sim: &Simulation, l: LinkId| sim.net.links[l].lanes[1];
+    let tram = |name: &str, route: Vec<LinkId>, stops: Vec<usize>| Line {
+        id: 0,
+        name: name.into(),
+        class: VehicleClass::Tram,
+        route,
+        stops,
+        fare: Fare::Free,
+        board_streams: 4,
+        alight_streams: 4,
+        capacity: 200,
+        seats: 60,
+        alight_share: 0.4,
+        signal_priority: true,
+    };
+    let tl = sim.net.lanes[track(&sim, tram_mid.0)].length;
+    let t_n = sim.add_stop("Tram Square (N)", track(&sim, tram_mid.0), tl * 0.65, false);
+    let t_s = sim.add_stop("Tram Square (S)", track(&sim, tram_mid.1), tl * 0.65, false);
+    let north = sim.add_line(tram("T1 north", vec![tram_s.0, tram_mid.0, tram_n.1], vec![t_n]));
+    let south = sim.add_line(tram("T1 south", vec![tram_n.0, tram_mid.1, tram_s.1], vec![t_s]));
+    sim.set_stop_demand(t_n, north, 360.0);
+    sim.set_stop_demand(t_s, south, 360.0);
+    schedule.push((north, 200.0, 20.0));
+    schedule.push((south, 200.0, 110.0));
+
+    // Subway M1: a loop under the arterial, two stations each way.
+    let (x0, x1, y0, y1) = (-stub, 2.0 * block + stub, -22.0, -32.0);
+    let shape = vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1), Vec2::new(x0, y0)];
+    let loop_len = 2.0 * (x1 - x0) + 2.0 * (y0 - y1).abs();
+    let station = |name: &str, x: f64, outbound: bool| Station {
+        name: name.into(),
+        pos: if outbound { x - x0 } else { (x1 - x0) + (y0 - y1).abs() + (x1 - x) },
+        waiting: 0,
+        arrival_rate: 0.1,
+        alight_share: 0.3,
+    };
+    // Station positions are the stop points of the train front.
+    let stations = vec![
+        station("Market", 0.5 * block + 40.0, true),
+        station("Park", 1.5 * block + 40.0, true),
+        station("Park", 1.5 * block - 40.0, false),
+        station("Market", 0.5 * block - 40.0, false),
+    ];
+    let m1 = sim.rail.add_line(RailLine {
+        name: "M1".into(),
+        length: loop_len,
+        signalling: Signalling::MovingBlock,
+        speed_limit: 60.0 / 3.6,
+        stations,
+        shape,
+    });
+    for k in 0..2 {
+        sim.rail.add_train(m1, k as f64 * loop_len / 2.0, 75.0, 600, 12);
+    }
+
+    // Road demand: every entry to three exits.
+    let n = entries.len();
+    for (i, &e) in entries.iter().enumerate() {
+        let arterial_entry = e == art_w.0 || e == art_e.0;
+        let car_rate = if arterial_entry { 300.0 } else { 70.0 };
+        for (k, off) in [3usize, 5, 7].into_iter().enumerate() {
+            let x = exits[(i + off) % n];
+            if exits.iter().position(|&q| q == x) == Some(i) {
+                continue; // no U-turn trips
+            }
+            sim.add_flow(VehicleClass::Car, e, x, car_rate / 3.0, 0.0, until);
+            if k == 0 {
+                sim.add_flow(VehicleClass::Bicycle, e, x, 24.0, 0.0, until);
+            }
+            if k == 1 {
+                sim.add_flow(VehicleClass::EScooter, e, x, 10.0, 0.0, until);
+            }
+        }
+    }
+    let w = walk_nodes.len();
+    for i in 0..w {
+        sim.add_ped_flow(walk_nodes[i], walk_nodes[(i + w / 2) % w], 30.0, 0.0, until);
+    }
+    DemoCity { sim, entries, exits, walk_nodes, schedule }
+}

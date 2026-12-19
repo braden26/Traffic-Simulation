@@ -2,6 +2,7 @@
 //! recording for the debug viewer (`viewer/index.html`).
 //!
 //! cargo run --release --example record -- [seconds] [frame_interval_s] > grid.jsonl
+//! (For all modes, see `examples/demo.rs`.)
 
 use std::io::{self, BufWriter};
 use traffic_sim::network::{LaneSpec, NodeControl};

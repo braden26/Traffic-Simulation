@@ -94,7 +94,10 @@ on connectors into the target lane.
 
 Connectors are Bezier lanes inside the junction. Conflict areas between
 connectors (Cross, Merge) and between connectors and crossings are computed at
-build time with a yield flag per side. Connectors from the same approach lane
+build time with a yield flag per side. Paths whose centrelines do not cross
+but pass closer than their half widths (for example opposing turns, or a
+micro-vehicle turn from the kerb lane) also get a Cross area, where the
+distance is below w_b/2 + (w_a/2)|cos theta| - 0.5 m. Connectors from the same approach lane
 (diverge) have a shared start zone; a body in that zone also occupies the
 sibling connector (diverge copy), with position and offset measured in the
 sibling's frame.
@@ -183,7 +186,11 @@ added to the dwell.
 front (through tail lanes), heading from the rear point to the front point.
 `view::ViewBridge` maps this to the `traffic-view-api` crate (workspace
 member, from the graphics workstream); `examples/record.rs` writes a JSON
-Lines recording for the browser viewer in `viewer/`.
+Lines recording for the browser viewer in `viewer/`; `examples/demo.rs`
+records the demonstration city (`scenarios::demo_city`: signalised arterial
+with a bus line, all-way stops with zebras, a tram street, a subway loop,
+cars, bicycles, e-scooters, pedestrians). A bus in a bay is drawn one lane
+width to the kerb side (`snapshot::draw_lat`).
 
 ## 9. Tests
 
@@ -194,7 +201,8 @@ Lines recording for the browser viewer in `viewer/`.
   handedness, bus corridor, turn on red. Each checks no 1D overlaps, no two
   users in one conflict area, no stuck vehicles and arrival shares.
 - `tests/view_overlaps.rs`: independent 2D footprint check with
-  `traffic_view_api::find_overlaps` on every frame.
+  `traffic_view_api::find_overlaps` on every frame (grids and the demo
+  city).
 
 Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 `examples/debug_stuck.rs`, `scan_overlaps.rs`, `check_kerbs.rs`,
@@ -205,6 +213,8 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 - Long rigid vehicles (> 8 m) on tight turns sweep outside their lane in the
   2D view. Junction radii are not yet sized for a design truck; the footprint
   test skips vehicle pairs with such a body (pedestrian pairs still count).
+- Bus bays: the walk network does not narrow the sidewalk at a bay, so a
+  bus in a bay is drawn over the sidewalk. The demo city uses kerb stops.
 - Keep-side law: the "no passing on the kerb side above v_crit" part of the
   MOBIL paper is not modelled (city speeds are mostly below 60 km/h).
 - Not yet built: transit assignment and mode choice (transfer penalty 15 min,

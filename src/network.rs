@@ -1348,6 +1348,32 @@ fn diverge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
 
 /// Start of the merge zone on `a` (arc length) where `a` comes within
 /// distance `d` of `b` until its end.
+/// Part [s0, s1] of path `a` where a body of width `wa` on `a` overlaps the
+/// strip of width `wb` along path `b`: the distance to `b` is less than
+/// wb/2 + (wa/2)|cos(theta)| - NEAR_MARGIN, where theta is the angle between
+/// the two paths there. (Without the margin, at a crossing this gives the
+/// same half length as the formula in `crossing_zone`.) Lane widths are
+/// wider than the bodies (3.25 m lane, 1.8 m car), so the margin keeps two
+/// parallel adjacent paths (distance = exactly the half-width sum) apart.
+const NEAR_MARGIN: f64 = 0.5;
+
+fn near_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<(f64, f64)> {
+    let len = a.length();
+    let n = (len / 0.25).ceil().max(1.0) as usize;
+    let mut z = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..=n {
+        let s = len * i as f64 / n as f64;
+        let p = a.point_at(s);
+        let (sb, _) = b.project(p);
+        let d = p.distance(b.point_at(sb));
+        let cos = a.tangent_at(s).dot(b.tangent_at(sb)).abs();
+        if d < wb / 2.0 + wa / 2.0 * cos - NEAR_MARGIN {
+            z = (z.0.min(s), z.1.max(s));
+        }
+    }
+    (z.0 <= z.1).then_some(z)
+}
+
 fn merge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
     let len = a.length();
     let step = 0.5;
@@ -1366,7 +1392,9 @@ fn merge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
 fn crossing_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<((f64, f64), (f64, f64))> {
     let hits = intersect(a, b);
     if hits.is_empty() {
-        return None;
+        // The centrelines do not cross, but the bodies can still touch (for
+        // example two opposing turns that pass close to each other).
+        return Some((near_zone(a, wa, b, wb)?, near_zone(b, wb, a, wa)?));
     }
     let mut za = (f64::INFINITY, f64::NEG_INFINITY);
     let mut zb = (f64::INFINITY, f64::NEG_INFINITY);

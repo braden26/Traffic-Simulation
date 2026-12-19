@@ -204,6 +204,7 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
 /// along the tangent at the start of the oldest known lane.
 fn point_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) -> crate::geom::Vec2 {
     let net = &sim.net;
+    let lat = draw_lat(sim, v);
     let mut s = v.s - back;
     let mut lane = v.lane;
     for t in v.tail.iter().flatten() {
@@ -214,9 +215,9 @@ fn point_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) 
         lane = *t;
     }
     if s >= 0.0 {
-        net.lane_pose(lane, s, v.lat).0
+        net.lane_pose(lane, s, lat).0
     } else {
-        let (p0, h0) = net.lane_pose(lane, 0.0, v.lat);
+        let (p0, h0) = net.lane_pose(lane, 0.0, lat);
         p0 + crate::geom::Vec2::new(h0.cos(), h0.sin()) * s
     }
 }
@@ -225,8 +226,21 @@ fn point_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) 
 /// a length behind the front (the body stays in its lane, also for long
 /// vehicles in a turn); the heading is the direction from the rear point to
 /// the front point on the path.
+/// Lateral offset to draw a vehicle at. A bus in a bay has left the travel
+/// lane (it is not in the lane's occupancy index): draw it one lane width
+/// further to the kerb side, so it does not seem to block the lane. (The walk
+/// network does not yet narrow the sidewalk at a bay.)
+pub fn draw_lat(sim: &Simulation, v: &crate::vehicle::Vehicle) -> f64 {
+    if v.transit.as_ref().is_some_and(|t| t.in_bay) {
+        let w = sim.net.lanes[v.lane].width;
+        return v.lat - (w / 2.0 + v.driver.width / 2.0);
+    }
+    v.lat
+}
+
 pub fn vehicle_pose(sim: &Simulation, v: &crate::vehicle::Vehicle) -> (crate::geom::Vec2, f64) {
-    let (front, h_front) = sim.net.lane_pose(v.lane, v.s, v.lat);
+    let lat = draw_lat(sim, v);
+    let (front, h_front) = sim.net.lane_pose(v.lane, v.s, lat);
     let rear = point_behind_front(sim, v, v.driver.length);
     let centre = point_behind_front(sim, v, v.driver.length / 2.0);
     let d = front - rear;
@@ -286,7 +300,7 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
             accel: v.a,
             lane: Some(v.lane),
             s: v.s,
-            lateral: v.lat,
+            lateral: draw_lat(sim, v),
             flags,
             load,
             capacity: cap,
