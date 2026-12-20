@@ -1,0 +1,23 @@
+//! # traffic-scenario
+//!
+//! A JSON file format for traffic scenarios, and a loader that turns a file
+//! into a running [`traffic_sim::Simulation`]. The scenario editor
+//! (`editor/`) writes these files; the `scenario` command checks and records
+//! them; `crates/traffic-wasm` runs them in the browser.
+//!
+//! ```no_run
+//! let text = std::fs::read_to_string("my.scenario.json").unwrap();
+//! let scenario = traffic_scenario::parse(&text).unwrap();
+//! let mut run = traffic_scenario::load(&scenario, traffic_sim::Params::default()).unwrap();
+//! while run.sim.time < run.end_time() {
+//!     run.step();
+//! }
+//! ```
+
+pub mod format;
+mod load;
+mod record;
+
+pub use format::{Scenario, FORMAT_NAME, FORMAT_VERSION};
+pub use load::{check, load, parse, Loaded, Problem, Severity, PED_SNAP, TRACK_SPACING};
+pub use record::{Recorder, RunSummary};
