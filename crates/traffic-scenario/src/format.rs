@@ -349,7 +349,9 @@ pub struct PlacedVehicle {
     /// Lane index (0 = kerb lane).
     #[serde(default)]
     pub lane: usize,
-    /// Position of the vehicle front along the lane, 0 (start) to 1 (end).
+    /// Position of the vehicle front along the road, in the direction of
+    /// travel: 0 where this direction starts, 1 where it ends (node to node,
+    /// as drawn). A position inside a junction area moves to the lane end.
     pub pos: f64,
     #[serde(default)]
     pub speed_kmh: f64,
@@ -390,7 +392,8 @@ pub struct Stop {
     /// Lane index (0 = kerb lane). The lane must allow the line's class.
     #[serde(default)]
     pub lane: usize,
-    /// Stop position along the lane, 0 (start) to 1 (end).
+    /// Stop position along the road, in the direction of travel: 0 where
+    /// this direction starts, 1 where it ends (node to node, as drawn).
     pub pos: f64,
     /// Bus bay (off the running lane).
     #[serde(default)]

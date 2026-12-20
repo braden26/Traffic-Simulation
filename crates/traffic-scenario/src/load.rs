@@ -832,13 +832,19 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
     for (i, st) in s.stops.iter().enumerate() {
         let link = links[&st.at];
         let lane = sim.net.links[link].lanes[st.lane];
-        let len = sim.net.lanes[lane].length;
+        let (s_lane, inside) = lane_pos(&sim, link, lane, st.pos);
+        if inside {
+            pr.warn(
+                format!("stops[{i}].pos"),
+                "inside a junction area: moved to the end of the lane",
+            );
+        }
         let name = if st.name.is_empty() {
             st.id.clone()
         } else {
             st.name.clone()
         };
-        stop_core[i] = sim.add_stop(&name, lane, (st.pos * len).clamp(0.0, len), st.bay);
+        stop_core[i] = sim.add_stop(&name, lane, s_lane, st.bay);
     }
     let mut schedule = Vec::new();
     for (i, l) in s.lines.iter().enumerate() {
@@ -948,8 +954,14 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             continue;
         };
         let lane = sim.net.links[link].lanes[v.lane];
-        let len = sim.net.lanes[lane].length;
-        let id = sim.spawn_vehicle_at(v.class.to_core(), r, lane, v.pos * len, v.speed_kmh / 3.6);
+        let (s_lane, inside) = lane_pos(&sim, link, lane, v.pos);
+        if inside {
+            pr.warn(
+                format!("{path}.pos"),
+                "inside a junction area: moved to the end of the lane",
+            );
+        }
+        let id = sim.spawn_vehicle_at(v.class.to_core(), r, lane, s_lane, v.speed_kmh / 3.6);
         placed.push((sim.vehicles[id].agent_key, i));
     }
 
@@ -1140,6 +1152,19 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         duration: s.duration,
         frame_interval: s.frame_interval,
     })
+}
+
+/// Lane position (m) for a fraction `pos` of the road as drawn (node to
+/// node). Lanes start and end at the junction areas, so the drawn length is
+/// the lane length plus both junction radii. Returns the position, clamped to
+/// the lane, and true when it was inside a junction area.
+fn lane_pos(sim: &Simulation, link: LinkId, lane: usize, pos: f64) -> (f64, bool) {
+    let l = &sim.net.links[link];
+    let (r_from, r_to) = (sim.net.nodes[l.from].radius, sim.net.nodes[l.to].radius);
+    let len = sim.net.lanes[lane].length;
+    let s = pos * (len + r_from + r_to) - r_from;
+    let c = s.clamp(0.0, len);
+    (c, (c - s).abs() > 1e-6)
 }
 
 /// Replace "link N" in a core build error with the road name.
