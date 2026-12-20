@@ -105,6 +105,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "traffic-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "traffic-scenario",
+ "traffic_sim",
+]
+
+[[package]]
 name = "traffic_sim"
 version = "0.1.0"
 dependencies = [
