@@ -38,7 +38,10 @@ lanes, junction paths and sidewalks exactly as the core builds them.
 
 ## Check
 
-After each change the core checks the scenario. Problems show in the side
+After each change the core checks the scenario in a background worker, so
+you can keep drawing while a check runs (a check of a 30 x 30 block grid
+takes about 8 s; nearly all of it is the core network build). A check that
+is out of date when it ends is dropped. Problems show in the side
 panel with the field they refer to (for example `flows[2].class`); click one
 to select the object. Errors (red) stop a run; warnings (yellow) do not. The
 checks include unknown references, lanes that do not allow a class, routes
