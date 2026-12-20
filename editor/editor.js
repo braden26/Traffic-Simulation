@@ -36,7 +36,7 @@
   };
   const TOOLS = [
     { id: "select", key: "v", icon: "↖", name: "Select", hint: "Click to select. Drag a node, a bend point or an agent to move it. Drag empty space to pan." },
-    { id: "road", key: "r", icon: "═", name: "Road", hint: "Draw roads. Click an existing road or node to join it. Esc, Enter or double-click finishes. G switches grid snap and free form." },
+    { id: "road", key: "r", icon: "═", name: "Road", hint: "Click a node to start a street, then click where it ends. Drag to move the camera. Esc cancels. G switches grid snap and free form." },
     { id: "vehicle", key: "c", icon: "🚗", name: "Vehicle", hint: "Click a lane to place a vehicle (front at the click point, facing the lane direction)." },
     { id: "flow", key: "d", icon: "⇢", name: "Flow", hint: "Click the lane side where vehicles enter, then the lane side where they leave." },
     { id: "ped", key: "p", icon: "🚶", name: "Walk", hint: "Click a start point near a sidewalk, then an end point. Pedestrians walk between them." },
@@ -714,9 +714,12 @@
     if (ptr) {
       if (dist(sp, ptr.start) > 4) ptr.moved = true;
       if (!ptr.moved) return;
-      if (ptr.kind === "click" && tool === "road" && opt.drawMode === "free" && !(draft && draft.shape && draft.shape.length)) { ptr.kind = "sketch"; ptr.pts = [ptr.world]; }
-      if (ptr.kind === "click" && tool === "select") ptr.kind = "pan";
-      if (ptr.kind === "click" && e.pointerType === "touch") ptr.kind = "pan";
+      // Free form: a drag that starts on a node or a road draws a curved road.
+      if (ptr.kind === "click" && tool === "road" && opt.drawMode === "free" && !(draft && draft.shape && draft.shape.length) && !roadTarget(ptr.world).point) {
+        ptr.kind = "sketch"; ptr.pts = [ptr.world];
+      }
+      // Any other drag moves the camera, in every tool.
+      if (ptr.kind === "click") ptr.kind = "pan";
       switch (ptr.kind) {
         case "sketch": if (dist(hover, ptr.pts[ptr.pts.length - 1]) >= Math.max(1, PX(6))) ptr.pts.push(hover); break;
         case "pan": cam.x = ptr.cx - (sp.x - ptr.start.x) / cam.scale; cam.y = ptr.cy + (sp.y - ptr.start.y) / cam.scale; break;
@@ -804,7 +807,8 @@
       const n = targetNode(t);
       const r = makeRoad(a, n, shape);
       if (r) sel = { type: "road", i: S.roads.indexOf(r) };
-      draft = { tool: "road", from: n.id, shape: [] };
+      // The street is done: drag to move the camera, then click a node for the next one.
+      draft = null;
     } else {
       draft = { tool: "road", from: targetNode(t).id, shape: [] };
     }
@@ -836,7 +840,7 @@
       const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
       const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
       if (r) sel = { type: "road", i: S.roads.indexOf(r) };
-      draft = { tool: "road", from: b.id, shape: [] };
+      draft = null;
     });
   }
   function clickVehicle(w) {
@@ -1296,9 +1300,16 @@
       }
     }
     if (tool === "road") { const n = hitNode(hover); if (n) txt = `node ${n.id} (${n.control || "priority"})`; }
-    if (!txt && tool === "road") txt = opt.drawMode === "free"
-      ? "Free form: drag to draw a curved road, or click to add curve points. Click a node or a road, or press Enter, to end it."
-      : "Grid snap: click to place nodes on the grid, on nodes, or on the dots along roads (a dot makes a junction).";
+    if (!txt && tool === "road") {
+      const building = draft && draft.tool === "road";
+      txt = !building
+        ? (opt.drawMode === "free"
+          ? "Click a node to start a street, or drag from a node or road to draw a curved one. Drag empty ground to move the camera."
+          : "Click a node to start a street (or click empty ground or a road dot for a new node). Drag to move the camera.")
+        : opt.drawMode === "free"
+          ? "Click empty ground to add curve points. Click a node or a road, or press Enter, to end the street. Esc cancels."
+          : "Click where the street ends: a grid point, a node or a dot on a road (a dot makes a junction). Drag to move the camera. Esc cancels.";
+    }
     $("hint").textContent = txt || (TOOLS.find((t) => t.id === tool) || {}).hint || "";
   }
 
