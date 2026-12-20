@@ -232,16 +232,23 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
 fn sign_shapes(net: &Network) -> Vec<SignShape> {
     use crate::geom::Vec2;
     use crate::network::{modes, NodeControl, Sign};
-    const KERB_OFFSET: f64 = 0.6;
+    // Gap between a sign post and the edge of any vehicle lane.
+    const CLEAR: f64 = 0.5;
     let mut out = Vec::new();
-    // Point `back` m before the end (or `from_start` m after the start) of
-    // the lane, moved to the kerb side.
-    let kerb_point = |lane: usize, s: f64| -> (Vec2, f64) {
+    // Point at distance `s` along the lane, `off` m outside its kerb-side edge.
+    let kerb_point = |lane: usize, s: f64, off: f64| -> (Vec2, f64) {
         let l = &net.lanes[lane];
         let p = l.geom.point_at(s);
         let t = l.geom.tangent_at(s);
         let kerb = if net.left_hand_traffic { t.perp_left() } else { t.perp_left() * -1.0 };
-        (p + kerb * (l.width / 2.0 + KERB_OFFSET), t.angle())
+        (p + kerb * (l.width / 2.0 + off), t.angle())
+    };
+    // A post must not stand on any vehicle lane (other links, ramps and
+    // junction connectors included).
+    let is_clear = |p: Vec2| net.lanes.iter().all(|l| l.geom.distance_to(p) >= l.width / 2.0 + CLEAR);
+    // First clear point among the candidates (distance along, kerb offset).
+    let place = |lane: usize, cands: &mut dyn Iterator<Item = (f64, f64)>| -> Option<(Vec2, f64)> {
+        cands.map(|(s, off)| kerb_point(lane, s, off)).find(|&(p, _)| is_clear(p))
     };
     for link in &net.links {
         // The kerb lane of this link that carries motor traffic.
@@ -274,20 +281,30 @@ fn sign_shapes(net: &Network) -> Vec<SignShape> {
         };
         if let Some(kind) = kind {
             if !node.boundary {
-                let (p, h) = kerb_point(kerb_lane, lane.length);
-                out.push(SignShape { kind, pos: [p.x, p.y], heading: h, lane: kerb_lane, value: None });
+                // At the stop line (the viewer pairs a sign with a lane end
+                // within 2 m along the road), up to 3 m out from the kerb.
+                let len = lane.length;
+                let mut cands = [0.0, 1.0, 2.0].into_iter().flat_map(|b| [0.6, 1.2, 2.0, 3.0].map(|o| ((len - b).max(0.0), o)));
+                if let Some((p, h)) = place(kerb_lane, &mut cands) {
+                    out.push(SignShape { kind, pos: [p.x, p.y], heading: h, lane: kerb_lane, value: None });
+                }
             }
         }
         // Speed limit sign near the start of links long enough to need one.
         if lane.length >= 40.0 {
-            let (p, h) = kerb_point(kerb_lane, 10.0f64.min(lane.length / 4.0));
-            out.push(SignShape {
-                kind: SignShapeKind::SpeedLimit,
-                pos: [p.x, p.y],
-                heading: h,
-                lane: kerb_lane,
-                value: Some(link.speed_limit),
-            });
+            // Near the start; further along where a ramp or another lane is
+            // in the way.
+            let len = lane.length;
+            let mut cands = (0..).map(|i| 10.0f64.min(len / 4.0) + 10.0 * i as f64).take_while(|&s| s <= len / 2.0).map(|s| (s, 0.6));
+            if let Some((p, h)) = place(kerb_lane, &mut cands) {
+                out.push(SignShape {
+                    kind: SignShapeKind::SpeedLimit,
+                    pos: [p.x, p.y],
+                    heading: h,
+                    lane: kerb_lane,
+                    value: Some(link.speed_limit),
+                });
+            }
         }
     }
     out
