@@ -35,18 +35,42 @@ agent to follow it. Hover an agent to see its speed, lane, position along the la
 
 ## Styles
 
-**Detailed** (default) is a top-down city look: grass ground, sidewalks with
-kerbs, asphalt, red bus lanes, green bike lanes, embedded tram track, lane
-markings, stop lines, zebra and signalised crossings, signal heads with lit
-lamps, and shaped vehicles (cars in mixed paint colours with glass, head and
-tail lights that brighten when braking; trucks with cab and box; buses with
-roof units and doors that show when open; trams and trains in car sections;
-cyclists and e-scooter riders; walking pedestrians). Below about 1.2 pixels
-per metre, agents use the simple debug shapes so a whole city stays readable.
-**Markings** selects a white or a yellow (North America) centre line.
+**Detailed** (default) is a top-down city look. Below about 1.2 pixels per
+metre, agents use the simple debug shapes so a whole city stays readable.
 
-Lane markings and stop lines are derived from lane geometry (see the top of
-`detailed.js`); the recording has no marking or sign data.
+- Street: grass, sidewalks with kerbs, asphalt, red bus lanes, green bike
+  lanes, embedded tram track, street trees, street lights, bus shelters.
+- Markings: lane lines, edge lines, centre lines, wide lines at bus and bike
+  lanes, stop bars, yield lines (triangles), continental (zebra) crossings,
+  signalised crossings, lane-use arrows, BUS ONLY words, bike lane symbols.
+- Signs: STOP, ALL WAY plaque, YIELD, SPEED LIMIT, DO NOT ENTER, pedestrian
+  crossing. A sign face is true size, but never smaller than 18 pixels.
+- Signal heads: 3-lamp vehicle heads; pedestrian heads with a walking person,
+  a raised hand, or a flashing hand.
+- Vehicles: compact cars, sedans, wagons, SUVs and pickups (body type from
+  length), with brake lights and turn signals; rigid trucks and tractors with
+  semi-trailers; buses and articulated buses with doors on the kerb side;
+  trams and trains in car sections; cyclists and e-scooter riders.
+- People: walking adults, children, people with bags, with prams, and in
+  wheelchairs.
+
+**Markings** selects the region style:
+
+- **US** (default): US MUTCD 11th edition (2023). Double yellow centre line,
+  yellow left edge on one-way and divided roads, white lane lines 10 ft
+  long with 30 ft gaps, signs in mph.
+- **International**: white lines, Vienna-convention signs, km/h.
+
+**Trees, lights, shelters, varied people** turns the decoration on or off.
+The simulation does not model these things.
+
+Markings are derived from lane geometry, the connector `turn` field, signal
+heads and the network `signs` (see the top of `detailed.js`).
+
+`viewer/assets.html` shows every asset at true scale and in each state. It
+uses the synthetic street in `viewer/assets-scene.js`.
+`node viewer/test/detailed.test.js` checks what `detailed.js` derives from
+that street (no dependencies; CI runs it).
 
 **Debug** is the plain style: flat colours by lane and agent kind.
 
@@ -81,6 +105,15 @@ order. Units are SI. `x` is east, `y` is north, `heading` is radians
 counter-clockwise from +x. Agent ids must stay the same for an agent's whole
 life, because the viewer interpolates between frames by id. The Rust types in
 `crates/traffic-view-api/src/lib.rs` are the reference for every field.
+
+Optional fields (added in schema version 1, old files stay valid):
+- `network.signs`: `{id, kind, position, heading, lane, value}`. `kind` is
+  `stop`, `all_way_stop`, `yield`, `speed_limit`, `no_entry` or
+  `pedestrian_crossing`; an unknown kind reads as `other`. `heading` is the
+  travel direction of the traffic that the sign controls. `value` is the
+  speed limit in m/s.
+- `lane.turn` on connectors: `straight`, `left`, `right` or `u_turn`.
+  Without it, the viewer uses the connector geometry.
 
 ## For the simulation core
 

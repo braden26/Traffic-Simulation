@@ -150,6 +150,7 @@ impl Demo {
                 crossing,
                 connector: false,
                 speed_limit: None,
+                turn: None,
             });
             let d = [b[0] - a[0], b[1] - a[1]];
             let len = d[0].hypot(d[1]);

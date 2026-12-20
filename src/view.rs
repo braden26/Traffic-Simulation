@@ -5,10 +5,10 @@
 //! [`crate::snapshot`] to the view types, so `snapshot` stays the single
 //! place that reads simulation internals.
 
-use crate::network::{modes, CrossingControl as CoreCrossing};
+use crate::network::{modes, CrossingControl as CoreCrossing, Turn};
 use crate::signals::Aspect;
 use crate::sim::Simulation;
-use crate::snapshot::{self, AgentKind as CoreKind};
+use crate::snapshot::{self, AgentKind as CoreKind, SignShapeKind};
 use traffic_view_api as v;
 
 /// Id ranges, so that lanes, crossings, walkways and rail lines of the core
@@ -46,6 +46,16 @@ fn vehicle_state(a: Aspect) -> v::SignalState {
     }
 }
 
+/// Core turns are relative to the kerb side; the view uses left and right.
+fn turn_kind(t: Turn, left_hand_traffic: bool) -> v::TurnKind {
+    match (t, left_hand_traffic) {
+        (Turn::Straight, _) => v::TurnKind::Straight,
+        (Turn::UTurn, _) => v::TurnKind::UTurn,
+        (Turn::Near, false) | (Turn::Far, true) => v::TurnKind::Right,
+        (Turn::Near, true) | (Turn::Far, false) => v::TurnKind::Left,
+    }
+}
+
 /// Pedestrian aspect shown for a crossing whose signal group has aspect `a`.
 fn ped_state(a: Aspect) -> v::SignalState {
     match a {
@@ -76,6 +86,7 @@ impl ViewBridge {
                 crossing: None,
                 connector: l.connector,
                 speed_limit: Some(l.speed_limit),
+                turn: l.turn.map(|t| turn_kind(t, ns.left_hand_traffic)),
             });
         }
         let mut signal_groups = Vec::new();
@@ -92,6 +103,7 @@ impl ViewBridge {
                 }),
                 connector: false,
                 speed_limit: None,
+                turn: None,
             });
             // One pedestrian head at each end of a signalised crossing.
             if let (Some(g), Some(first), Some(last)) = (c.signal_group, c.points.first(), c.points.last()) {
@@ -116,6 +128,7 @@ impl ViewBridge {
                 crossing: None,
                 connector: false,
                 speed_limit: None,
+                turn: None,
             });
         }
         for (i, r) in ns.rail_lines.iter().enumerate() {
@@ -128,6 +141,7 @@ impl ViewBridge {
                     crossing: None,
                     connector: false,
                     speed_limit: None,
+                    turn: None,
                 });
             }
         }
@@ -144,6 +158,21 @@ impl ViewBridge {
         for s in &ns.stops {
             let kind = if ns.lanes[s.lane].modes == modes::TRAM { v::StopKind::Tram } else { v::StopKind::Bus };
             net.stops.push(v::StopView { id: s.id as u32, kind, position: s.pos, name: Some(s.name.clone()) });
+        }
+        for (i, sg) in ns.signs.iter().enumerate() {
+            net.signs.push(v::SignView {
+                id: i as u32,
+                kind: match sg.kind {
+                    SignShapeKind::Stop => v::SignKind::Stop,
+                    SignShapeKind::AllWayStop => v::SignKind::AllWayStop,
+                    SignShapeKind::Yield => v::SignKind::Yield,
+                    SignShapeKind::SpeedLimit => v::SignKind::SpeedLimit,
+                },
+                position: sg.pos,
+                heading: sg.heading,
+                lane: Some(sg.lane as u32),
+                value: sg.value,
+            });
         }
         for (i, c) in ns.conflicts.iter().enumerate() {
             net.conflicts.push(v::ConflictView { id: i as u32, position: c.pos });
@@ -219,5 +248,70 @@ mod tests {
         assert_eq!(snapshot::FLAG_IN_JUNCTION, v::flags::IN_JUNCTION);
         assert_eq!(snapshot::FLAG_UNDERGROUND, v::flags::UNDERGROUND);
         assert_eq!(snapshot::FLAG_DWELLING, v::flags::DWELLING);
+    }
+
+    fn seg_dist(p: [f64; 2], pts: &[[f64; 2]]) -> f64 {
+        let mut best = f64::INFINITY;
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = (dx * dx + dy * dy).max(1e-12);
+            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+            best = best.min((p[0] - a[0] - dx * t).hypot(p[1] - a[1] - dy * t));
+        }
+        best
+    }
+
+    #[test]
+    fn demo_city_signs_are_off_the_carriageway_and_turns_match_geometry() {
+        for lht in [false, true] {
+            let mut p = crate::Params::default();
+            p.sim.left_hand_traffic = lht;
+            let city = crate::scenarios::demo_city(p, 1, 10.0);
+            let b = ViewBridge::new(&city.sim);
+            let net = b.network();
+            let count = |k: v::SignKind| net.signs.iter().filter(|s| s.kind == k).count();
+            assert!(count(v::SignKind::AllWayStop) > 0, "demo city has all-way stops");
+            assert!(count(v::SignKind::SpeedLimit) > 0);
+            for s in &net.signs {
+                // No sign post may stand on a vehicle lane.
+                for l in net
+                    .lanes
+                    .iter()
+                    .filter(|l| matches!(l.kind, v::LaneKind::Road | v::LaneKind::Bus | v::LaneKind::Bike | v::LaneKind::Tram))
+                {
+                    let d = seg_dist(s.position, &l.points);
+                    assert!(d > l.width / 2.0 + 0.3, "lht {lht}: sign {} ({:?}) is {d:.2} m from lane {} centre", s.id, s.kind, l.id);
+                }
+                if s.kind == v::SignKind::SpeedLimit {
+                    assert!(s.value.unwrap() > 0.0);
+                }
+            }
+            // Turn direction from geometry: sign of the cross product of the
+            // start and end directions (positive = left).
+            let mut checked = 0;
+            for l in net.lanes.iter().filter(|l| l.connector) {
+                let t = l.turn.expect("connectors have a turn");
+                let n = l.points.len();
+                if n < 3 {
+                    continue;
+                }
+                let d0 = [l.points[1][0] - l.points[0][0], l.points[1][1] - l.points[0][1]];
+                let d1 = [l.points[n - 1][0] - l.points[n - 2][0], l.points[n - 1][1] - l.points[n - 2][1]];
+                let cross = d0[0] * d1[1] - d0[1] * d1[0];
+                let dot = d0[0] * d1[0] + d0[1] * d1[1];
+                let sin = cross / (d0[0].hypot(d0[1]) * d1[0].hypot(d1[1]));
+                if dot > 0.0 && sin.abs() < 0.3 {
+                    continue; // nearly straight
+                }
+                match t {
+                    v::TurnKind::Left => assert!(sin > 0.3, "lht {lht}: lane {} marked left, sin {sin:.2}", l.id),
+                    v::TurnKind::Right => assert!(sin < -0.3, "lht {lht}: lane {} marked right, sin {sin:.2}", l.id),
+                    _ => {}
+                }
+                checked += 1;
+            }
+            assert!(checked > 10, "checked {checked} turning connectors");
+        }
     }
 }

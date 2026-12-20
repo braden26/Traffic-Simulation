@@ -20,6 +20,8 @@ jobs:
         run: cargo clippy --release --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --release --workspace
+      - name: Viewer checks
+        run: node viewer/test/detailed.test.js
       - name: Parameter file is up to date
         run: |
           cargo run -q --release --bin dump_params > /tmp/params.json

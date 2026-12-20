@@ -40,6 +40,30 @@ pub struct LaneShape {
     pub width: f64,
     pub speed_limit: f64,
     pub points: Vec<[f64; 2]>,
+    /// Movement of a connector (None for other lanes).
+    pub turn: Option<crate::network::Turn>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignShapeKind {
+    Stop,
+    AllWayStop,
+    Yield,
+    SpeedLimit,
+}
+
+/// A sign post for drawing. Signs are placed on the kerb side of the kerb
+/// lane, 0.6 m beyond the lane edge (MUTCD 11th ed. lateral offset of at
+/// least 2 ft from the kerb face).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignShape {
+    pub kind: SignShapeKind,
+    pub pos: [f64; 2],
+    /// Travel direction of the traffic that the sign is for (rad).
+    pub heading: f64,
+    pub lane: usize,
+    /// Speed limit (m/s) for `SpeedLimit`.
+    pub value: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,6 +116,7 @@ pub struct NetworkSnapshot {
     pub stops: Vec<StopShape>,
     pub conflicts: Vec<ConflictPoint>,
     pub rail_lines: Vec<Vec<[f64; 2]>>,
+    pub signs: Vec<SignShape>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,6 +163,7 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
             width: l.width,
             speed_limit: l.speed_limit,
             points: pts(&l.geom),
+            turn: if l.kind == LaneKind::Connector { Some(l.turn) } else { None },
         })
         .collect();
     let crossings = net
@@ -187,6 +213,7 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
         }
     }
     let rail_lines = sim.rail.lines.iter().map(|l| l.shape.iter().map(|p| [p.x, p.y]).collect()).collect();
+    let signs = sign_shapes(net);
     NetworkSnapshot {
         left_hand_traffic: net.left_hand_traffic,
         lanes,
@@ -196,7 +223,74 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
         stops,
         conflicts,
         rail_lines,
+        signs,
     }
+}
+
+/// Stop, yield and speed limit signs, derived from node control, connector
+/// signs and link speed limits.
+fn sign_shapes(net: &Network) -> Vec<SignShape> {
+    use crate::geom::Vec2;
+    use crate::network::{modes, NodeControl, Sign};
+    const KERB_OFFSET: f64 = 0.6;
+    let mut out = Vec::new();
+    // Point `back` m before the end (or `from_start` m after the start) of
+    // the lane, moved to the kerb side.
+    let kerb_point = |lane: usize, s: f64| -> (Vec2, f64) {
+        let l = &net.lanes[lane];
+        let p = l.geom.point_at(s);
+        let t = l.geom.tangent_at(s);
+        let kerb = if net.left_hand_traffic { t.perp_left() } else { t.perp_left() * -1.0 };
+        (p + kerb * (l.width / 2.0 + KERB_OFFSET), t.angle())
+    };
+    for link in &net.links {
+        // The kerb lane of this link that carries motor traffic.
+        let Some(&kerb_lane) = link.lanes.iter().find(|&&l| net.lanes[l].modes & modes::MOTOR != 0) else {
+            continue;
+        };
+        let lane = &net.lanes[kerb_lane];
+        let node = &net.nodes[link.to];
+        // Strongest sign on any motor connector out of this link.
+        let mut sign = Sign::None;
+        for &l in &link.lanes {
+            for &c in &net.lanes[l].next {
+                let cl = &net.lanes[c];
+                if !cl.is_connector() || cl.modes & modes::MOTOR == 0 {
+                    continue;
+                }
+                sign = match (sign, cl.sign) {
+                    (_, Sign::Stop) | (Sign::Stop, _) => Sign::Stop,
+                    (_, Sign::Yield) | (Sign::Yield, _) => Sign::Yield,
+                    _ => Sign::None,
+                };
+            }
+        }
+        let kind = match (node.control, sign) {
+            (NodeControl::AllWayStop, _) => Some(SignShapeKind::AllWayStop),
+            (NodeControl::Signal, _) => None,
+            (_, Sign::Stop) => Some(SignShapeKind::Stop),
+            (_, Sign::Yield) => Some(SignShapeKind::Yield),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if !node.boundary {
+                let (p, h) = kerb_point(kerb_lane, lane.length);
+                out.push(SignShape { kind, pos: [p.x, p.y], heading: h, lane: kerb_lane, value: None });
+            }
+        }
+        // Speed limit sign near the start of links long enough to need one.
+        if lane.length >= 40.0 {
+            let (p, h) = kerb_point(kerb_lane, 10.0f64.min(lane.length / 4.0));
+            out.push(SignShape {
+                kind: SignShapeKind::SpeedLimit,
+                pos: [p.x, p.y],
+                heading: h,
+                lane: kerb_lane,
+                value: Some(link.speed_limit),
+            });
+        }
+    }
+    out
 }
 
 /// Point at `back` metres behind the front of vehicle `v`, on its path: the
