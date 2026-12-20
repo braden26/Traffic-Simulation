@@ -151,6 +151,7 @@ impl Demo {
                 connector: false,
                 speed_limit: None,
                 turn: None,
+                elevation: None,
             });
             let d = [b[0] - a[0], b[1] - a[1]];
             let len = d[0].hypot(d[1]);
@@ -668,6 +669,7 @@ impl Demo {
                     load: m.load,
                     capacity: m.capacity,
                     accel: None,
+                    z: None,
                 }
             })
             .collect();

@@ -192,6 +192,8 @@
         const a = ag[cell[p]], b = ag[cell[q]];
         if (a.kind === "pedestrian" && b.kind === "pedestrian") continue;
         if (((a.flags | 0) ^ (b.flags | 0)) & FLAG.UNDERGROUND) continue;
+        // A bridge and the road below it: different levels (traffic_view_api::LEVEL_SEPARATION).
+        if (Math.abs((a.z || 0) - (b.z || 0)) >= 2.5) continue;
         const key = a.id < b.id ? a.id + ":" + b.id : b.id + ":" + a.id;
         if (seen.has(key)) continue;
         if (overlap(a, b)) { seen.add(key); out.push(a.id < b.id ? [a.id, b.id] : [b.id, a.id]); }
@@ -568,12 +570,25 @@
         for (const c of rec.network.conflicts) { ctx.beginPath(); ctx.arc(c.position[0], c.position[1], 3 / cam.scale, 0, 7); ctx.fill(); }
       }
       window.TrafficDetailed.drawSignals(ctx, rec.network, frame.signalState, o);
-      if (window.TrafficDetailed.drawSigns) window.TrafficDetailed.drawSigns(ctx, rec.network, o);
+      if (window.TrafficDetailed.drawSigns) window.TrafficDetailed.drawSigns(ctx, rec.network, o, rec.detail);
+      // Levels: agents at ground level, crossing gates, then bridges and
+      // the agents on them.
+      const D = window.TrafficDetailed, prep = rec.detail;
+      const lower = [], upper = [];
+      for (const a of agents) {
+        const z = a.z != null ? a.z : prep.zAt && a.lane != null ? prep.zAt(a.lane, a.s) : 0;
+        if (z >= 0.5) upper.push(a);
+        else lower.push(z < -4 && !((a.flags | 0) & FLAG.UNDERGROUND) ? Object.assign({}, a, { flags: (a.flags | 0) | FLAG.UNDERGROUND }) : a);
+      }
+      drawAgents(lower, bad);
+      if (D.drawCrossingGates) D.drawCrossingGates(ctx, prep, agents, o);
+      if (D.drawUpper) D.drawUpper(ctx, rec.network, prep, o);
+      if (upper.length) drawAgents(upper, bad);
     } else {
       drawNetwork();
       drawSignals(frame);
+      drawAgents(agents, bad);
     }
-    drawAgents(agents, bad);
     drawScreenOverlays(frame, agents);
     updatePanel(idx, frame, ov);
   }
