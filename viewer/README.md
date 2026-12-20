@@ -30,7 +30,8 @@ file, so a game engine can replace it later without changes to the core.
 Controls: <kbd>Space</kbd> play/pause, <kbd>,</kbd> / <kbd>.</kbd> step one
 frame, <kbd>F</kbd> fit, <kbd>C</kbd> colour by kind or speed, mouse wheel
 zoom, drag pan, click an agent to follow it, <kbd>Esc</kbd> stop following.
-Hover an agent to see its speed, lane, position along the lane, load and flags.
+On a touch screen, drag with one finger to pan, pinch to zoom, and tap an
+agent to follow it. Hover an agent to see its speed, lane, position along the lane, load and flags.
 
 ## What the view shows
 

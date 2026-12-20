@@ -10,7 +10,8 @@ This document uses short sentences in the style of Simplified Technical English.
 > pass wins. See `01-pass2-verification.md`, `02-pass3-scale-demand.md`,
 > `03-pass4-signals-weather-consistency.md`, `04-regional-comparison.md` and
 > `05-flow-theory-and-primary-sources.md` (Section 8 there is the correction log) and
-> `06-review-and-gap-research.md` (full review; current parameter registry in Section 3).
+> `06-review-and-gap-research.md` (full review; current parameter registry in Section 3) and
+> `07-long-distance-travel.md` (gateways, motorways, rail, HSR, air, ferries).
 
 ## 0. How to read this document
 
