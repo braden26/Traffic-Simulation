@@ -1,0 +1,42 @@
+name: Editor
+
+on:
+  push:
+    branches: ["claude/**"]
+  pull_request:
+
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the WebAssembly core
+        run: sh editor/build.sh
+      - name: Check the editor scripts parse
+        run: node --check editor/editor.js && node --check editor/examples.js && node --check editor/sim-wasm.js
+      - name: Run the examples through the WebAssembly module
+        run: |
+          node -e '
+            const fs = require("fs");
+            const b64 = fs.readFileSync("editor/sim-wasm.js", "utf8").match(/"([A-Za-z0-9+\/=]+)"/)[1];
+            WebAssembly.instantiate(Buffer.from(b64, "base64"), {}).then(({ instance }) => {
+              const x = instance.exports;
+              for (const f of fs.readdirSync("scenarios").filter((f) => f.endsWith(".json"))) {
+                const b = Buffer.from(fs.readFileSync("scenarios/" + f));
+                const p = x.tw_alloc(b.length);
+                new Uint8Array(x.memory.buffer, p, b.length).set(b);
+                if (x.tw_start(p, b.length) !== 0) throw new Error(f + " does not load");
+                const end = x.tw_end_time();
+                let t = 0;
+                while (t < end - 1e-9) t = x.tw_advance(30);
+                x.tw_finish();
+                x.tw_summary();
+                const s = JSON.parse(Buffer.from(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len())).toString());
+                console.log(f, JSON.stringify(s));
+                if (s.overlap_faults !== 0) throw new Error(f + ": overlap faults");
+              }
+            });'

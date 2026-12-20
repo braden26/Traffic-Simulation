@@ -1,0 +1,17 @@
+[package]
+name = "traffic-scenario"
+version = "0.1.0"
+edition = "2021"
+description = "Scenario file format (JSON) for the traffic simulation: roads, junctions, signals, demand, placed agents, transit and rail. Loads a file into a traffic_sim::Simulation."
+license = "MIT"
+publish = false
+
+[dependencies]
+traffic_sim = { path = "../.." }
+traffic-view-api = { path = "../traffic-view-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "scenario"
+path = "src/bin/scenario.rs"

@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic scenario editor</title>
+<meta name="claude:search" content="A browser editor for traffic simulation scenarios. Draw roads and junctions, set traffic signals and crossings, place cars, bicycles, pedestrians, bus and tram lines and metro lines, then run the simulation and watch it play. Dark map canvas with a tool bar and a side panel; like a city-builder road tool or a traffic sandbox.">
+<style>
+  :root {
+    --bg: #1b1d21; --panel: #24272c; --line: #3a3e45; --text: #e4e6ea;
+    --muted: #9aa0a8; --accent: #5aa9ff; --bad: #ff5a5a; --warn: #f2c14e; --ok: #5ad17a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  button, select, input { background: #2f333a; color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 8px; font: inherit; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled), select:hover { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.on { background: #24476e; border-color: var(--accent); }
+  input[type=number] { width: 76px; }
+  input[type=text] { width: 140px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 6px; }
+  h2:first-child { margin-top: 0; }
+  .muted { color: var(--muted); }
+  .bad { color: var(--bad); }
+  .warn { color: var(--warn); }
+  .ok { color: var(--ok); }
+  kbd { background: #2f333a; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-size: 11px; }
+
+  /* ------------------------------------------------ edit mode */
+  #edit { display: grid; grid-template-columns: 52px 1fr 300px; grid-template-rows: auto 1fr; height: 100%; }
+  #top { grid-column: 1 / span 3; display: flex; gap: 6px; align-items: center; padding: 6px 8px;
+    background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  #top .title { font-weight: 600; margin-right: 6px; }
+  #top .grow { flex: 1; }
+  #tools { grid-row: 2; background: var(--panel); border-right: 1px solid var(--line); padding: 6px 4px;
+    display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+  #tools button { width: 44px; height: 40px; padding: 0; font-size: 11px; line-height: 1.1; }
+  #tools button b { display: block; font-size: 15px; }
+  #edStage { grid-row: 2; position: relative; overflow: hidden; }
+  #canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+  #side { grid-row: 2; background: var(--panel); border-left: 1px solid var(--line); padding: 10px; overflow-y: auto; }
+  #hint { position: absolute; left: 8px; top: 8px; right: 8px; pointer-events: none; color: var(--muted);
+    text-shadow: 0 1px 2px #000; }
+  #coords { position: absolute; right: 8px; bottom: 6px; pointer-events: none; color: var(--muted);
+    font-variant-numeric: tabular-nums; }
+  #toast { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); background: rgba(20,22,26,.95);
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; display: none; max-width: 80%; }
+  .row { display: flex; align-items: center; gap: 6px; margin: 4px 0; flex-wrap: wrap; }
+  .row > label:first-child { min-width: 92px; color: var(--muted); }
+  .lane { display: flex; gap: 4px; align-items: center; margin: 3px 0; }
+  .lane select { flex: 1; }
+  .lane input { width: 56px; }
+  .list button.item { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 3px 6px; }
+  .list button.item.sel { border-color: var(--accent); }
+  #problems { max-height: 220px; overflow-y: auto; }
+  #problems button { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 3px 6px; white-space: normal; }
+  .danger { border-color: #7a3434; }
+  .danger:hover { border-color: var(--bad) !important; }
+
+  /* ------------------------------------------------ run overlay */
+  #runBox { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 5; }
+  #runBox > div { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; min-width: 300px; }
+  progress { width: 100%; }
+
+  /* ------------------------------------------------ play mode (viewer) */
+  #play { display: none; grid-template-columns: 1fr 260px; grid-template-rows: auto 1fr auto; height: 100%; }
+  #playTop { grid-column: 1 / span 2; display: flex; gap: 8px; align-items: center; padding: 6px 8px;
+    background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  #stage { grid-row: 2; grid-column: 1; position: relative; overflow: hidden; }
+  #view { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  #view.dragging { cursor: grabbing; }
+  #bar { grid-row: 3; grid-column: 1; display: flex; gap: 8px; align-items: center; padding: 6px 8px;
+    background: var(--panel); border-top: 1px solid var(--line); flex-wrap: wrap; }
+  #bar input[type=range] { flex: 1; min-width: 140px; }
+  #vside { grid-row: 2 / span 2; grid-column: 2; background: var(--panel); border-left: 1px solid var(--line); padding: 10px; overflow-y: auto; }
+  #vside table { width: 100%; border-collapse: collapse; }
+  #vside td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  #vside .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  #vside label { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  #tip { position: absolute; pointer-events: none; background: rgba(20,22,26,.95); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: pre; display: none; }
+  #overlapList { max-height: 140px; overflow-y: auto; }
+  #overlapList button { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 2px 6px; }
+
+  @media (max-width: 760px) {
+    #edit { grid-template-columns: 48px 1fr; grid-template-rows: auto 1fr 40%; }
+    #top { gap: 4px; padding: 4px; }
+    #top .title, #top .grow { display: none; }
+    #top button, #top select { padding: 3px 6px; }
+    #exampleSel { max-width: 110px; }
+    #side { grid-column: 1 / span 2; grid-row: 3; border-left: 0; border-top: 1px solid var(--line); }
+    #play { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; }
+    #vside { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="edit">
+  <div id="top">
+    <span class="title">Scenario editor</span>
+    <button id="newBtn" title="Start an empty scenario">New</button>
+    <button id="edOpen" title="Open a scenario file (.json)">Open…</button>
+    <button id="saveBtn" title="Download the scenario file (Ctrl+S)">Save</button>
+    <button id="copyBtn" title="Copy the scenario file (JSON) to the clipboard">Copy</button>
+    <select id="exampleSel" title="Load an example scenario"><option value="">Examples…</option></select>
+    <button id="undoBtn" title="Undo (Ctrl+Z)">Undo</button>
+    <button id="redoBtn" title="Redo (Ctrl+Y)">Redo</button>
+    <span class="grow"></span>
+    <label class="muted"><input type="checkbox" id="optBuilt"> Show built lanes</label>
+    <label class="muted"><input type="checkbox" id="optGrid" checked> Snap 5 m</label>
+    <button id="edFit" title="Fit view (F)">Fit</button>
+    <button id="runBtn" title="Run the scenario and play it">▶ Run</button>
+    <input id="edFile" type="file" accept=".json,application/json" hidden>
+  </div>
+  <div id="tools"></div>
+  <div id="edStage">
+    <canvas id="canvas"></canvas>
+    <div id="hint"></div>
+    <div id="coords"></div>
+    <div id="toast"></div>
+  </div>
+  <div id="side">
+    <div id="props"></div>
+    <h2>Check</h2>
+    <div id="checkState" class="muted">Not checked</div>
+    <div id="problems"></div>
+    <h2>Lists</h2>
+    <div id="lists" class="list"></div>
+  </div>
+</div>
+
+<div id="runBox"><div>
+  <div id="runText">Running…</div>
+  <progress id="runProg" max="1" value="0"></progress>
+  <div style="margin-top:10px;text-align:right"><button id="runCancel">Cancel</button></div>
+</div></div>
+
+<div id="play">
+  <div id="playTop">
+    <button id="backBtn">◀ Back to editor</button>
+    <span id="runSummary" class="muted"></span>
+    <span style="flex:1"></span>
+    <button id="dlRec" title="Download the recording (.jsonl) for viewer/">Download recording</button>
+  </div>
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div id="drop" class="hidden" hidden></div>
+    <div id="tip"></div>
+  </div>
+  <div id="bar">
+    <button id="playBtn">Play</button>
+    <button id="stepBack" title="Previous frame (,)">◀</button>
+    <button id="stepFwd" title="Next frame (.)">▶</button>
+    <span id="time">t = 0.0 s</span>
+    <input id="scrub" type="range" min="0" max="0" step="1" value="0">
+    <select id="rate">
+      <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>
+      <option value="4">4×</option><option value="8">8×</option>
+    </select>
+    <button id="fitBtn" title="Fit view">Fit</button>
+  </div>
+  <div id="vside">
+    <h2>Display</h2>
+    <label>Style <select id="styleMode"><option value="detailed" selected>detailed</option><option value="debug">debug</option></select></label>
+    <label>Colour <select id="colourMode"><option value="kind">by agent kind</option><option value="speed">by speed</option></select></label>
+    <label><input type="checkbox" id="optUnder" checked> Show underground</label>
+    <label><input type="checkbox" id="optConflicts"> Conflict points and paths</label>
+    <div id="legend"></div>
+    <h2>Frame</h2>
+    <table id="stats"></table>
+    <h2>Checks</h2>
+    <div id="overlapNow" class="muted"></div>
+    <div style="margin-top:6px"><button id="scanBtn">Scan all frames for overlaps</button></div>
+    <div id="scanResult" class="muted" style="margin-top:6px"></div>
+    <div id="overlapList"></div>
+    <h2>Recording</h2>
+    <div id="recInfo" class="muted"></div>
+  </div>
+</div>
+
+<!-- Built by editor/build.sh (WebAssembly core). The editor works without it, but cannot check or run. -->
+<script src="sim-wasm.js" onerror="window.TRAFFIC_WASM_MISSING = true"></script>
+<script src="examples.js"></script>
+<script src="../viewer/detailed.js"></script>
+<script src="../viewer/viewer.js"></script>
+<script src="editor.js"></script>
+</body>
+</html>

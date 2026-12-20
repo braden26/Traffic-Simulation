@@ -1,0 +1,60 @@
+{
+  "format": "traffic-scenario",
+  "version": 1,
+  "name": "Signal crossroads with bus, bikes and a metro",
+  "seed": 7,
+  "duration": 240,
+  "warm_up": 60,
+  "frame_interval": 0.5,
+  "nodes": [
+    { "id": "c", "x": 0, "y": 0, "control": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 }, "crossings": "signal" },
+    { "id": "w", "x": -220, "y": 0 },
+    { "id": "e", "x": 220, "y": 0 },
+    { "id": "n", "x": 0, "y": 200 },
+    { "id": "s", "x": 0, "y": -200 }
+  ],
+  "roads": [
+    { "id": "west", "from": "w", "to": "c", "forward": [{ "type": "road" }, { "type": "motor" }], "backward": [{ "type": "road" }, { "type": "motor" }], "priority": 1, "sidewalk": 3.0 },
+    { "id": "east", "from": "c", "to": "e", "forward": [{ "type": "road" }, { "type": "motor" }], "backward": [{ "type": "road" }, { "type": "motor" }], "priority": 1, "sidewalk": 3.0 },
+    { "id": "north", "from": "c", "to": "n", "forward": [{ "type": "bike" }, { "type": "road", "speed_kmh": 40 }], "backward": [{ "type": "bike" }, { "type": "road", "speed_kmh": 40 }], "sidewalk": 2.5 },
+    { "id": "south", "from": "s", "to": "c", "forward": [{ "type": "bike" }, { "type": "road", "speed_kmh": 40 }], "backward": [{ "type": "bike" }, { "type": "road", "speed_kmh": 40 }], "sidewalk": 2.5 }
+  ],
+  "flows": [
+    { "class": "car", "from": { "road": "west" }, "to": { "road": "east" }, "per_hour": 450 },
+    { "class": "car", "from": { "road": "east", "dir": "backward" }, "to": { "road": "west", "dir": "backward" }, "per_hour": 450 },
+    { "class": "car", "from": { "road": "west" }, "to": { "road": "north" }, "per_hour": 80 },
+    { "class": "car", "from": { "road": "east", "dir": "backward" }, "to": { "road": "south", "dir": "backward" }, "per_hour": 80 },
+    { "class": "car", "from": { "road": "south" }, "to": { "road": "north" }, "per_hour": 200 },
+    { "class": "car", "from": { "road": "north", "dir": "backward" }, "to": { "road": "south", "dir": "backward" }, "per_hour": 200 },
+    { "class": "car", "from": { "road": "south" }, "to": { "road": "east" }, "per_hour": 60 },
+    { "class": "bicycle", "from": { "road": "south" }, "to": { "road": "north" }, "per_hour": 90 },
+    { "class": "bicycle", "from": { "road": "north", "dir": "backward" }, "to": { "road": "south", "dir": "backward" }, "per_hour": 90 },
+    { "class": "escooter", "from": { "road": "west" }, "to": { "road": "east" }, "per_hour": 20 }
+  ],
+  "vehicles": [
+    { "class": "car", "at": { "road": "west" }, "lane": 0, "pos": 0.5, "speed_kmh": 30, "to": { "road": "east" } },
+    { "class": "car", "at": { "road": "west" }, "lane": 1, "pos": 0.4, "speed_kmh": 30, "to": { "road": "north" } },
+    { "class": "bicycle", "at": { "road": "south" }, "lane": 0, "pos": 0.6, "speed_kmh": 15, "to": { "road": "north" } }
+  ],
+  "pedestrian_flows": [
+    { "from": [-220, 8], "to": [220, -8], "per_hour": 120 },
+    { "from": [8, 200], "to": [-8, -200], "per_hour": 120 },
+    { "from": [220, 8], "to": [-8, 200], "per_hour": 60 }
+  ],
+  "pedestrian_trips": [
+    { "from": [-220, -8], "to": [8, -200], "depart": 0 }
+  ],
+  "stops": [
+    { "id": "s_w", "name": "Market (east)", "at": { "road": "west" }, "lane": 0, "pos": 0.6 },
+    { "id": "s_e", "name": "Market (west)", "at": { "road": "east", "dir": "backward" }, "lane": 0, "pos": 0.6 },
+    { "id": "s_e2", "name": "Park (east)", "at": { "road": "east" }, "lane": 0, "pos": 0.6 },
+    { "id": "s_w2", "name": "Park (west)", "at": { "road": "west", "dir": "backward" }, "lane": 0, "pos": 0.6 }
+  ],
+  "lines": [
+    { "name": "10 east", "class": "bus", "route": [{ "road": "west" }, { "road": "east" }], "stops": ["s_w", "s_e2"], "headway": 120, "first_departure": 5, "demand_per_hour": 240 },
+    { "name": "10 west", "class": "bus", "route": [{ "road": "east", "dir": "backward" }, { "road": "west", "dir": "backward" }], "stops": ["s_e", "s_w2"], "headway": 120, "first_departure": 65, "demand_per_hour": 240 }
+  ],
+  "rail_lines": [
+    { "name": "M1", "points": [[-260, -40], [260, -40]], "speed_kmh": 60, "stations": [{ "name": "Market", "pos": 0.5 }], "trains": 2 }
+  ]
+}
