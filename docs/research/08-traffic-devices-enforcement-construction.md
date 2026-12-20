@@ -41,19 +41,25 @@ Source: FHWA Traffic Calming ePrimer, modules 3 and 4.
 
 | Device | Typical shape | Speed at the device | 85th % speed between devices | Notes |
 |---|---|---|---|---|
-| Speed hump | 12 ft (3.7 m) long, 3-4 in (75-100 mm) high | 15-20 mph (24-32 km/h) | most often **25-27 mph** (218 sites) | fire truck delay 3-5 s; ambulance with patient up to 10 s; not for bus routes |
+| Speed bump (not a hump) | 1-3 ft (0.3-0.9 m) long, 3-6 in (75-150 mm) high | **≈ 5 mph (8 km/h) or less** | - | parking lots and private roads only; not used on public streets (vehicle damage, loss of control) |
+| Speed hump | 12 ft (3.7 m) long (14 ft more common now), 3-4 in (75-100 mm) high | 15-20 mph (24-32 km/h) when crossing | 85th % after installation: most often **27 mph, then 25 mph** (218 humps; measurement point and spacing not stated) | fire truck delay 3-5 s; ambulance with patient up to 10 s; not for bus routes |
 | Speed table | 22 ft (6.7 m): 10 ft flat top + 2 × 6 ft ramps; 3-3.5 in high | - | most often **30 mph** (≈ 5 mph higher than humps) | less delay for long vehicles |
 | Speed cushion | humps with gaps (example 6-7 ft cushions, 3 ft gaps) | 15-20 mph for cars | higher average than humps | wide vehicles straddle at full speed; suits bus and fire routes |
 | Offset speed table | table in one lane, ≥ 50 ft apart | - | 20-30 mph | emergency vehicles go around |
 | Raised crosswalk | table form, 3-6 in high | - | 20-30 mph | bus OK if bus speed ≈ 25 mph |
 
 - Spacing: ITE suggests **260-500 ft (80-150 m)** to hold 85th % speed at
-  25-30 mph.
-- Speed rises again by about **0.5-1 mph per 100 ft** beyond ≈ 200 ft from
-  the device.
+  25-30 mph (a target, not a measured result).
+- The speed reduction fades by about **0.5-1 mph per 100 ft** beyond the
+  ≈ 200 ft approach and exit zones.
+- Review fix (pass 9, after a user question): the first version had no
+  speed bumps (a different device) and linked the 25-27 mph values to a
+  spacing. The source does not state the spacing or where on the street
+  the 218 sites were measured. Speed bump values: Iowa State InTrans
+  TSIS FAQ and FHWA ePrimer module 3.
 - Speed humps: share of vehicles ≥ 10 mph over the limit fell from 14% to
   1% (26 sites).
-- **Volume** falls (traffic diverts): humps -20% on average (187 sites;
+- **Daily volume on the street** falls: humps -20% on average (187 sites;
   range -72% to increases); tables -20%; traffic circles -29%.
 
 ### 2.2 Horizontal devices
@@ -70,9 +76,11 @@ Source: FHWA Traffic Calming ePrimer, modules 3 and 4.
   model already brakes for a lower speed ahead (IDM with a virtual "speed
   limit ahead"). Values: hump 25 km/h cars, 15 km/h buses and trucks;
   table 35 km/h; cushion 25 km/h cars, no cap for wide vehicles.
-- Between devices the car accelerates; with spacing 80-150 m it reaches
-  ≈ 40-45 km/h. This gives the measured 85th % speeds without a separate
-  rule. Calibration test: 25-27 mph 85th % with humps at 100-150 m.
+- Speed bump (parking lots, private roads): point cap ≈ 8 km/h for all
+  vehicles.
+- Between devices the car accelerates again. Calibration test [D]: with
+  humps at 80-150 m, the 85th % speed between humps should be ≈ 25-30 mph
+  (ITE target); the 218-hump data (most often 25-27 mph) is a second check.
 - Each vertical device adds comfort cost (route choice) → ≈ 20% of
   through traffic diverts when an alternative exists.
 
@@ -402,6 +410,7 @@ signals need rail pre-emption (clear the tracks first).
 ## 13. Sources (read in this pass)
 
 - FHWA Traffic Calming ePrimer, module 3: https://highways.dot.gov/safety/speed-management/traffic-calming-eprimer/module-3-part-2
+- Iowa State InTrans TSIS FAQ, speed humps vs speed bumps: https://www.intrans.iastate.edu/wp-content/uploads/2019/11/TSIS_faq9l.pdf
 - FHWA Traffic Calming ePrimer, module 4: https://highways.dot.gov/safety/speed-management/traffic-calming-eprimer/module-4-effects-traffic-calming-measures-motor
 - FHWA-HRT-17-016, stop behaviour (SHRP2): https://www.fhwa.dot.gov/publications/research/safety/17016/004.cfm
 - HCM all-way stop method (NCHRP 08-135 guidebook): https://nchrp-08-135.github.io/Guidebook/HCMawsc.html
