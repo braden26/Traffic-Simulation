@@ -61,6 +61,7 @@
   let lastTs = null;
   let follow = null;        // agent id to follow
   let hover = null;         // agent under pointer
+  let scanToken = 0;
   const cam = { x: 0, y: 0, scale: 4 }; // world centre + pixels per metre
   let dpr = 1;
 
@@ -84,7 +85,7 @@
     }
     if (!network) throw new Error("recording has no network line");
     if (!frames.length) throw new Error("recording has no frames");
-    for (const k of ["lanes", "junctions", "stops", "signals", "conflicts"]) network[k] = network[k] || [];
+    for (const k of ["lanes", "junctions", "stops", "signals", "conflicts", "signs", "buildings"]) network[k] = network[k] || [];
     for (let i = 1; i < frames.length; i++)
       if (!(frames[i].t >= frames[i - 1].t)) throw new Error(`frame ${i} time goes backwards`);
     // Signals carry their last state forward when a frame leaves them out.
@@ -107,7 +108,17 @@
       alertBox(`Cannot read ${name || "recording"}: ${e.message}`);
       return;
     }
-    $("drop").classList.add("hidden");
+    const drop = $("drop");
+    drop.classList.add("hidden");
+    drop.hidden = true;
+    scanToken++;
+    $("scanBtn").disabled = false;
+    playing = false;
+    lastTs = null;
+    syncPlay();
+    lastPanelIdx = -1;
+    hover = null;
+    $("tip").style.display = "none";
     cur = rec.frames[0].t;
     follow = null;
     $("scrub").max = rec.frames.length - 1;
@@ -127,6 +138,7 @@
 
   function alertBox(msg) {
     const d = $("drop");
+    d.hidden = false;
     d.classList.remove("hidden");
     let e = d.querySelector(".bad");
     if (!e) { e = document.createElement("div"); e.className = "bad"; d.appendChild(e); }
@@ -199,6 +211,7 @@
         if (overlap(a, b)) { seen.add(key); out.push(a.id < b.id ? [a.id, b.id] : [b.id, a.id]); }
       }
     }
+    out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     return out;
   }
 
@@ -235,10 +248,13 @@
     return f0.agents.map((a) => {
       const b = f1.byId.get(a.id);
       if (!b) return a;
-      return Object.assign({}, a, {
+      const patch = {
         x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u,
         heading: lerpAngle(a.heading, b.heading, u), speed: a.speed + (b.speed - a.speed) * u,
-      });
+      };
+      if (a.z != null || b.z != null) patch.z = (a.z || 0) + ((b.z || 0) - (a.z || 0)) * u;
+      if (a.lane != null && a.lane === b.lane && a.s != null && b.s != null) patch.s = a.s + (b.s - a.s) * u;
+      return Object.assign({}, a, patch);
     });
   }
 
@@ -299,7 +315,8 @@
     // guide lines (see below), not as full-width lanes.
     for (const l of lanes) {
       if (l.points.length < 2 || l.connector) continue;
-      if (l.kind === "rail" && !showUnder) continue;
+      const under = l.elevation && l.elevation.length ? l.elevation.every((z) => z < -4) : l.kind === "rail";
+      if (under && !showUnder) continue;
       const st = LANE_STYLE[l.kind] || LANE_STYLE.road;
       ctx.lineCap = "butt";
       ctx.strokeStyle = st.fill;
@@ -517,9 +534,11 @@
       }
     }
     if ($("optIds").checked) {
+      const showUnder = $("optUnder").checked;
       ctx.font = "10px system-ui, sans-serif";
       ctx.fillStyle = "#fff";
       for (const a of agents) {
+        if (((a.flags | 0) & FLAG.UNDERGROUND) && !showUnder) continue;
         const [x, y] = toScreen(a.x, a.y);
         ctx.fillText(String(a.id), x, y - 8);
       }
@@ -551,6 +570,10 @@
     if (follow != null) {
       const a = agents.find((q) => q.id === follow);
       if (a) { cam.x = a.x; cam.y = a.y; } else follow = null;
+    }
+    if (hover) {
+      hover = agents.find((q) => q.id === hover.id) || null;
+      if (!hover) $("tip").style.display = "none";
     }
     const ov = overlapsOf(idx);
     const bad = new Set();
@@ -648,7 +671,7 @@
     tip.style.display = "block";
     const [x, y] = toScreen(a.x, a.y);
     const sw = canvas.clientWidth;
-    tip.style.left = Math.min(x + 14, sw - tip.offsetWidth - 4) + "px";
+    tip.style.left = Math.max(4, Math.min(x + 14, sw - tip.offsetWidth - 4)) + "px";
     tip.style.top = Math.max(4, y - tip.offsetHeight - 10) + "px";
   }
 
@@ -673,19 +696,22 @@
   // ---------------------------------------------------------------- scan
   function scanAll() {
     if (!rec) return;
+    const tok = ++scanToken;
+    const myRec = rec;
     const btn = $("scanBtn");
     btn.disabled = true;
     const hits = [];
     let i = 0;
-    const f = rec.frames;
+    const f = myRec.frames;
     function chunk() {
+      if (tok !== scanToken || rec !== myRec) return;
       const end = Math.min(f.length, i + 200);
       for (; i < end; i++) { const o = overlapsOf(i); if (o.length) hits.push([i, o]); }
       $("scanResult").textContent = `Scanning… ${Math.round((100 * i) / f.length)}%`;
       if (i < f.length) { setTimeout(chunk, 0); return; }
       btn.disabled = false;
       $("scanResult").innerHTML = hits.length
-        ? `<span class="bad">${hits.length} of ${f.length} frames have overlaps.</span>`
+        ? `<span class="bad">${hits.length} of ${f.length} frames have overlaps${hits.length > 500 ? " (first 500 listed)" : ""}.</span>`
         : `No overlaps in ${f.length} frames.`;
       $("overlapList").innerHTML = "";
       for (const [k, o] of hits.slice(0, 500)) {
@@ -778,6 +804,7 @@
     follow = null;
   }
   canvas.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     pointers.set(e.pointerId, localXY(e));
     try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer */ }
     if (pointers.size === 2) { drag = null; startPinch(); return; }
@@ -834,7 +861,10 @@
   canvas.addEventListener("pointerleave", () => { hover = null; $("tip").style.display = "none"; });
 
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
+    if (canvas.offsetParent === null) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || (t.tagName === "INPUT" && t.type !== "range"))) return;
     if (e.key === " ") { e.preventDefault(); $("playBtn").click(); }
     else if (e.key === ",") step(-1);
     else if (e.key === ".") step(1);
@@ -866,6 +896,7 @@
   window.trafficViewer = {
     load, findOverlaps, overlap, footprint,
     get recording() { return rec; },
+    pause() { playing = false; syncPlay(); },
     seek(t) { cur = t; draw(); },
     lookAt(x, y, scale) { follow = null; cam.x = x; cam.y = y; if (scale) cam.scale = scale; draw(); },
     get time() { return cur; },

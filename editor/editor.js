@@ -83,6 +83,17 @@
   function normalise(s) {
     const e = emptyScenario();
     for (const k of Object.keys(e)) if (s[k] === undefined) s[k] = e[k];
+    for (const r of s.roads || []) {
+      r.forward = Array.isArray(r.forward) ? r.forward : [];
+      r.backward = Array.isArray(r.backward) ? r.backward : [];
+    }
+    for (const l of s.lines || []) {
+      l.route = Array.isArray(l.route) ? l.route : [];
+      l.stops = Array.isArray(l.stops) ? l.stops : [];
+    }
+    for (const list of [s.vehicles, s.flows, s.trips]) {
+      for (const o of list || []) if (o.class === "e_scooter") o.class = "escooter";
+    }
     return s;
   }
 
@@ -118,6 +129,7 @@
   let checkTimer = null;
   function changed() {
     geoGen++;
+    built = null;
     try { localStorage.setItem(STORE_KEY, snapshot()); } catch (e) { /* private mode */ }
     $("undoBtn").disabled = !undoStack.length;
     $("redoBtn").disabled = !redoStack.length;
@@ -411,6 +423,7 @@
         const d = Math.abs(right - b.off) - b.w / 2;
         if (d < bd) { bd = d; band = b; }
       }
+      if (!band) return;
       const L = g.L;
       const f = L > 0 ? pr.s / L : 0;
       best = { score, i, road: r, ref: { road: r.id, dir: band.dir }, lane: band.k, pos: band.dir === "forward" ? f : 1 - f, s: pr.s, L };
@@ -428,7 +441,7 @@
       const v = S.vehicles[i];
       const pose = refPose(v.at, v.lane || 0, v.pos);
       if (!pose) continue;
-      const [l] = CLASS_SIZE[v.class || "car"];
+      const [l] = CLASS_SIZE[v.class || "car"] || CLASS_SIZE.car;
       const c = sub(pose.p, mul(pose.dir, l / 2));
       if (dist(p, c) < Math.max(l / 2, PX(8))) return i;
     }
@@ -671,9 +684,9 @@
   let pinch = null;
   function localXY(e) { const r = canvas.getBoundingClientRect(); return V(e.clientX - r.left, e.clientY - r.top); }
 
-  canvas.addEventListener("contextmenu", (e) => { e.preventDefault(); finishDraft(); });
+  canvas.addEventListener("contextmenu", (e) => { e.preventDefault(); });
   canvas.addEventListener("pointerdown", (e) => {
-    canvas.setPointerCapture(e.pointerId);
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer */ }
     pointers.set(e.pointerId, localXY(e));
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()];
@@ -682,6 +695,7 @@
       ptr = null;
       return;
     }
+    if (pointers.size > 2) return;
     if (e.button === 1 || e.button === 2) { ptr = { kind: "pan", start: localXY(e), cx: cam.x, cy: cam.y, moved: false }; return; }
     const sp = localXY(e);
     const w = toWorld(sp.x, sp.y);
@@ -832,11 +846,14 @@
   function sketchRoad(raw) {
     const pts = simplify(raw, Math.max(0.3, PX(1.5)));
     if (polyLen(pts) < END_CLEAR) { toast("Too short: a road must be at least 12 m long."); draw(); return; }
-    const t0 = roadTarget(pts[0]), t1 = roadTarget(pts[pts.length - 1]);
-    if (t0.node && t1.node && t0.node.id === t1.node.id) { toast("A road must end at a different point from where it starts."); draw(); return; }
+    const t0 = roadTarget(pts[0]), t1Initial = roadTarget(pts[pts.length - 1]);
+    if (t0.node && t1Initial.node && t0.node.id === t1Initial.node.id) { toast("A road must end at a different point from where it starts."); draw(); return; }
     edit(() => {
       const a = targetNode(t0);
+      // Re-resolve the end target after targetNode(t0) in case splitting t0 changed road indices.
+      const t1 = roadTarget(pts[pts.length - 1]);
       const b = targetNode(t1);
+      if (a.id === b.id) { toast("A road must end at a different point from where it starts."); return; }
       const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
       const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
       if (r) sel = { type: "road", i: S.roads.indexOf(r) };
@@ -858,7 +875,7 @@
     const h = hitSide(w, 3);
     if (!h) return toast("Click on the lanes of a road.");
     if (!refAllows(h.ref, opt.fclass)) return toast(`No lane of ${refName(h.ref)} allows a ${opt.fclass}.`);
-    if (!draft || draft.tool !== "flow") { draft = { tool: "flow", from: h.ref }; draw(); return; }
+    if (!draft || draft.tool !== "flow") { draft = { tool: "flow", from: h.ref }; renderSide(); draw(); return; }
     const from = draft.from;
     draft = null;
     if (!routeBetween(from, h.ref, opt.fclass) && !refEq(from, h.ref)) toast("Warning: no route found between these roads. The check will report it.");
@@ -869,7 +886,7 @@
   }
   function clickPed(w) {
     const p = [round(w.x), round(w.y)];
-    if (!draft || draft.tool !== "ped") { draft = { tool: "ped", from: p }; draw(); return; }
+    if (!draft || draft.tool !== "ped") { draft = { tool: "ped", from: p }; renderSide(); draw(); return; }
     const from = draft.from;
     draft = null;
     edit(() => {
@@ -907,6 +924,8 @@
   function clickRail(w) {
     const p = snapPt(w);
     if (!draft || draft.tool !== "rail") draft = { tool: "rail", points: [] };
+    const last = draft.points.length ? P(draft.points[draft.points.length - 1]) : null;
+    if (last && dist(last, p) < 1) return;
     draft.points.push([round(p.x), round(p.y)]);
     renderSide();
     draw();
@@ -916,13 +935,21 @@
     if (i < 0) return toast("Click on a rail line.");
     const r = S.rail_lines[i];
     const pts = r.points.map(P);
-    const pos = round4(project(pts, w).s / polyLen(pts));
+    const L = polyLen(pts);
+    if (L <= 0) return;
+    const pos = round4(project(pts, w).s / L);
     edit(() => {
       r.stations = r.stations || [];
       r.stations.push({ name: "Station " + (r.stations.length + 1), pos });
       r.stations.sort((a, b) => a.pos - b.pos);
       sel = { type: "rail", i };
     });
+  }
+  function cancelDraft() {
+    if (!draft) return;
+    draft = null;
+    renderSide();
+    draw();
   }
   function finishDraft() {
     if (!draft) return;
@@ -970,14 +997,13 @@
     drawGrid(W, H);
     const bad = badObjects();
     if (built && $("optBuilt").checked) drawBuilt();
-    for (const r of S.rail_lines) drawRail(r, false);
     const a = toWorld(0, H), b = toWorld(W, 0);
     const view = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
     S.roads.forEach((r, i) => {
       const g = geo(r);
       if (g && boxesMeet(g.box, view)) drawRoad(r, g, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i));
     });
-    S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i));
+    S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i, bad.has("lines:" + i)));
     S.rail_lines.forEach((r, i) => drawRail(r, sel && sel.type === "rail" && sel.i === i, bad.has("rail_lines:" + i)));
     S.nodes.forEach((n, i) => drawNode(n, sel && sel.type === "node" && sel.i === i, bad.has("nodes:" + i)));
     S.stops.forEach((st, i) => drawStop(st, sel && sel.type === "stop" && sel.i === i, bad.has("stops:" + i)));
@@ -1144,10 +1170,10 @@
     if (cam.scale > 1.5) { ctx.fillStyle = "#c9ced6"; ctx.font = "11px system-ui"; ctx.fillText(st.name || st.id, m.x + 10, m.y + 4); }
   }
   const LINE_COLOURS = ["#ff9d4d", "#ffd24d", "#e06bd6", "#4de0d0", "#a0e05a", "#ff6b6b"];
-  function drawLine(l, i, selected) {
-    const col = LINE_COLOURS[i % LINE_COLOURS.length];
+  function drawLine(l, i, selected, bad) {
+    const col = bad ? "#ff5a5a" : LINE_COLOURS[i % LINE_COLOURS.length];
     ctx.save();
-    ctx.globalAlpha = selected ? 1 : 0.6;
+    ctx.globalAlpha = selected || bad ? 1 : 0.6;
     for (const ref of l.route) {
       const r = roadById(ref.road);
       if (!r) continue;
@@ -1192,7 +1218,7 @@
     let s = toScreen(q.a); ctx.moveTo(s.x, s.y);
     for (let t = 0.05; t <= 1.0001; t += 0.05) { s = toScreen(bez(q, t)); ctx.lineTo(s.x, s.y); }
     ctx.lineWidth = selected ? 3 : 1.5;
-    ctx.strokeStyle = bad ? "#ff5a5a" : selected ? "#5aa9ff" : CLASS_COLOUR[f.class || "car"];
+    ctx.strokeStyle = bad ? "#ff5a5a" : selected ? "#5aa9ff" : (CLASS_COLOUR[f.class || "car"] || "#ccc");
     const focus = selected || bad || tool === "flow";
     ctx.globalAlpha = focus ? 1 : 0.3;
     ctx.setLineDash([5, 4]); ctx.stroke(); ctx.setLineDash([]);
@@ -1222,12 +1248,12 @@
   function drawVehicle(v, selected, bad) {
     const pose = refPose(v.at, v.lane || 0, v.pos);
     if (!pose) return;
-    const [l, w] = CLASS_SIZE[v.class || "car"];
+    const [l, w] = CLASS_SIZE[v.class || "car"] || CLASS_SIZE.car;
     const c = toScreen(sub(pose.p, mul(pose.dir, l / 2)));
     const a = Math.atan2(-pose.dir.y, pose.dir.x);
     const L = Math.max(6, l * cam.scale), Wd = Math.max(3, w * cam.scale);
     ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(a);
-    ctx.fillStyle = CLASS_COLOUR[v.class || "car"];
+    ctx.fillStyle = CLASS_COLOUR[v.class || "car"] || "#ccc";
     ctx.fillRect(-L / 2, -Wd / 2, L, Wd);
     ctx.fillStyle = "#fff"; ctx.fillRect(L / 2 - Math.max(1.5, L * 0.12), -Wd / 2, Math.max(1.5, L * 0.12), Wd);
     if (selected || bad) { ctx.lineWidth = 2; ctx.strokeStyle = bad ? "#ff5a5a" : "#ffffff"; ctx.strokeRect(-L / 2 - 2, -Wd / 2 - 2, L + 4, Wd + 4); }
@@ -1272,9 +1298,12 @@
         for (const q of draft.shape || []) { const s = toScreen(P(q)); ctx.fillRect(s.x - 3, s.y - 3, 6, 6); }
       }
     } else if (draft.tool === "flow" || draft.tool === "ped") {
-      const a = draft.tool === "flow" ? refPose(draft.from, 0, 0.15).p : P(draft.from);
-      const s = toScreen(a), e = toScreen(hover);
-      ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(e.x, e.y); ctx.stroke();
+      const pose = draft.tool === "flow" ? refPose(draft.from, 0, 0.15) : null;
+      const a = draft.tool === "flow" ? (pose && pose.p) : P(draft.from);
+      if (a) {
+        const s = toScreen(a), e = toScreen(hover);
+        ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(e.x, e.y); ctx.stroke();
+      }
     } else if (draft.tool === "rail") {
       path([...draft.points.map(P), snapPt(hover)]); ctx.stroke();
     } else if (draft.tool === "line") {
@@ -1293,8 +1322,10 @@
         const lane = lanesOf(h.ref)[h.lane];
         if (tool !== "select") {
           const pose = refPose(h.ref, h.lane, h.pos);
-          const s = toScreen(pose.p);
-          ctx.beginPath(); ctx.arc(s.x, s.y, 5, 0, Math.PI * 2); ctx.strokeStyle = "#5aa9ff"; ctx.lineWidth = 2; ctx.stroke();
+          if (pose) {
+            const s = toScreen(pose.p);
+            ctx.beginPath(); ctx.arc(s.x, s.y, 5, 0, Math.PI * 2); ctx.strokeStyle = "#5aa9ff"; ctx.lineWidth = 2; ctx.stroke();
+          }
         }
         txt = `${refName(h.ref)} · lane ${h.lane} (${laneType(lane).label.toLowerCase()}, ${lane.speed_kmh || laneType(lane).v} km/h) · ${(h.pos * 100).toFixed(0)} %`;
       }
@@ -1350,7 +1381,9 @@
     }`;
   function makeWorker(body) {
     const url = URL.createObjectURL(new Blob([WORKER_LIB + body], { type: "text/javascript" }));
-    try { return new Worker(url); } finally { URL.revokeObjectURL(url); }
+    const w = new Worker(url);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    return w;
   }
   function checkWorkerSource() {
     return `
@@ -1373,9 +1406,13 @@
     const st = $("checkState");
     if (!wasm) {
       $("runBtn").disabled = true;
-      st.innerHTML = window.TRAFFIC_WASM_MISSING
-        ? 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.'
-        : wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
+      if (window.TRAFFIC_WASM_MISSING) {
+        st.innerHTML = 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.';
+      } else if (wasmError) {
+        st.textContent = "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save.";
+      } else {
+        st.textContent = "Loading the core…";
+      }
       return Promise.resolve();
     }
     const network = $("optBuilt").checked;
@@ -1411,6 +1448,7 @@
     if (chk.waiting) { sendCheck(); return; } // the scenario changed: this result is old
     if (m.error) {
       problems = [{ severity: "error", path: "", message: "The core stopped with an internal error: " + m.error + ". This is a core fault; please report the scenario file." }];
+      built = null;
       chk.lastKey = null;
     } else {
       problems = m.report.problems;
@@ -1467,8 +1505,8 @@
       case "vehicle": case "stop": { const q = refPose(o.at, o.lane || 0, o.pos); return q && q.p; }
       case "flow": case "trip": { const q = flowCurve(o); return q && bez(q, 0.5); }
       case "pedflow": case "pedtrip": return mul(add(P(o.from), P(o.to)), 0.5);
-      case "line": { const r = roadById(o.route[0] && o.route[0].road); return r ? V(nodeById(r.from).x, nodeById(r.from).y) : null; }
-      case "rail": return P(o.points[0]);
+      case "line": { const r = roadById(o.route[0] && o.route[0].road); const fn = r && nodeById(r.from); return fn ? V(fn.x, fn.y) : null; }
+      case "rail": return o.points && o.points.length ? P(o.points[0]) : null;
     }
     return null;
   }
@@ -1541,7 +1579,11 @@
         } else {
           out.push(h("div", { class: "muted" }, "Drag to draw a curved road. Or click to start, click empty ground to add curve points, and click a node or a road (or press Enter) to end it. No grid snap."));
         }
-        if (draft) out.push(h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Esc)"));
+        if (draft && draft.tool === "road") {
+          out.push(h("div", { class: "row" },
+            draft.shape && draft.shape.length ? h("button", { onclick: finishDraft }, "Finish road (Enter)") : null,
+            h("button", { onclick: cancelDraft }, "Cancel (Esc)")));
+        }
         break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
@@ -1686,7 +1728,7 @@
             (v) => edit(() => (o.signalling = v === "fixed_block" ? { type: v, block_length: 400 } : { type: v })))),
           h("div", { class: "muted" }, `Length ${polyLen(o.points.map(P)).toFixed(0)} m. Trains run out to the last point and back.`),
           ...(o.stations || []).map((st, k) => h("div", { class: "lane" }, text(st.name, (v) => (st.name = v)),
-            h("input", { type: "number", value: st.pos, step: 0.01, min: 0, max: 1, title: "position 0–1", onchange: (e) => edit(() => (st.pos = Math.min(1, Math.max(0, +e.target.value)))) }),
+            h("input", { type: "number", value: st.pos, step: 0.01, min: 0, max: 1, title: "position 0–1", onchange: (e) => edit(() => (st.pos = Math.min(1, Math.max(0, +e.target.value || 0)))) }),
             h("button", { onclick: () => edit(() => o.stations.splice(k, 1)) }, "×"))),
           h("div", { class: "muted" }, "Add stations with the Station tool."), del];
     }
@@ -1735,7 +1777,7 @@
     }
   }
   function setTool(id) {
-    if (draft && tool !== id) finishDraft();
+    if (draft && tool !== id) cancelDraft();
     tool = id;
     for (const t of TOOLS) $("tool-" + t.id).classList.toggle("on", t.id === id);
     canvas.style.cursor = id === "select" ? "default" : "crosshair";
@@ -1756,6 +1798,7 @@
   function openText(t, name) {
     let s;
     try { s = JSON.parse(t); } catch (e) { toast(`Cannot read ${name}: ${e.message}`, 5000); return; }
+    if (!s || typeof s !== "object" || Array.isArray(s)) { toast(`${name} is not a scenario object.`, 5000); return; }
     if (s.format && s.format !== "traffic-scenario") { toast(`${name} is not a scenario file.`, 5000); return; }
     const before = snapshot();
     S = normalise(s);
@@ -1777,10 +1820,14 @@
         if (start.code !== 0) { postMessage({ kind: "problems", report: JSON.parse(start.out) }); return; }
         const end = x.tw_end_time();
         let t = 0;
-        while (t < end - 1e-9) { t = x.tw_advance(5); postMessage({ kind: "progress", t, end }); }
-        x.tw_finish();
+        while (t < end - 1e-9) {
+          t = x.tw_advance(5);
+          if (t < 0 || !Number.isFinite(t)) throw new Error("simulation step failed");
+          postMessage({ kind: "progress", t, end });
+        }
+        if (x.tw_finish() !== 0) throw new Error("failed to finish recording");
         const rec = out(x);
-        x.tw_summary();
+        if (x.tw_summary() !== 0) throw new Error("failed to read summary");
         postMessage({ kind: "done", recording: rec, summary: JSON.parse(out(x)) });
       } catch (e) { postMessage({ kind: "error", message: String(e && e.message || e) }); }
     };`;
@@ -1795,7 +1842,7 @@
     const t0 = performance.now();
     worker.onmessage = (ev) => {
       const m = ev.data;
-      if (m.kind === "progress") { $("runProg").value = m.t / m.end; $("runText").textContent = `Simulating ${m.t.toFixed(0)} of ${m.end.toFixed(0)} s…`; return; }
+      if (m.kind === "progress") { $("runProg").value = m.end > 0 ? Math.min(1, m.t / m.end) : 1; $("runText").textContent = `Simulating ${m.t.toFixed(0)} of ${m.end.toFixed(0)} s…`; return; }
       stopWorker();
       if (m.kind === "problems") { problems = m.report.problems; renderProblems(); draw(); toast("The scenario has errors. See Check."); return; }
       if (m.kind === "error") { toast("The core stopped with an internal error: " + m.message, 8000); return; }
@@ -1815,6 +1862,7 @@
     $("runBox").style.display = "none";
   }
   function showPlay(on) {
+    if (!on && window.trafficViewer && window.trafficViewer.pause) window.trafficViewer.pause();
     $("edit").style.display = on ? "none" : "grid";
     $("play").style.display = on ? "grid" : "none";
     window.dispatchEvent(new Event("resize"));
@@ -1848,7 +1896,7 @@
   $("runCancel").onclick = stopWorker;
   $("backBtn").onclick = () => showPlay(false);
   $("dlRec").onclick = () => lastRecording && download(fileName() + ".jsonl", lastRecording, "application/x-ndjson");
-  $("optBuilt").onchange = () => { runCheck(); };
+  $("optBuilt").onchange = () => { if ($("optBuilt").checked) runCheck(); else draw(); };
   for (const ex of window.TRAFFIC_EXAMPLES || []) $("exampleSel").append(h("option", { value: ex.file }, ex.name));
   $("exampleSel").onchange = (e) => {
     const ex = (window.TRAFFIC_EXAMPLES || []).find((x) => x.file === e.target.value);
@@ -1872,7 +1920,7 @@
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); $("saveBtn").click(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (k === "escape") { if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
+    if (k === "escape") { if (draft) cancelDraft(); else { sel = null; renderSide(); draw(); } return; }
     if (k === "enter") { finishDraft(); return; }
     if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSelection(); return; }
     if (k === "f") { fit(); return; }

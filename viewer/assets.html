@@ -40,7 +40,7 @@
     shops, apartments, offices and car parks near transit stops; industry near railways.</p>
   <div class="grid" id="buildings"></div>
   <h2>Signs</h2>
-  <p class="note">Faces at true size (MUTCD Table 2B-1, single-lane roads). In the viewer a face is never drawn smaller than 18 pixels, so it can be read when zoomed out.</p>
+  <p class="note">Faces at true size (MUTCD Table 2B-1, single-lane roads). In the viewer, signs are hidden below 1.5 px/m and otherwise drawn with a minimum size of 8 to 18 pixels (scaling with zoom) so they stay readable.</p>
   <div class="grid" id="signs"></div>
   <h2>Signal heads</h2>
   <p class="note">Seen from above. Vehicle head: red lamp downstream, green lamp nearest the driver. Pedestrian head: walking person, raised hand, flashing hand.</p>
@@ -182,6 +182,7 @@
   const signKinds = [
     ["stop", "R1-1 STOP, 30 x 30 in"], ["all_way_stop", "STOP + R1-3P ALL WAY plaque, 18 x 6 in"], ["yield", "R1-2 YIELD, 36 in"],
     ["speed_limit", "R2-1 SPEED LIMIT, 24 x 30 in (mph)"], ["no_entry", "R5-1 DO NOT ENTER, 30 x 30 in"], ["pedestrian_crossing", "W11-2 pedestrian crossing, 30 x 30 in"],
+    ["railway_crossing", "R15-1 crossbuck, 48 x 9 in blades"],
   ];
   for (const us of [true, false]) {
     for (const [kind, cap] of signKinds) {
@@ -248,13 +249,19 @@
     }
   }
 
+  let raf = 0;
   function loop(now) {
+    raf = 0;
     render(now);
-    if (document.getElementById("animate").checked) requestAnimationFrame(loop);
+    if (document.getElementById("animate").checked) raf = requestAnimationFrame(loop);
+  }
+  function kick() {
+    if (raf) cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(loop);
   }
   document.getElementById("decor").onchange = () => render(performance.now());
-  document.getElementById("animate").onchange = () => requestAnimationFrame(loop);
-  requestAnimationFrame(loop);
+  document.getElementById("animate").onchange = kick;
+  kick();
   window.assetPage = { render, panels: panels.length };
 })();
 </script>

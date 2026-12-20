@@ -95,15 +95,19 @@
   // Point and unit direction at distance s along a polyline (clamped).
   function pointAt(pts, s) {
     let want = Math.max(0, s);
+    let lastDir = [1, 0];
     for (let i = 1; i < pts.length; i++) {
       const a = pts[i - 1], b = pts[i], seg = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      if ((want <= seg || i === pts.length - 1) && seg > 0) {
-        const u = Math.min(1, want / seg);
-        return { p: [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], d: [(b[0] - a[0]) / seg, (b[1] - a[1]) / seg] };
+      if (seg > 0) {
+        lastDir = [(b[0] - a[0]) / seg, (b[1] - a[1]) / seg];
+        if (want <= seg || i === pts.length - 1) {
+          const u = Math.min(1, want / seg);
+          return { p: [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], d: lastDir };
+        }
+        want -= seg;
       }
-      want -= seg;
     }
-    return { p: pts[0], d: [1, 0] };
+    return { p: pts[pts.length - 1] || pts[0], d: lastDir };
   }
   function nearest(pts, p) {
     let best = Infinity, dir = [1, 0], inside = false, at = pts[0];
@@ -479,7 +483,7 @@
   const inBox = (vb, p) => !vb || (p[0] >= vb[0] && p[0] <= vb[2] && p[1] >= vb[1] && p[1] <= vb[3]);
   function drawBuildings(ctx, prep, o) {
     const vb = viewBox(ctx, 80);
-    const bs = prep.buildings.filter((b) => inBox(vb, b.frame.c));
+    const bs = prep.buildings.filter((b) => (!b.auto || o.decor !== false) && inBox(vb, b.frame.c));
     if (!bs.length) return;
     // Shadows first, so no shadow falls on a roof drawn before it.
     ctx.fillStyle = "rgba(0,0,0,0.22)";
@@ -931,7 +935,7 @@
       g.items.sort((a, b) => ((b.p[0] - a.p[0]) * n[0] + (b.p[1] - a.p[1]) * n[1]));
       const kerb = g.items[0], far = g.items[g.items.length - 1];
       const nearRail = (0.75 + 0.04) / kerb.sin;
-      const sStop = kerb.s - nearRail - 6.1, sGate = kerb.s - nearRail - 3.7;
+      const sGate = kerb.s - nearRail - 3.7;
       const barStops = [];
       for (const c of g.items) {
         const ss = c.s - nearRail - 6.1;
@@ -1025,7 +1029,7 @@
       const len = Math.min(200, polyLength(rw.pts));
       const W = 4.5, edge = 1.7;
       const c = [q.at[0] + n[0] * (edge + W / 2), q.at[1] + n[1] * (edge + W / 2)];
-      platforms.push({ poly: rectPoly(c, q.dir, len / 2, W / 2), c, u: q.dir, n, len, W, name: st.name || "" });
+      platforms.push({ poly: rectPoly(c, q.dir, len / 2, W / 2), c, u: q.dir, n, len, W, name: st.name || "", layer: rw.layer || "ground" });
     }
 
     // Buildings: from the network, or (decoration) along the sidewalks.
@@ -1287,7 +1291,7 @@
     }
     drawSurface(ctx, net, prep, o, "ground");
     drawCuttings(ctx, prep, o);
-    for (const pf of prep.platforms) drawPlatform(ctx, pf, o);
+    for (const pf of prep.platforms) if ((pf.layer || "ground") === "ground") drawPlatform(ctx, pf, o);
     for (const e of prep.entrances) drawEntrance(ctx, e);
     drawBuildings(ctx, prep, o);
     if (o.decor) drawDecor(ctx, prep, o);
@@ -1300,7 +1304,8 @@
   function drawUpper(ctx, net, prep, o) {
     const up = prep.pieces.filter((p) => p.layer === "upper" && p.pts.length >= 2);
     const rup = prep.railways.filter((r) => r.layer === "upper");
-    if (!up.length && !rup.length) return;
+    const pup = prep.platforms.filter((pf) => pf.layer === "upper");
+    if (!up.length && !rup.length && !pup.length) return;
     ctx.save();
     ctx.lineJoin = "round";
     // One shadow path, filled once, so that overlaps do not darken twice.
@@ -1325,6 +1330,7 @@
       stroke(ctx, offsetPolyline(s.pts, s.side * 0.35), "#9c988e", 0.7);
     }
     drawSurface(ctx, net, prep, o, "upper");
+    for (const pf of pup) drawPlatform(ctx, pf, o);
     // Parapets: 0.35 m concrete walls on bridge edges, kerbs on ramps.
     for (const s of prep.structures) {
       if (s.band === "bridge") {
@@ -1413,7 +1419,6 @@
     if (o.scale > 2) for (const s of prep.structures) if (s.band === "cut") drawGrade(ctx, s);
     for (const p of prep.portals) {
       // Headwall across the mouth, and a dark entrance behind it.
-      const n = [-p.d[1], p.d[0]];
       const inward = [p.d[0] * p.into, p.d[1] * p.into];
       const c0 = [p.p[0] + inward[0] * 1.5, p.p[1] + inward[1] * 1.5];
       ctx.fillStyle = "rgba(10,10,12,0.75)";
@@ -1423,7 +1428,6 @@
       path(ctx, rectPoly(c1, p.d, 0.4, p.w / 2 + 0.5)); ctx.closePath(); ctx.fill();
       ctx.strokeStyle = "rgba(0,0,0,0.3)"; ctx.lineWidth = 0.05; ctx.setLineDash([]);
       path(ctx, rectPoly(c1, p.d, 0.4, p.w / 2 + 0.5)); ctx.closePath(); ctx.stroke();
-      void n;
     }
   }
 
@@ -1541,6 +1545,7 @@
     // the approaching driver (MUTCD 3B.19).
     const base = 18 * IN, h = 1.5 * base, gap = 6 * IN;
     const L = Math.hypot(s.b[0] - s.a[0], s.b[1] - s.a[1]);
+    if (L <= 0) return;
     const u = [(s.b[0] - s.a[0]) / L, (s.b[1] - s.a[1]) / L];
     const n = Math.floor((L + gap) / (base + gap));
     const start = (L - (n * base + (n - 1) * gap)) / 2;
