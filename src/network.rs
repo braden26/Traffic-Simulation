@@ -1129,7 +1129,7 @@ impl Network {
                 for (pa, pb, w) in pairs {
                     if let (Some(a), Some(b)) = (pa, pb) {
                         if a != b {
-                            let g = Polyline::new(vec![self.walk_nodes[a].pos, self.walk_nodes[b].pos]);
+                            let g = sidewalk_geom(&self.links[any].reference, self.walk_nodes[a].pos, self.walk_nodes[b].pos);
                             let eid = self.add_walk_edge(a, b, g, w, None);
                             // Remember the sidewalk on the kerb side of each link.
                             for l in [e.outbound, e.inbound].into_iter().flatten() {
@@ -1621,4 +1621,32 @@ fn crossing_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<((f64, 
     let la = a.length();
     let lb = b.length();
     Some(((za.0.max(0.0), za.1.min(la)), (zb.0.max(0.0), zb.1.min(lb))))
+}
+
+/// Sidewalk path between its two end points `pa` and `pb`: it follows the
+/// road reference line at the sidewalk's offset, so that on a curved road
+/// the sidewalk follows the kerb (not the chord). A straight road gives the
+/// straight segment.
+fn sidewalk_geom(reference: &Polyline, pa: Vec2, pb: Vec2) -> Polyline {
+    let pts = reference.points();
+    if pts.len() <= 2 {
+        return Polyline::new(vec![pa, pb]);
+    }
+    let (sa, la) = reference.project(pa);
+    let (sb, lb) = reference.project(pb);
+    let off = reference.offset((la + lb) / 2.0);
+    if off.points().len() != pts.len() {
+        return Polyline::new(vec![pa, pb]);
+    }
+    let (lo, hi) = (sa.min(sb) + 0.5, sa.max(sb) - 0.5);
+    let mut mid: Vec<(f64, Vec2)> =
+        (1..pts.len() - 1).map(|i| (reference.project(pts[i]).0, off.points()[i])).filter(|&(s, _)| s > lo && s < hi).collect();
+    mid.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+    if sa > sb {
+        mid.reverse();
+    }
+    let mut out = vec![pa];
+    out.extend(mid.into_iter().map(|(_, p)| p));
+    out.push(pb);
+    Polyline::new(out)
 }

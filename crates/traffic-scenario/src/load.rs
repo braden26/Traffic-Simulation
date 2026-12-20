@@ -394,36 +394,48 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             .any(|l| lane_spec(l).modes & c.to_core().mask() != 0)
     };
 
+    // A lane of `r` allows class `c`; else an error at `path`.
+    let check_class = |pr: &mut Problems, path: String, r: &RoadRef, c: VehicleClass| {
+        if !class_ok(lanes_of(r).unwrap(), c) {
+            pr.error(
+                path,
+                format!("no lane of {} allows a {}", ref_name(r), c.name()),
+            );
+        }
+    };
+    // Both ends of a flow or a trip.
+    let check_od =
+        |pr: &mut Problems, path: &str, c: VehicleClass, from: &RoadRef, to: &RoadRef| {
+            for (end, r) in [("from", from), ("to", to)] {
+                if check_ref(pr, format!("{path}.{end}"), r) {
+                    check_class(pr, format!("{path}.class"), r, c);
+                }
+            }
+        };
+    // Rate and time window of a vehicle or pedestrian flow.
+    let check_window =
+        |pr: &mut Problems, path: &str, per_hour: f64, start: f64, stop: Option<f64>| {
+            if !(finite(per_hour) && (0.0..=20000.0).contains(&per_hour)) {
+                pr.error(format!("{path}.per_hour"), "must be 0 to 20000");
+            }
+            let stop = stop.unwrap_or(end);
+            if !(finite(start) && finite(stop) && start >= 0.0 && stop >= start) {
+                pr.error(
+                    path,
+                    "start must be 0 or more and end must not be before start",
+                );
+            }
+        };
+    let check_depart = |pr: &mut Problems, path: &str, depart: f64| {
+        if !(finite(depart) && depart >= 0.0) {
+            pr.error(format!("{path}.depart"), "must be 0 or more");
+        }
+    };
+
     for (i, f) in s.flows.iter().enumerate() {
         let path = format!("flows[{i}]");
-        let a = check_ref(&mut pr, format!("{path}.from"), &f.from);
-        let b = check_ref(&mut pr, format!("{path}.to"), &f.to);
-        if !(finite(f.per_hour) && f.per_hour >= 0.0 && f.per_hour <= 20000.0) {
-            pr.error(format!("{path}.per_hour"), "must be 0 to 20000");
-        }
-        let fe = f.end.unwrap_or(end);
-        if !(finite(f.start) && finite(fe) && f.start >= 0.0 && fe >= f.start) {
-            pr.error(
-                &path,
-                "start must be 0 or more and end must not be before start",
-            );
-        }
-        if a && !class_ok(lanes_of(&f.from).unwrap(), f.class) {
-            pr.error(
-                format!("{path}.class"),
-                format!(
-                    "no lane of {} allows a {}",
-                    ref_name(&f.from),
-                    f.class.name()
-                ),
-            );
-        }
-        if b && !class_ok(lanes_of(&f.to).unwrap(), f.class) {
-            pr.error(
-                format!("{path}.class"),
-                format!("no lane of {} allows a {}", ref_name(&f.to), f.class.name()),
-            );
-        }
+        check_od(&mut pr, &path, f.class, &f.from, &f.to);
+        check_window(&mut pr, &path, f.per_hour, f.start, f.end);
         if matches!(f.class, VehicleClass::Bus | VehicleClass::Tram) {
             pr.warn(
                 format!("{path}.class"),
@@ -433,27 +445,8 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
     }
     for (i, t) in s.trips.iter().enumerate() {
         let path = format!("trips[{i}]");
-        let a = check_ref(&mut pr, format!("{path}.from"), &t.from);
-        let b = check_ref(&mut pr, format!("{path}.to"), &t.to);
-        if !(finite(t.depart) && t.depart >= 0.0) {
-            pr.error(format!("{path}.depart"), "must be 0 or more");
-        }
-        if a && !class_ok(lanes_of(&t.from).unwrap(), t.class) {
-            pr.error(
-                format!("{path}.class"),
-                format!(
-                    "no lane of {} allows a {}",
-                    ref_name(&t.from),
-                    t.class.name()
-                ),
-            );
-        }
-        if b && !class_ok(lanes_of(&t.to).unwrap(), t.class) {
-            pr.error(
-                format!("{path}.class"),
-                format!("no lane of {} allows a {}", ref_name(&t.to), t.class.name()),
-            );
-        }
+        check_od(&mut pr, &path, t.class, &t.from, &t.to);
+        check_depart(&mut pr, &path, t.depart);
     }
     for (i, v) in s.vehicles.iter().enumerate() {
         let path = format!("vehicles[{i}]");
@@ -472,13 +465,8 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             }
         }
         if let Some(to) = &v.to {
-            if check_ref(&mut pr, format!("{path}.to"), to)
-                && !class_ok(lanes_of(to).unwrap(), v.class)
-            {
-                pr.error(
-                    format!("{path}.class"),
-                    format!("no lane of {} allows a {}", ref_name(to), v.class.name()),
-                );
+            if check_ref(&mut pr, format!("{path}.to"), to) {
+                check_class(&mut pr, format!("{path}.class"), to, v.class);
             }
         }
         if !(finite(v.pos) && (0.0..=1.0).contains(&v.pos)) {
@@ -489,22 +477,16 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
     }
     for (i, f) in s.pedestrian_flows.iter().enumerate() {
-        let path = format!("pedestrian_flows[{i}]");
-        if !(finite(f.per_hour) && f.per_hour >= 0.0 && f.per_hour <= 20000.0) {
-            pr.error(format!("{path}.per_hour"), "must be 0 to 20000");
-        }
-        let fe = f.end.unwrap_or(end);
-        if !(finite(f.start) && finite(fe) && f.start >= 0.0 && fe >= f.start) {
-            pr.error(
-                &path,
-                "start must be 0 or more and end must not be before start",
-            );
-        }
+        check_window(
+            &mut pr,
+            &format!("pedestrian_flows[{i}]"),
+            f.per_hour,
+            f.start,
+            f.end,
+        );
     }
     for (i, t) in s.pedestrian_trips.iter().enumerate() {
-        if !(finite(t.depart) && t.depart >= 0.0) {
-            pr.error(format!("pedestrian_trips[{i}].depart"), "must be 0 or more");
-        }
+        check_depart(&mut pr, &format!("pedestrian_trips[{i}]"), t.depart);
     }
 
     // Stops and lines (references only; route checks need the network).
@@ -781,23 +763,41 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             0,
         )
     };
+    // The two links of a flow or trip, if the router finds a path; else an error.
+    let routed = |pr: &mut Problems,
+                  sim: &Simulation,
+                  path: String,
+                  c: VehicleClass,
+                  from: &RoadRef,
+                  to: &RoadRef| {
+        let (a, b) = (links[from], links[to]);
+        if route(sim, c, a, b).is_some() {
+            return Some((a, b));
+        }
+        pr.error(
+            path,
+            format!(
+                "no route for a {} from {} to {}",
+                c.name(),
+                ref_name(from),
+                ref_name(to)
+            ),
+        );
+        None
+    };
     for (i, f) in s.flows.iter().enumerate() {
-        let (a, c) = (links[&f.from], links[&f.to]);
-        if route(&sim, f.class, a, c).is_none() {
-            pr.error(
-                format!("flows[{i}]"),
-                format!(
-                    "no route for a {} from {} to {}",
-                    f.class.name(),
-                    ref_name(&f.from),
-                    ref_name(&f.to)
-                ),
-            );
-        } else {
+        if let Some((a, b)) = routed(
+            &mut pr,
+            &sim,
+            format!("flows[{i}]"),
+            f.class,
+            &f.from,
+            &f.to,
+        ) {
             sim.add_flow(
                 f.class.to_core(),
                 a,
-                c,
+                b,
                 f.per_hour,
                 f.start,
                 f.end.unwrap_or(end),
@@ -811,19 +811,15 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
     }
     for (i, t) in s.trips.iter().enumerate() {
-        let (a, c) = (links[&t.from], links[&t.to]);
-        if route(&sim, t.class, a, c).is_none() {
-            pr.error(
-                format!("trips[{i}]"),
-                format!(
-                    "no route for a {} from {} to {}",
-                    t.class.name(),
-                    ref_name(&t.from),
-                    ref_name(&t.to)
-                ),
-            );
-        } else {
-            sim.add_trip(t.class.to_core(), a, c, t.depart);
+        if let Some((a, b)) = routed(
+            &mut pr,
+            &sim,
+            format!("trips[{i}]"),
+            t.class,
+            &t.from,
+            &t.to,
+        ) {
+            sim.add_trip(t.class.to_core(), a, b, t.depart);
         }
     }
 
@@ -984,33 +980,44 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
             .map(|x| x.0)
     };
-    let mut ped_flows = Vec::new();
-    let mut ped_trips = Vec::new();
-    let pairs = s
+    // Flows go to the simulation (after `snap`, which borrows it); single
+    // trips wait in `ped_trips`.
+    enum Walk<'a> {
+        Flow(&'a PedFlow),
+        Trip(&'a PedTrip),
+    }
+    let walks = s
         .pedestrian_flows
         .iter()
         .enumerate()
-        .map(|(i, f)| (format!("pedestrian_flows[{i}]"), f.from, f.to))
-        .chain(
-            s.pedestrian_trips
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (format!("pedestrian_trips[{i}]"), t.from, t.to)),
-        );
-    for (k, (path, from, to)) in pairs.enumerate() {
+        .map(|(i, f)| {
+            (
+                format!("pedestrian_flows[{i}]"),
+                f.from,
+                f.to,
+                Walk::Flow(f),
+            )
+        })
+        .chain(s.pedestrian_trips.iter().enumerate().map(|(i, t)| {
+            (
+                format!("pedestrian_trips[{i}]"),
+                t.from,
+                t.to,
+                Walk::Trip(t),
+            )
+        }));
+    let mut ped_flows = Vec::new();
+    let mut ped_trips = Vec::new();
+    for (path, from, to, walk) in walks {
         let a = snap(from);
         let c = snap(to);
-        if a.is_none() {
-            pr.error(
-                format!("{path}.from"),
-                format!("no sidewalk within {PED_SNAP} m"),
-            );
-        }
-        if c.is_none() {
-            pr.error(
-                format!("{path}.to"),
-                format!("no sidewalk within {PED_SNAP} m"),
-            );
+        for (end, w) in [("from", a), ("to", c)] {
+            if w.is_none() {
+                pr.error(
+                    format!("{path}.{end}"),
+                    format!("no sidewalk within {PED_SNAP} m"),
+                );
+            }
         }
         let (Some(a), Some(c)) = (a, c) else { continue };
         if a == c {
@@ -1021,19 +1028,13 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             pr.error(&path, "no walking path between the two points (to reach the other side of a road, pedestrians need crossings at a junction)");
             continue;
         }
-        if k < s.pedestrian_flows.len() {
-            let f = &s.pedestrian_flows[k];
-            ped_flows.push((a, c, f.per_hour, f.start, f.end.unwrap_or(end)));
-        } else {
-            ped_trips.push((
-                s.pedestrian_trips[k - s.pedestrian_flows.len()].depart,
-                a,
-                c,
-            ));
+        match walk {
+            Walk::Flow(f) => ped_flows.push((a, c, f)),
+            Walk::Trip(t) => ped_trips.push((t.depart, a, c)),
         }
     }
-    for (a, c, rate, t0, t1) in ped_flows {
-        sim.add_ped_flow(a, c, rate, t0, t1);
+    for (a, c, f) in ped_flows {
+        sim.add_ped_flow(a, c, f.per_hour, f.start, f.end.unwrap_or(end));
     }
     ped_trips.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
 
