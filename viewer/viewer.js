@@ -575,10 +575,10 @@
     tip.style.top = Math.max(4, y - tip.offsetHeight - 10) + "px";
   }
 
-  function pick(px, py) {
+  function pick(px, py, tolPx = 6) {
     if (!rec) return null;
     const [wx, wy] = toWorld(px, py);
-    const tol = 6 / cam.scale;
+    const tol = tolPx / cam.scale;
     let best = null, bestD = Infinity;
     for (const a of agentsAt(cur)) {
       if (((a.flags | 0) & FLAG.UNDERGROUND) && !$("optUnder").checked) continue;
@@ -685,33 +685,75 @@
     draw();
   }, { passive: false });
 
+  // Pointer input. One pointer: drag to pan, tap/click to follow an agent.
+  // Two pointers (touch): pinch to zoom about the midpoint, and pan.
   let drag = null;
+  const pointers = new Map(); // pointerId -> {x, y} in canvas pixels
+  let pinch = null;
+  function localXY(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+  function startPinch() {
+    const [a, b] = [...pointers.values()];
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    pinch = { dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), scale: cam.scale, world: toWorld(mid.x, mid.y) };
+    follow = null;
+  }
   canvas.addEventListener("pointerdown", (e) => {
+    pointers.set(e.pointerId, localXY(e));
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer */ }
+    if (pointers.size === 2) { drag = null; startPinch(); return; }
+    if (pointers.size > 2) return;
     drag = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y, moved: false };
-    canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener("pointermove", (e) => {
-    const r = canvas.getBoundingClientRect();
+    if (pointers.has(e.pointerId)) pointers.set(e.pointerId, localXY(e));
+    if (pinch && pointers.size >= 2) {
+      const [a, b] = [...pointers.values()];
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+      cam.scale = Math.max(0.02, Math.min(400, pinch.scale * (d / pinch.dist)));
+      // Keep the world point that was under the start midpoint under the
+      // current midpoint (zoom and pan together).
+      const w = toWorld(mid.x, mid.y);
+      cam.x += pinch.world[0] - w[0];
+      cam.y += pinch.world[1] - w[1];
+      draw();
+      return;
+    }
     if (drag) {
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) { drag.moved = true; canvas.classList.add("dragging"); follow = null; }
       if (drag.moved) { cam.x = drag.cx - dx / cam.scale; cam.y = drag.cy + dy / cam.scale; draw(); }
       return;
     }
-    hover = pick(e.clientX - r.left, e.clientY - r.top);
+    if (e.pointerType === "touch") return;
+    const p = localXY(e);
+    hover = pick(p.x, p.y);
     if (!hover) $("tip").style.display = "none";
     if (!playing) draw();
   });
-  canvas.addEventListener("pointerup", (e) => {
-    const r = canvas.getBoundingClientRect();
-    if (drag && !drag.moved) {
-      const a = pick(e.clientX - r.left, e.clientY - r.top);
+  function endPointer(e) {
+    pointers.delete(e.pointerId);
+    if (pinch) {
+      // After a pinch, do not treat the last finger as a tap or drag.
+      if (pointers.size < 2) pinch = null;
+      drag = null;
+      canvas.classList.remove("dragging");
+      return;
+    }
+    if (e.type === "pointerup" && drag && !drag.moved) {
+      const p = localXY(e);
+      const a = pick(p.x, p.y, e.pointerType === "touch" ? 16 : 6);
       follow = a ? a.id : null;
       draw();
     }
     drag = null;
     canvas.classList.remove("dragging");
-  });
+  }
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", endPointer);
   canvas.addEventListener("pointerleave", () => { hover = null; $("tip").style.display = "none"; });
 
   window.addEventListener("keydown", (e) => {
@@ -750,5 +792,6 @@
     seek(t) { cur = t; draw(); },
     lookAt(x, y, scale) { follow = null; cam.x = x; cam.y = y; if (scale) cam.scale = scale; draw(); },
     get time() { return cur; },
+    debugCam() { return { x: cam.x, y: cam.y, scale: cam.scale, follow }; },
   };
 })();
