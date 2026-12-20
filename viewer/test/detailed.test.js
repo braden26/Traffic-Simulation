@@ -265,6 +265,34 @@ check("level crossing: one gate per approach, stop line at least 15 ft from the 
   for (const sg of sp.extraSigns) assert.ok(Math.abs(sg.position[0] - 90) > 3.3 + 0.3, "crossbuck off the road");
   eq(sp.panels.length, 8); // 2 tracks x (2 lanes + 2 sidewalks)
 });
+check("a road that crosses two railways gets a full crossing at each", () => {
+  const n2 = JSON.parse(JSON.stringify(snet));
+  const y2 = -120;
+  n2.lanes.push({ id: 9999, kind: "rail", width: 3.0, points: [[-150, y2], [150, y2]], elevation: [0, 0] });
+  const p2 = D.prepare(n2);
+  eq(p2.xings.length, 4);
+  eq(p2.extraSigns.length, 4);
+  const bars = p2.stops.filter((s2) => Math.abs((s2.a[0] + s2.b[0]) / 2 - 90) < 3);
+  eq(bars.length, 4);
+  // Every gate and stop bar is before the tracks it guards and after the
+  // crossing before it (no treatment between two parallel tracks).
+  const tracks = [ST.yR - 2, ST.yR + 2, y2];
+  for (const b of bars) {
+    const y = (b.a[1] + b.b[1]) / 2;
+    assert.ok(tracks.every((r) => Math.abs(r - y) >= 15 * 0.3048 + 0.75 - 1e-6), "stop bar at y " + y.toFixed(1));
+    assert.ok(!(y > ST.yR - 2 && y < ST.yR + 2), "stop bar between the parallel tracks");
+  }
+  // RXR marks (15.24 m long) lie on straight N-S lanes: none may cross a track.
+  let nRxr = 0;
+  for (const x of p2.xings) for (const z of x.rxr) {
+    const P = z.lane.points, dir = Math.sign(P[1][1] - P[0][1]);
+    const y0 = P[0][1] + dir * (z.s - 15.24), y1 = P[0][1] + dir * z.s;
+    const lo = Math.min(y0, y1), hi = Math.max(y0, y1);
+    assert.ok(z.s - 15.24 > 0 && tracks.every((r) => r < lo - 2 || r > hi + 2), "RXR " + lo.toFixed(1) + ".." + hi.toFixed(1));
+    nRxr++;
+  }
+  assert.ok(nRxr >= 2, "RXR count " + nRxr);
+});
 check("station platform beside the track, clear of the ballast", () => {
   eq(sp.platforms.length, 1);
   const pf = sp.platforms[0];

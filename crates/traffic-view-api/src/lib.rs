@@ -106,16 +106,26 @@ pub struct LaneView {
     pub elevation: Option<Vec<f64>>,
 }
 
+/// Elevation of a [`LaneKind::Rail`] lane that has no (valid) `elevation`:
+/// old recordings had subway lines only. Viewers use the same value.
+pub const LEGACY_RAIL_ELEVATION: f64 = -12.0;
+
 impl LaneView {
     /// Elevation at distance `s` along the centre line (linear between
-    /// points; clamped at the ends). 0 when the lane has no elevation.
+    /// points; clamped at the ends). When `elevation` is absent or its
+    /// length is not the length of `points`: [`LEGACY_RAIL_ELEVATION`] for a
+    /// rail lane, else 0.
     pub fn elevation_at(&self, s: f64) -> f64 {
         let Some(z) = self
             .elevation
             .as_ref()
             .filter(|z| z.len() == self.points.len() && !z.is_empty())
         else {
-            return 0.0;
+            return if self.kind == LaneKind::Rail {
+                LEGACY_RAIL_ELEVATION
+            } else {
+                0.0
+            };
         };
         let mut acc = 0.0;
         for i in 1..self.points.len() {
@@ -476,6 +486,10 @@ pub enum Record {
 /// By default, frames are rounded with [`round_frame`] before they are
 /// written (1 mm, 0.0001 rad), which makes recordings about 3 times smaller.
 /// Call [`RecordingWriter::exact`] to write full `f64` precision.
+///
+/// The writer refuses (with [`io::ErrorKind::InvalidInput`]) values that a
+/// JSON reader cannot get back: non-finite numbers (JSON has no NaN or
+/// infinity) and agent ids above [`MAX_SAFE_ID`].
 pub struct RecordingWriter<W: Write> {
     out: W,
     last_t: f64,
@@ -483,8 +497,62 @@ pub struct RecordingWriter<W: Write> {
     scratch: FrameView,
 }
 
+/// Largest id that a JavaScript viewer reads exactly (2^53 - 1).
+pub const MAX_SAFE_ID: u64 = (1 << 53) - 1;
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn check_network(n: &NetworkView) -> io::Result<()> {
+    for l in &n.lanes {
+        let finite = l
+            .points
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite())
+            && l.elevation.iter().flatten().all(|z| z.is_finite())
+            && l.width.is_finite()
+            && l.speed_limit.is_none_or(f64::is_finite);
+        if !finite {
+            return Err(invalid(format!("lane {} has a non-finite number", l.id)));
+        }
+    }
+    for b in &n.buildings {
+        if !(b.height.is_finite()
+            && b.footprint
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite()))
+        {
+            return Err(invalid(format!(
+                "building {} has a non-finite number",
+                b.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_agent(a: &AgentView) -> io::Result<()> {
+    if a.id > MAX_SAFE_ID {
+        return Err(invalid(format!("agent id {} is above {MAX_SAFE_ID}", a.id)));
+    }
+    let opt = |v: Option<f64>| v.is_none_or(f64::is_finite);
+    let finite = [a.x, a.y, a.heading, a.length, a.width, a.speed]
+        .iter()
+        .all(|v| v.is_finite())
+        && opt(a.s)
+        && opt(a.offset)
+        && opt(a.accel)
+        && opt(a.z);
+    if !finite {
+        return Err(invalid(format!("agent {} has a non-finite number", a.id)));
+    }
+    Ok(())
+}
+
 impl<W: Write> RecordingWriter<W> {
     pub fn new(mut out: W, network: &NetworkView) -> io::Result<Self> {
+        check_network(network)?;
         write_record(&mut out, &Record::Network(network.clone()))?;
         Ok(Self {
             out,
@@ -502,11 +570,17 @@ impl<W: Write> RecordingWriter<W> {
 
     /// Write one frame. Frames must be in non-decreasing time order.
     pub fn write_frame(&mut self, frame: &FrameView) -> io::Result<()> {
-        if frame.t.is_nan() || frame.t < self.last_t {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("frame time {} is before previous {}", frame.t, self.last_t),
-            ));
+        if !frame.t.is_finite() {
+            return Err(invalid(format!("frame time {} is not finite", frame.t)));
+        }
+        if frame.t < self.last_t {
+            return Err(invalid(format!(
+                "frame time {} is before previous {}",
+                frame.t, self.last_t
+            )));
+        }
+        for a in &frame.agents {
+            check_agent(a)?;
         }
         self.last_t = frame.t;
         let mut f = std::mem::take(&mut self.scratch);
@@ -942,6 +1016,72 @@ mod tests {
         // A wrong length is ignored, not a panic.
         l.elevation = Some(vec![1.0]);
         assert_eq!(l.elevation_at(10.0), 0.0);
+        // Rail without elevation is underground, as in the viewer.
+        l.kind = LaneKind::Rail;
+        assert_eq!(l.elevation_at(10.0), LEGACY_RAIL_ELEVATION);
+        l.elevation = None;
+        assert_eq!(l.elevation_at(10.0), LEGACY_RAIL_ELEVATION);
+        l.elevation = Some(vec![5.0, 5.0, 5.0]);
+        assert_eq!(l.elevation_at(10.0), 5.0);
+    }
+
+    #[test]
+    fn writer_refuses_values_json_cannot_hold() {
+        let agent = |id: u64| AgentView {
+            id,
+            kind: AgentKind::Car,
+            x: 0.0,
+            y: 0.0,
+            heading: 0.0,
+            length: 4.5,
+            width: 1.8,
+            speed: 0.0,
+            flags: 0,
+            lane: None,
+            s: None,
+            offset: None,
+            load: None,
+            capacity: None,
+            accel: None,
+            z: None,
+        };
+        let frame = |t: f64, a: AgentView| FrameView {
+            t,
+            agents: vec![a],
+            ..FrameView::default()
+        };
+        let mut w = RecordingWriter::new(Vec::new(), &NetworkView::default()).unwrap();
+        for bad in [f64::INFINITY, f64::NAN] {
+            let e = w.write_frame(&frame(bad, agent(1))).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        }
+        let mut a = agent(1);
+        a.z = Some(f64::NAN);
+        assert_eq!(
+            w.write_frame(&frame(0.0, a)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut a = agent(1);
+        a.speed = f64::NEG_INFINITY;
+        assert!(w.write_frame(&frame(0.0, a)).is_err());
+        assert!(w.write_frame(&frame(0.0, agent(MAX_SAFE_ID + 1))).is_err());
+        w.write_frame(&frame(0.0, agent(MAX_SAFE_ID))).unwrap();
+        // A refused frame does not move the clock.
+        w.write_frame(&frame(0.0, agent(2))).unwrap();
+
+        let mut net = NetworkView::default();
+        net.lanes.push(LaneView {
+            id: 0,
+            kind: LaneKind::Road,
+            width: 3.0,
+            points: vec![[0.0, 0.0], [10.0, 0.0]],
+            crossing: None,
+            connector: false,
+            speed_limit: None,
+            turn: None,
+            elevation: Some(vec![0.0, f64::INFINITY]),
+        });
+        assert!(RecordingWriter::new(Vec::new(), &net).is_err());
     }
 
     #[test]
