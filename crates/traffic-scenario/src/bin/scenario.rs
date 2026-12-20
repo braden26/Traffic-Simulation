@@ -4,6 +4,7 @@
 //! scenario check <file.json>                 list problems (exit 1 on errors)
 //! scenario run <file.json> [out.jsonl]       record a run for viewer/ (stdout if no file)
 //! scenario summary <file.json>               run without a recording; print totals as JSON
+//! scenario examples-js <dir>                 write editor/examples.js from the files in <dir>
 //! ```
 
 use std::fs;
@@ -19,7 +20,9 @@ fn read(path: &str) -> Result<Scenario, String> {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: scenario check <file.json>\n       scenario run <file.json> [out.jsonl]\n       scenario summary <file.json>");
+    eprintln!(
+        "usage: scenario check <file.json>\n       scenario run <file.json> [out.jsonl]\n       scenario summary <file.json>\n       scenario examples-js <dir> > editor/examples.js"
+    );
     ExitCode::from(2)
 }
 
@@ -93,6 +96,7 @@ fn main() -> ExitCode {
         },
         "run" => run(path, args.get(2).map(|s| s.as_str()), true),
         "summary" => run(path, None, false),
+        "examples-js" => examples_js(std::path::Path::new(path)).map(|js| print!("{js}")),
         _ => return usage(),
     };
     match result {
@@ -101,5 +105,45 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The editor's example list: every `*.json` scenario in `dir`, sorted by file
+/// name, as a script that sets `window.TRAFFIC_EXAMPLES`.
+fn examples_js(dir: &std::path::Path) -> Result<String, String> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    let mut items = Vec::new();
+    for p in files {
+        let s = read(&p.display().to_string())?;
+        let file = p.file_name().unwrap().to_string_lossy().into_owned();
+        let name = if s.name.is_empty() {
+            file.clone()
+        } else {
+            s.name.clone()
+        };
+        items.push(serde_json::json!({ "file": file, "name": name, "scenario": s }));
+    }
+    Ok(format!(
+        "// Generated from scenarios/*.json. Do not edit; run:\n// cargo run -p traffic-scenario --bin scenario -- examples-js scenarios > editor/examples.js\nwindow.TRAFFIC_EXAMPLES = {};\n",
+        serde_json::to_string(&items).unwrap()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn editor_examples_are_up_to_date() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let want = super::examples_js(&root.join("scenarios")).unwrap();
+        let have = std::fs::read_to_string(root.join("editor/examples.js")).unwrap_or_default();
+        assert!(
+            want == have,
+            "editor/examples.js is out of date: run cargo run -p traffic-scenario --bin scenario -- examples-js scenarios > editor/examples.js"
+        );
     }
 }

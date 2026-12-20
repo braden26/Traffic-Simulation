@@ -1,0 +1,1053 @@
+{
+ "format": "traffic-scenario",
+ "version": 1,
+ "name": "Small town with a tram street",
+ "seed": 2026,
+ "duration": 300,
+ "warm_up": 120,
+ "frame_interval": 0.5,
+ "nodes": [
+  {
+   "id": "j00",
+   "x": 0,
+   "y": 0,
+   "control": "signal",
+   "crossings": "signal",
+   "signal": {
+    "mode": "actuated",
+    "passage_time": 3.0
+   }
+  },
+  {
+   "id": "j01",
+   "x": 0,
+   "y": 150,
+   "control": "all_way_stop",
+   "crossings": "zebra"
+  },
+  {
+   "id": "j10",
+   "x": 150,
+   "y": 0,
+   "control": "signal",
+   "crossings": "signal",
+   "signal": {
+    "mode": "actuated",
+    "passage_time": 3.0
+   }
+  },
+  {
+   "id": "j11",
+   "x": 150,
+   "y": 150,
+   "control": "all_way_stop",
+   "crossings": "zebra"
+  },
+  {
+   "id": "j20",
+   "x": 300,
+   "y": 0,
+   "control": "signal",
+   "crossings": "signal",
+   "signal": {
+    "mode": "actuated",
+    "passage_time": 3.0
+   }
+  },
+  {
+   "id": "j21",
+   "x": 300,
+   "y": 150,
+   "control": "all_way_stop",
+   "crossings": "zebra"
+  },
+  {
+   "id": "b_mw",
+   "x": -110,
+   "y": 0,
+   "control": "priority",
+   "crossings": "none"
+  },
+  {
+   "id": "b_me",
+   "x": 410,
+   "y": 0,
+   "control": "priority",
+   "crossings": "none"
+  },
+  {
+   "id": "b_rw",
+   "x": -110,
+   "y": 150,
+   "control": "priority",
+   "crossings": "none"
+  },
+  {
+   "id": "b_re",
+   "x": 410,
+   "y": 150,
+   "control": "priority",
+   "crossings": "none"
+  },
+  {
+   "id": "b_ts",
+   "x": 150,
+   "y": -110,
+   "control": "priority",
+   "crossings": "none"
+  },
+  {
+   "id": "b_tn",
+   "x": 150,
+   "y": 260,
+   "control": "priority",
+   "crossings": "none"
+  },
+  {
+   "id": "b_ws",
+   "x": 0,
+   "y": -110,
+   "control": "priority",
+   "crossings": "none"
+  },
+  {
+   "id": "b_es",
+   "x": 300,
+   "y": -110,
+   "control": "priority",
+   "crossings": "none"
+  }
+ ],
+ "roads": [
+  {
+   "id": "main1",
+   "from": "j00",
+   "to": "j10",
+   "forward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "backward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "priority": 1,
+   "sidewalk": 3.0
+  },
+  {
+   "id": "main2",
+   "from": "j10",
+   "to": "j20",
+   "forward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "backward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "priority": 1,
+   "sidewalk": 3.0
+  },
+  {
+   "id": "res1",
+   "from": "j01",
+   "to": "j11",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "res2",
+   "from": "j11",
+   "to": "j21",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "west",
+   "from": "j00",
+   "to": "j01",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "tram_mid",
+   "from": "j10",
+   "to": "j11",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    },
+    {
+     "type": "tram",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    },
+    {
+     "type": "tram",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "east",
+   "from": "j20",
+   "to": "j21",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "e_mw",
+   "from": "b_mw",
+   "to": "j00",
+   "forward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "backward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "priority": 1,
+   "sidewalk": 3.0
+  },
+  {
+   "id": "e_me",
+   "from": "b_me",
+   "to": "j20",
+   "forward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "backward": [
+    {
+     "type": "road"
+    },
+    {
+     "type": "motor"
+    }
+   ],
+   "priority": 1,
+   "sidewalk": 3.0
+  },
+  {
+   "id": "e_rw",
+   "from": "b_rw",
+   "to": "j01",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "e_re",
+   "from": "b_re",
+   "to": "j21",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "e_ts",
+   "from": "b_ts",
+   "to": "j10",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    },
+    {
+     "type": "tram",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    },
+    {
+     "type": "tram",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "e_tn",
+   "from": "b_tn",
+   "to": "j11",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    },
+    {
+     "type": "tram",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    },
+    {
+     "type": "tram",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "e_ws",
+   "from": "b_ws",
+   "to": "j00",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  },
+  {
+   "id": "e_es",
+   "from": "b_es",
+   "to": "j20",
+   "forward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "backward": [
+    {
+     "type": "road",
+     "speed_kmh": 40
+    }
+   ],
+   "priority": 0,
+   "sidewalk": 2.5
+  }
+ ],
+ "flows": [
+  {
+   "class": "car",
+   "from": {
+    "road": "e_mw",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_rw",
+    "dir": "backward"
+   },
+   "per_hour": 116.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_mw",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_ts",
+    "dir": "backward"
+   },
+   "per_hour": 116.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_mw",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_ws",
+    "dir": "backward"
+   },
+   "per_hour": 116.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_me",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_re",
+    "dir": "backward"
+   },
+   "per_hour": 116.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_me",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_tn",
+    "dir": "backward"
+   },
+   "per_hour": 116.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_me",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_es",
+    "dir": "backward"
+   },
+   "per_hour": 116.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_rw",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_ts",
+    "dir": "backward"
+   },
+   "per_hour": 26.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_rw",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_ws",
+    "dir": "backward"
+   },
+   "per_hour": 26.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_rw",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_mw",
+    "dir": "backward"
+   },
+   "per_hour": 26.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_re",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_tn",
+    "dir": "backward"
+   },
+   "per_hour": 26.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_re",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_es",
+    "dir": "backward"
+   },
+   "per_hour": 26.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_re",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_me",
+    "dir": "backward"
+   },
+   "per_hour": 26.7
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_ts",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_ws",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_ts",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_mw",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_ts",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_rw",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_tn",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_es",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_tn",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_me",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_tn",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_re",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_ws",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_mw",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_ws",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_rw",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_ws",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_ts",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_es",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_me",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_es",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_re",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "car",
+   "from": {
+    "road": "e_es",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_tn",
+    "dir": "backward"
+   },
+   "per_hour": 20.0
+  },
+  {
+   "class": "bicycle",
+   "from": {
+    "road": "e_rw",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_re",
+    "dir": "backward"
+   },
+   "per_hour": 60
+  },
+  {
+   "class": "bicycle",
+   "from": {
+    "road": "e_re",
+    "dir": "forward"
+   },
+   "to": {
+    "road": "e_rw",
+    "dir": "backward"
+   },
+   "per_hour": 60
+  }
+ ],
+ "vehicles": [
+  {
+   "class": "car",
+   "at": {
+    "road": "res1",
+    "dir": "forward"
+   },
+   "lane": 0,
+   "pos": 0.5,
+   "speed_kmh": 20,
+   "to": {
+    "road": "e_re",
+    "dir": "backward"
+   }
+  },
+  {
+   "class": "car",
+   "at": {
+    "road": "main2",
+    "dir": "backward"
+   },
+   "lane": 1,
+   "pos": 0.4,
+   "speed_kmh": 40
+  }
+ ],
+ "pedestrian_flows": [
+  {
+   "from": [
+    -110,
+    8
+   ],
+   "to": [
+    410,
+    142
+   ],
+   "per_hour": 60
+  },
+  {
+   "from": [
+    158,
+    -110
+   ],
+   "to": [
+    142,
+    260
+   ],
+   "per_hour": 90
+  },
+  {
+   "from": [
+    410,
+    -8
+   ],
+   "to": [
+    -110,
+    158
+   ],
+   "per_hour": 60
+  },
+  {
+   "from": [
+    -8,
+    -110
+   ],
+   "to": [
+    308,
+    -110
+   ],
+   "per_hour": 40
+  }
+ ],
+ "stops": [
+  {
+   "id": "t_n",
+   "name": "Tram Square (N)",
+   "at": {
+    "road": "tram_mid",
+    "dir": "forward"
+   },
+   "lane": 1,
+   "pos": 0.65
+  },
+  {
+   "id": "t_n2",
+   "name": "North End (N)",
+   "at": {
+    "road": "e_tn",
+    "dir": "backward"
+   },
+   "lane": 1,
+   "pos": 0.6
+  },
+  {
+   "id": "t_s",
+   "name": "Tram Square (S)",
+   "at": {
+    "road": "tram_mid",
+    "dir": "backward"
+   },
+   "lane": 1,
+   "pos": 0.65
+  },
+  {
+   "id": "t_s2",
+   "name": "South End (S)",
+   "at": {
+    "road": "e_ts",
+    "dir": "backward"
+   },
+   "lane": 1,
+   "pos": 0.6
+  },
+  {
+   "id": "b_e1",
+   "name": "Market (E)",
+   "at": {
+    "road": "main1",
+    "dir": "forward"
+   },
+   "lane": 0,
+   "pos": 0.6
+  },
+  {
+   "id": "b_e2",
+   "name": "Park (E)",
+   "at": {
+    "road": "main2",
+    "dir": "forward"
+   },
+   "lane": 0,
+   "pos": 0.6
+  },
+  {
+   "id": "b_w1",
+   "name": "Park (W)",
+   "at": {
+    "road": "main2",
+    "dir": "backward"
+   },
+   "lane": 0,
+   "pos": 0.6
+  },
+  {
+   "id": "b_w2",
+   "name": "Market (W)",
+   "at": {
+    "road": "main1",
+    "dir": "backward"
+   },
+   "lane": 0,
+   "pos": 0.6
+  }
+ ],
+ "lines": [
+  {
+   "name": "T1 north",
+   "class": "tram",
+   "route": [
+    {
+     "road": "e_ts",
+     "dir": "forward"
+    },
+    {
+     "road": "tram_mid",
+     "dir": "forward"
+    },
+    {
+     "road": "e_tn",
+     "dir": "backward"
+    }
+   ],
+   "stops": [
+    "t_n",
+    "t_n2"
+   ],
+   "headway": 240,
+   "first_departure": 10,
+   "demand_per_hour": 300
+  },
+  {
+   "name": "T1 south",
+   "class": "tram",
+   "route": [
+    {
+     "road": "e_tn",
+     "dir": "forward"
+    },
+    {
+     "road": "tram_mid",
+     "dir": "backward"
+    },
+    {
+     "road": "e_ts",
+     "dir": "backward"
+    }
+   ],
+   "stops": [
+    "t_s",
+    "t_s2"
+   ],
+   "headway": 240,
+   "first_departure": 130,
+   "demand_per_hour": 300
+  },
+  {
+   "name": "10 east",
+   "class": "bus",
+   "route": [
+    {
+     "road": "e_mw",
+     "dir": "forward"
+    },
+    {
+     "road": "main1",
+     "dir": "forward"
+    },
+    {
+     "road": "main2",
+     "dir": "forward"
+    },
+    {
+     "road": "e_me",
+     "dir": "backward"
+    }
+   ],
+   "stops": [
+    "b_e1",
+    "b_e2"
+   ],
+   "headway": 180,
+   "first_departure": 5,
+   "demand_per_hour": 200
+  },
+  {
+   "name": "10 west",
+   "class": "bus",
+   "route": [
+    {
+     "road": "e_me",
+     "dir": "forward"
+    },
+    {
+     "road": "main2",
+     "dir": "backward"
+    },
+    {
+     "road": "main1",
+     "dir": "backward"
+    },
+    {
+     "road": "e_mw",
+     "dir": "backward"
+    }
+   ],
+   "stops": [
+    "b_w1",
+    "b_w2"
+   ],
+   "headway": 180,
+   "first_departure": 95,
+   "demand_per_hour": 200
+  }
+ ],
+ "rail_lines": [
+  {
+   "name": "M1",
+   "points": [
+    [
+     -110,
+     -30
+    ],
+    [
+     410,
+     -30
+    ]
+   ],
+   "speed_kmh": 60,
+   "stations": [
+    {
+     "name": "Market",
+     "pos": 0.35
+    },
+    {
+     "name": "Park",
+     "pos": 0.7
+    }
+   ],
+   "trains": 2
+  }
+ ]
+}
