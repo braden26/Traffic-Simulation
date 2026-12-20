@@ -41,14 +41,18 @@ markings, stop lines, zebra and signalised crossings, signal heads with lit
 lamps, and shaped vehicles (cars in mixed paint colours with glass, head and
 tail lights that brighten when braking; trucks with cab and box; buses with
 roof units and doors that show when open; trams and trains in car sections;
-cyclists and e-scooter riders; walking pedestrians). Below about 2 pixels per
-metre, agents use the simple debug shapes so a whole city stays readable.
+cyclists and e-scooter riders; walking pedestrians). Below about 1.2 pixels
+per metre, agents use the simple debug shapes so a whole city stays readable.
 **Markings** selects a white or a yellow (North America) centre line.
 
 Lane markings and stop lines are derived from lane geometry (see the top of
 `detailed.js`); the recording has no marking or sign data.
 
 **Debug** is the plain style: flat colours by lane and agent kind.
+
+Pages that embed `viewer.js` may leave out any control; missing controls use
+their default values. Load `detailed.js` before `viewer.js` to get the
+detailed style; without it the viewer uses the debug style.
 
 `detailed.js` only draws. It reads the same recording and has no effect on
 the checks.
