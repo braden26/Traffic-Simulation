@@ -244,7 +244,7 @@ impl Simulation {
         }
         // Spatial hash grid.
         let cell = pp.neighbour_radius.max(1.0);
-        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        let mut grid: crate::rng::FastMap<(i64, i64), Vec<usize>> = crate::rng::FastMap::default();
         for p in &self.peds {
             if p.alive {
                 let key = ((p.pos.x / cell).floor() as i64, (p.pos.y / cell).floor() as i64);

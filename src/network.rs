@@ -461,21 +461,33 @@ pub fn acute_end_setback(cos: f64, h_self: f64, h_other: f64) -> f64 {
     h_other / sin + h_self * cos / sin + ACUTE_END_MARGIN
 }
 
-/// Smallest distance from `p` to the body (length `len`, width `width`) of a
-/// vehicle that drives along `path` (see `body_distance`). Negative if `p` is
-/// inside the body at some point.
-fn swept_body_distance(path: &Polyline, p: Vec2, len: f64, width: f64) -> f64 {
-    let total = path.length();
-    let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
-    (0..=steps).map(|k| body_distance(path, (total + len) * k as f64 / steps as f64, len, width, p)).fold(f64::INFINITY, f64::min)
+/// Design vehicle for swept-path clearance (the longest truck or bus), with
+/// its body poses along every connector that it may use, computed once per
+/// network build (the corner and crossing checks query them many times).
+struct Design {
+    len: f64,
+    width: f64,
+    /// Per lane: body poses (centre, unit axis) at the sample positions of
+    /// `swept_poses`; empty for lanes that the design vehicle does not use.
+    poses: Vec<Vec<(Vec2, Vec2)>>,
 }
 
-/// Distance from `p` to the body of a vehicle (length `len`, width `width`)
-/// whose front is at `s` on `path` (extended straight at both ends): the body
-/// lies along the chord from the path point a length behind the front to the
-/// front (as drawn, see snapshot::vehicle_pose). Negative if `p` is inside.
-fn body_distance(path: &Polyline, s: f64, len: f64, width: f64, p: Vec2) -> f64 {
+impl Design {
+    /// Smallest distance from `p` to the swept body on lane `lane` (see
+    /// `swept_poses`). Negative if `p` is inside the body at some point.
+    fn swept_distance(&self, lane: LaneId, p: Vec2) -> f64 {
+        self.poses[lane].iter().map(|&(mid, axis)| pose_distance(mid, axis, self.len, self.width, p)).fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// Body poses (centre, unit axis) of a vehicle of length `len` that drives
+/// along `path`, front every 0.5 m or less from the start of the path to a
+/// length past its end. The body lies along the chord from the path point a
+/// length behind the front to the front (as drawn, see
+/// snapshot::vehicle_pose); the path is extended straight at both ends.
+fn swept_poses(path: &Polyline, len: f64) -> Vec<(Vec2, Vec2)> {
     let total = path.length();
+    let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
     let at = |s: f64| -> Vec2 {
         if s < 0.0 {
             path.point_at(0.0) + path.start_dir() * s
@@ -485,9 +497,18 @@ fn body_distance(path: &Polyline, s: f64, len: f64, width: f64, p: Vec2) -> f64 
             path.point_at(s)
         }
     };
-    let (front, rear) = (at(s), at(s - len));
-    let mid = (front + rear) * 0.5;
-    let axis = (front - rear).normalized();
+    (0..=steps)
+        .map(|k| {
+            let s = (total + len) * k as f64 / steps as f64;
+            let (front, rear) = (at(s), at(s - len));
+            ((front + rear) * 0.5, (front - rear).normalized())
+        })
+        .collect()
+}
+
+/// Distance from `p` to a body of length `len` and width `width` with centre
+/// `mid` and unit axis `axis`. Negative if `p` is inside.
+fn pose_distance(mid: Vec2, axis: Vec2, len: f64, width: f64, p: Vec2) -> f64 {
     let q = p - mid;
     let (a, b) = (q.dot(axis).abs() - len / 2.0, q.dot(axis.perp_left()).abs() - width / 2.0);
     if a <= 0.0 && b <= 0.0 {
@@ -771,12 +792,24 @@ impl Network {
             (0..net.nodes.len()).map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c)).collect();
         // Design vehicle for corner clearance: the longest truck or bus.
         let (tp, bp) = (&params.truck, &params.bus);
-        let design = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
-        net.build_sidewalks_and_crossings(&road_ends, &trims, &crossing_ctl, b.crossing_width, design);
+        let (len, width) = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
+        let poses =
+            net.lanes
+                .iter()
+                .map(|l| {
+                    if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
+                        swept_poses(&l.geom, len)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+        let design = Design { len, width, poses };
+        net.build_sidewalks_and_crossings(&road_ends, &trims, &crossing_ctl, b.crossing_width, &design);
 
         // 6. Conflicts.
         for n in 0..net.nodes.len() {
-            net.compute_conflicts(n, design);
+            net.compute_conflicts(n, &design);
         }
         net.assign_gaps(params);
         Ok(net)
@@ -1037,7 +1070,7 @@ impl Network {
         trims: &[Vec<f64>],
         ctl: &[Option<CrossingControl>],
         cw: f64,
-        design: (f64, f64),
+        design: &Design,
     ) {
         // Distance from node centre of the crossing centre line / sidewalk end.
         let end_dist = |net: &Network, n: NodeId, k: usize| -> f64 {
@@ -1238,7 +1271,7 @@ impl Network {
     /// How far a walkway point with half width `half_w` must move to keep
     /// clear of the lanes of every connector at node `n` (0 if clear).
     /// Required clearance: lane half width + walkway half width + 0.2 m.
-    fn connector_clearance_deficit(&self, n: NodeId, p: Vec2, half_w: f64, design: (f64, f64)) -> f64 {
+    fn connector_clearance_deficit(&self, n: NodeId, p: Vec2, half_w: f64, design: &Design) -> f64 {
         let mut need: f64 = 0.0;
         for c in &self.nodes[n].connectors {
             let l = &self.lanes[*c];
@@ -1248,8 +1281,8 @@ impl Network {
             // swing out beyond the lane. Only a small push is taken here (a
             // large one would move the corner into the next road); the
             // crossing conflict zones cover the full swept body.
-            if l.allows(modes::TRUCK | modes::BUS) && design.0 > 0.0 {
-                let swept = half_w + 0.2 - swept_body_distance(&l.geom, p, design.0, design.1);
+            if l.allows(modes::TRUCK | modes::BUS) && design.len > 0.0 {
+                let swept = half_w + 0.2 - design.swept_distance(*c, p);
                 need = need.max(swept.min(MAX_SWEPT_CORNER_PUSH));
             }
         }
@@ -1297,7 +1330,7 @@ impl Network {
         c1 > c2
     }
 
-    fn compute_conflicts(&mut self, n: NodeId, design: (f64, f64)) {
+    fn compute_conflicts(&mut self, n: NodeId, design: &Design) {
         let conns = self.nodes[n].connectors.clone();
         let mut new: Vec<(PathRef, Conflict)> = Vec::new();
         let mut diverges: Vec<(LaneId, LaneId, f64)> = Vec::new();
@@ -1383,11 +1416,11 @@ impl Network {
                 if let Some((zl, mut zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
                     // A long heavy vehicle swings out beyond its lane on a
                     // turn: the zone on the crossing covers its swept body.
-                    if l.allows(modes::TRUCK | modes::BUS) && design.0 > 0.0 {
+                    if l.allows(modes::TRUCK | modes::BUS) && design.len > 0.0 {
                         let steps = (cr.length / 0.25).ceil().max(1.0) as usize;
                         for k in 0..=steps {
                             let t = cr.length * k as f64 / steps as f64;
-                            if swept_body_distance(&l.geom, cr.geom.point_at(t), design.0, design.1) < cr.width / 2.0 {
+                            if design.swept_distance(c, cr.geom.point_at(t)) < cr.width / 2.0 {
                                 zc = (zc.0.min(t), zc.1.max(t));
                             }
                         }

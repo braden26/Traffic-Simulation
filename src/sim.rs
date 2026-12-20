@@ -18,8 +18,8 @@
 //! lateral motion), `ped_sim.rs` (pedestrians, signal detection),
 //! `transit_sim.rs` (dwell) and `safety.rs` (counters).
 
-use crate::car_following::{acc as acc_model, ballistic, iidm_free, Idm};
-use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, Network, PathRef};
+use crate::car_following::{acc as acc_model, acc_with_free, ballistic, iidm_free, Idm};
+use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, ModeMask, Network, PathRef};
 use crate::params::Params;
 use crate::pedestrian::{Ped, PedId};
 use crate::rail::RailSystem;
@@ -147,6 +147,10 @@ pub struct Simulation {
     pub(crate) token: Vec<Option<VehicleId>>,
     pub rail: RailSystem,
     pub(crate) group_demand: Vec<GroupDemand>,
+    /// Per lane: the links that its outgoing connectors reach, each with the
+    /// union of the modes of those connectors. Derived from `net` in `new`;
+    /// the network topology does not change after that.
+    reach: Vec<Vec<(LinkId, ModeMask)>>,
 }
 
 /// Smallest gap behind a mandatory lane changer at which a follower holds
@@ -163,7 +167,24 @@ impl Simulation {
         let nlinks = net.links.len();
         let ncross = net.crossings.len();
         let nnodes = net.nodes.len();
+        let reach = net
+            .lanes
+            .iter()
+            .map(|l| {
+                let mut r: Vec<(LinkId, ModeMask)> = Vec::new();
+                for &c in &l.next {
+                    let cl = &net.lanes[c];
+                    let Some(to) = cl.to_lane.and_then(|t| net.lanes[t].link) else { continue };
+                    match r.iter_mut().find(|e| e.0 == to) {
+                        Some(e) => e.1 |= cl.modes,
+                        None => r.push((to, cl.modes)),
+                    }
+                }
+                r
+            })
+            .collect();
         Simulation {
+            reach,
             params,
             signals,
             time: 0.0,
@@ -668,10 +689,8 @@ impl Simulation {
             if k + 1 >= route.len() {
                 return true;
             }
-            l.next.iter().any(|&c| {
-                let cl = &self.net.lanes[c];
-                cl.allows(m) && self.net.lanes[cl.to_lane.unwrap()].link == Some(route[k + 1])
-            })
+            let target = route[k + 1];
+            self.reach[j].iter().any(|&(to, um)| to == target && um & m != 0)
         };
         let dedicated_micro = class.is_micro() && lanes.iter().any(|&j| good(j) && self.net.lanes[j].modes & modes::MOTOR == 0);
         let mut best = (i32::MAX, 0);
@@ -764,7 +783,10 @@ impl Simulation {
         let p: Idm = d.idm();
         let speed = v.v;
         let v0 = d.desired_speed(self.net.lanes[lane0].speed_limit);
-        let mut acc = iidm_free(&p, speed, v0).clamp(-p.b_max, p.a);
+        // Free-road term, the same for every constraint below.
+        let a_free = iidm_free(&p, speed, v0);
+        let acc_model = |p: &Idm, v: f64, v0: f64, gap: f64, vl: f64, al: f64| acc_with_free(p, v, v0, a_free, gap, vl, al);
+        let mut acc = a_free.clamp(-p.b_max, p.a);
         let mut leader_gap = f64::INFINITY;
         let look = (speed * 8.0 + speed * speed / (2.0 * p.b) + 40.0).min(400.0);
         let mut lane = lane0;
@@ -815,7 +837,12 @@ impl Simulation {
             }
             // Vehicle leader in this lane.
             if !found {
-                for o in self.occ[lane].iter().rev() {
+                // Entries are sorted by front position, descending. On an
+                // ordinary lane (no diverge copies) only those ahead of pos0
+                // can lead: skip the others at once.
+                let entries = &self.occ[lane];
+                let entries = if first && !l.is_connector() { &entries[..entries.partition_point(|o| o.pos > pos0)] } else { &entries[..] };
+                for o in entries.iter().rev() {
                     if o.veh == id {
                         continue;
                     }
@@ -941,11 +968,10 @@ impl Simulation {
         let PathRef::Lane(o) = c.other else { return false };
         let Some(mine) = self.vehicle_window(id, lane, c.my_begin, c.my_end, true) else { return false };
         let h = self.params.junction.conflict_headway;
-        let mut users: Vec<VehicleId> = self.occ[o].iter().filter(|x| x.main).map(|x| x.veh).collect();
-        if let Some(from) = self.net.lanes[o].from_lane {
-            users.extend(self.occ[from].iter().filter(|x| x.main && self.vehicles[x.veh].committed == Some(o)).map(|x| x.veh));
-        }
-        for u in users {
+        let on = self.occ[o].iter().filter(|x| x.main).map(|x| x.veh);
+        let from = self.net.lanes[o].from_lane.map_or(&[][..], |f| &self.occ[f][..]);
+        let approaching = from.iter().filter(|x| x.main && self.vehicles[x.veh].committed == Some(o)).map(|x| x.veh);
+        for u in on.chain(approaching) {
             if u == id {
                 continue;
             }

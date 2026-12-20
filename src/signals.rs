@@ -249,17 +249,18 @@ impl Controller {
     }
 
     pub fn write_aspects(&self, aspects: &mut [Aspect]) {
-        let mut all: Vec<GroupId> = self.phases.iter().flat_map(|p| p.groups.iter().copied()).collect();
-        all.sort_unstable();
-        all.dedup();
-        for &g in &all {
-            aspects[g] = Aspect::Red;
+        for p in &self.phases {
+            for &g in &p.groups {
+                aspects[g] = Aspect::Red;
+            }
         }
         let cur = &self.phases[self.current].groups;
-        let ending = if self.stage == Stage::Green { Vec::new() } else { self.ending_groups() };
+        let nxt = &self.phases[self.next].groups;
+        // A group is ending when it is not in the next phase (only outside green).
+        let ending = |g: &GroupId| self.stage != Stage::Green && !nxt.contains(g);
         for &g in cur {
             let ped = self.is_ped_group(g);
-            aspects[g] = if !ending.contains(&g) {
+            aspects[g] = if !ending(&g) {
                 Aspect::Green
             } else {
                 match (self.stage, ped) {

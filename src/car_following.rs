@@ -52,7 +52,14 @@ pub fn iidm_free(p: &Idm, v: f64, v0: f64) -> f64 {
 /// * `gap`: bumper-to-bumper gap to the leader (m); `f64::INFINITY` for free road.
 /// * `v_lead`: leader speed (m/s).
 pub fn iidm(p: &Idm, v: f64, v0: f64, gap: f64, v_lead: f64) -> f64 {
-    let a_free = iidm_free(p, v, v0);
+    iidm_with_free(p, v, v0, iidm_free(p, v, v0), gap, v_lead)
+}
+
+/// IIDM acceleration with the free-road term `a_free = iidm_free(p, v, v0)`
+/// given (the same for every leader and stop point of one vehicle in one
+/// step, so a caller with several constraints computes it once).
+#[inline]
+pub fn iidm_with_free(p: &Idm, v: f64, v0: f64, a_free: f64, gap: f64, v_lead: f64) -> f64 {
     if !gap.is_finite() {
         return a_free;
     }
@@ -100,7 +107,13 @@ pub fn cah(v: f64, v_lead: f64, a_lead: f64, gap: f64, a_max: f64) -> f64 {
 /// longitudinal model (pass 4 Section 5: "Use ACC blend on IIDM").
 /// The result is clamped to [-b_max, a].
 pub fn acc(p: &Idm, v: f64, v0: f64, gap: f64, v_lead: f64, a_lead: f64) -> f64 {
-    let a_iidm = iidm(p, v, v0, gap, v_lead);
+    acc_with_free(p, v, v0, iidm_free(p, v, v0), gap, v_lead, a_lead)
+}
+
+/// [`acc`] with the free-road term `a_free = iidm_free(p, v, v0)` given.
+#[inline]
+pub fn acc_with_free(p: &Idm, v: f64, v0: f64, a_free: f64, gap: f64, v_lead: f64, a_lead: f64) -> f64 {
+    let a_iidm = iidm_with_free(p, v, v0, a_free, gap, v_lead);
     if v <= 0.0 && gap.is_finite() && gap < p.s0 {
         return 0.0; // stopped-and-close rule wins (see `iidm`)
     }
