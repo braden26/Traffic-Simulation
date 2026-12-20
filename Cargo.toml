@@ -3,7 +3,7 @@ name = "traffic_sim"
 version = "0.1.0"
 edition = "2021"
 description = "Multimodal microscopic traffic simulation core for a city-builder game"
-license = "UNLICENSED"
+license = "MIT"
 publish = false
 
 [dependencies]

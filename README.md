@@ -19,3 +19,7 @@ cargo run --release --bin dump_params > data/params.json # after changing defaul
 ```
 
 Same seed, same result: all random decisions are keyed draws.
+
+## License
+
+MIT. See `LICENSE`.
