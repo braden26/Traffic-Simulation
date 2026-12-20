@@ -9,7 +9,7 @@ file, so a game engine can replace it later without changes to the core.
 | Part | Path | What it does |
 |---|---|---|
 | View data crate | `crates/traffic-view-api` | Plain Rust data types (`NetworkView`, `FrameView`, `AgentView`) that the core fills from its state. Writes and reads recordings. Has an overlap check (`find_overlaps`) that tests in the core can use. |
-| Viewer | `viewer/index.html`, `viewer/viewer.js` | Browser page. No build step, no dependencies, works from `file://`. |
+| Viewer | `viewer/index.html`, `viewer/viewer.js`, `viewer/detailed.js` | Browser page. No build step, no dependencies, works from `file://`. |
 | Test recording | `crates/traffic-view-api/examples/demo_recording.rs` | Writes a **synthetic** recording (one signalised crossroads, cars, trucks, buses, bikes, pedestrians, a tram and a subway train). Its motion rules are crude on purpose and are **not** the simulation model. |
 
 ## Use
@@ -32,6 +32,26 @@ frame, <kbd>F</kbd> fit, <kbd>C</kbd> colour by kind or speed, mouse wheel
 zoom, drag pan, click an agent to follow it, <kbd>Esc</kbd> stop following.
 On a touch screen, drag with one finger to pan, pinch to zoom, and tap an
 agent to follow it. Hover an agent to see its speed, lane, position along the lane, load and flags.
+
+## Styles
+
+**Detailed** (default) is a top-down city look: grass ground, sidewalks with
+kerbs, asphalt, red bus lanes, green bike lanes, embedded tram track, lane
+markings, stop lines, zebra and signalised crossings, signal heads with lit
+lamps, and shaped vehicles (cars in mixed paint colours with glass, head and
+tail lights that brighten when braking; trucks with cab and box; buses with
+roof units and doors that show when open; trams and trains in car sections;
+cyclists and e-scooter riders; walking pedestrians). Below about 2 pixels per
+metre, agents use the simple debug shapes so a whole city stays readable.
+**Markings** selects a white or a yellow (North America) centre line.
+
+Lane markings and stop lines are derived from lane geometry (see the top of
+`detailed.js`); the recording has no marking or sign data.
+
+**Debug** is the plain style: flat colours by lane and agent kind.
+
+`detailed.js` only draws. It reads the same recording and has no effect on
+the checks.
 
 ## What the view shows
 
