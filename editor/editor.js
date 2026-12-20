@@ -61,6 +61,7 @@
   const undoStack = [];
   const redoStack = [];
   let problems = [];
+  let problemsText = null; // the scenario (JSON) that `problems` are for
   let built = null; // view network from the core (optional)
   const opt = {
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
@@ -80,9 +81,44 @@
       stops: [], lines: [], rail_lines: [],
     };
   }
+  // Make a parsed file safe for the editor: fill the defaults of the format
+  // (also in nested objects), map class aliases, and throw an Error that
+  // names the field when the structure is wrong (the drawing code would
+  // fail on it). The core checks the values later.
+  const CLASS_ALIAS = { e_scooter: "escooter" };
   function normalise(s) {
-    const e = emptyScenario();
-    for (const k of Object.keys(e)) if (s[k] === undefined) s[k] = e[k];
+    const isObj = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
+    const fail = (path, msg) => { throw new Error(`${path} ${msg}`); };
+    const num = (v, path) => { if (typeof v !== "number" || !isFinite(v)) fail(path, "must be a number"); };
+    const pt = (v, path) => { if (!Array.isArray(v) || v.length !== 2) fail(path, "must be a point [x, y]"); num(v[0], path + "[0]"); num(v[1], path + "[1]"); };
+    const list = (o, k, path) => { if (o[k] === undefined || o[k] === null) o[k] = []; if (!Array.isArray(o[k])) fail(path + "." + k, "must be a list"); return o[k]; };
+    const str = (v, path) => { if (typeof v !== "string") fail(path, "must be text"); };
+    const ref = (r, path) => {
+      if (!isObj(r)) fail(path, "must be a road reference {road, dir}");
+      str(r.road, path + ".road");
+      if (r.dir !== undefined && r.dir !== "forward" && r.dir !== "backward") fail(path + ".dir", 'must be "forward" or "backward"');
+    };
+    const cls = (o) => { if (o.class && CLASS_ALIAS[o.class]) o.class = CLASS_ALIAS[o.class]; };
+    if (!isObj(s)) fail("the file", "must be a JSON object");
+    // The defaults of the file format (format.rs), not those of a new scenario.
+    const e = { ...emptyScenario(), name: "", warm_up: 0 };
+    for (const k of Object.keys(e)) if (s[k] === undefined) s[k] = Array.isArray(e[k]) ? [] : e[k];
+    const each = (k, fn) => list(s, k, "").forEach((o, i) => { const path = `${k}[${i}]`; if (!isObj(o)) fail(path, "must be an object"); fn(o, path); });
+    each("nodes", (n, p) => { str(n.id, p + ".id"); num(n.x, p + ".x"); num(n.y, p + ".y"); });
+    each("roads", (r, p) => {
+      str(r.id, p + ".id"); str(r.from, p + ".from"); str(r.to, p + ".to");
+      for (const side of ["forward", "backward"]) list(r, side, p).forEach((l, k) => { if (!isObj(l)) fail(`${p}.${side}[${k}]`, "must be a lane object"); });
+      if (r.shape !== undefined) list(r, "shape", p).forEach((q, k) => pt(q, `${p}.shape[${k}]`));
+    });
+    for (const k of ["flows", "trips"]) each(k, (f, p) => { cls(f); ref(f.from, p + ".from"); ref(f.to, p + ".to"); });
+    each("vehicles", (v, p) => { cls(v); ref(v.at, p + ".at"); if (v.to !== undefined && v.to !== null) ref(v.to, p + ".to"); else delete v.to; num(v.pos, p + ".pos"); });
+    for (const k of ["pedestrian_flows", "pedestrian_trips"]) each(k, (f, p) => { pt(f.from, p + ".from"); pt(f.to, p + ".to"); });
+    each("stops", (st, p) => { str(st.id, p + ".id"); ref(st.at, p + ".at"); num(st.pos, p + ".pos"); });
+    each("lines", (l, p) => { cls(l); list(l, "route", p).forEach((r, k) => ref(r, `${p}.route[${k}]`)); list(l, "stops", p).forEach((x, k) => str(x, `${p}.stops[${k}]`)); });
+    each("rail_lines", (r, p) => {
+      list(r, "points", p).forEach((q, k) => pt(q, `${p}.points[${k}]`));
+      list(r, "stations", p).forEach((st, k) => { if (!isObj(st)) fail(`${p}.stations[${k}]`, "must be an object"); num(st.pos, `${p}.stations[${k}].pos`); });
+    });
     return s;
   }
 
@@ -118,7 +154,10 @@
   let checkTimer = null;
   function changed() {
     geoGen++;
-    try { localStorage.setItem(STORE_KEY, snapshot()); } catch (e) { /* private mode */ }
+    const text = snapshot();
+    try { localStorage.setItem(STORE_KEY, text); } catch (e) { /* private mode */ }
+    // The problems shown are for an older scenario until the next check ends.
+    $("problems").classList.toggle("stale", problems.length > 0 && text !== problemsText);
     $("undoBtn").disabled = !undoStack.length;
     $("redoBtn").disabled = !redoStack.length;
     if (sel && !objectOf(sel)) sel = null;
@@ -260,9 +299,13 @@
     }
     return best;
   }
-  // Offset to the left by d (negative = right), mitred like the core.
+  // Offset to the left by d (negative = right), mitred like the core. Repeated
+  // points are dropped first, as the core does (a zero-length segment has no
+  // normal).
   function offsetPts(pts, d) {
     if (!d) return pts.slice();
+    pts = pts.filter((p, i) => i === 0 || dist(p, pts[i - 1]) > 1e-6);
+    if (pts.length < 2) return pts.slice();
     const n = pts.length, out = [];
     const sn = (i) => perpL(norm(sub(pts[i + 1], pts[i])));
     for (let i = 0; i < n; i++) {
@@ -355,16 +398,22 @@
     if (h) {
       if (opt.drawMode === "grid") {
         const rs = nearestRoadSnap(w, 1e6, h.i);
-        if (rs) return { split: h.i, p: rs.p };
+        if (rs) return { split: h.i, road: S.roads[h.i].id, p: rs.p };
       }
-      return { split: h.i, p: w };
+      return { split: h.i, road: h.road.id, p: w };
     }
     return { point: snapPt(w), p: snapPt(w) };
   }
   // Apply a road target: returns the node (existing, made by a split, or new).
+  // A split target names its road by id too, so it still works after another
+  // split moved the road in the list.
   function targetNode(t) {
     if (t.node) return t.node;
-    if (t.split != null) { const n = splitRoad(t.split, t.p); if (n) return n; }
+    if (t.split != null) {
+      const i = t.road && (!S.roads[t.split] || S.roads[t.split].id !== t.road) ? roadIndex(t.road) : t.split;
+      const n = i >= 0 ? splitRoad(i, t.p) : null;
+      if (n) return n;
+    }
     return addNode(t.p);
   }
   function fit() {
@@ -411,6 +460,7 @@
         const d = Math.abs(right - b.off) - b.w / 2;
         if (d < bd) { bd = d; band = b; }
       }
+      if (!band) return; // no lanes (the check reports it)
       const L = g.L;
       const f = L > 0 ? pr.s / L : 0;
       best = { score, i, road: r, ref: { road: r.id, dir: band.dir }, lane: band.k, pos: band.dir === "forward" ? f : 1 - f, s: pr.s, L };
@@ -507,14 +557,18 @@
     S.roads.push(r);
     return r;
   }
-  // Split road i at point p with a new node. Fixes every reference.
+  // Split road i at point p with a new node. Fixes every reference, and the
+  // selection. A point within SPLIT_CLEAR of a road end gives that end node
+  // (no split): a split there would make a road too short for its junctions.
+  const SPLIT_CLEAR = 6;
   function splitRoad(i, p) {
     const r = S.roads[i];
     const pts = roadPts(r);
     const pr = project(pts, p);
     const L = polyLen(pts);
     const t = pr.s / L;
-    if (pr.s < 6 || L - pr.s < 6) return null;
+    if (pr.s < SPLIT_CLEAR) return nodeById(r.from) || null;
+    if (L - pr.s < SPLIT_CLEAR) return nodeById(r.to) || null;
     const at = pointAt(pts, pr.s).p;
     const n = addNode(at);
     const shape = r.shape || [];
@@ -526,6 +580,7 @@
     if (!r.shape.length) delete r.shape;
     if (!b.shape.length) delete b.shape;
     S.roads.splice(i + 1, 0, b);
+    if (sel && sel.type === "road" && sel.i > i) sel = { type: "road", i: sel.i + 1 };
     const A = r.id, B = b.id;
     const startRef = (ref) => { if (ref.road !== A) return ref; return dirOf(ref) === "forward" ? { road: A, dir: "forward" } : { road: B, dir: "backward" }; };
     const endRef = (ref) => { if (ref.road !== A) return ref; return dirOf(ref) === "forward" ? { road: B, dir: "forward" } : { road: A, dir: "backward" }; };
@@ -538,7 +593,13 @@
       else { o.at = { road: A, dir: "backward" }; o.pos = round4((o.pos - (1 - t)) / t); }
     };
     for (const f of [...S.flows, ...S.trips]) { f.from = startRef(f.from); f.to = endRef(f.to); }
-    for (const v of S.vehicles) { posRef(v); if (v.to) v.to = endRef(v.to); }
+    for (const v of S.vehicles) {
+      // No destination means "the end of its own road": keep that end.
+      if (v.to) v.to = endRef(v.to);
+      else if (v.at.road === A) v.to = endRef(v.at);
+      posRef(v);
+      if (v.to && refEq(v.to, v.at)) delete v.to;
+    }
     for (const st of S.stops) posRef(st);
     for (const l of S.lines) {
       const out = [];
@@ -596,46 +657,72 @@
     if (msgs.length) toast("Also deleted: " + msgs.join(", "));
   }
 
-  // Shortest chain of road directions from the end of `a` to the start of `b` for a class.
-  function routeBetween(a, b, cls) {
-    const refs = [];
+  // Road directions that a class can use, by the node where they start.
+  function refGraph(cls) {
+    const out = new Map();
     for (const r of S.roads) {
-      refs.push({ road: r.id, dir: "forward" });
-      if (r.backward && r.backward.length) refs.push({ road: r.id, dir: "backward" });
-    }
-    const key = (r) => r.road + "|" + dirOf(r);
-    const lenOf = (r) => polyLen(roadPts(roadById(r.road)));
-    const distTo = new Map([[key(a), 0]]);
-    const prev = new Map();
-    const open = [a];
-    while (open.length) {
-      open.sort((x, y) => distTo.get(key(x)) - distTo.get(key(y)));
-      const cur = open.shift();
-      if (refEq(cur, b)) break;
-      const endNode = refEnd(cur);
-      for (const nx of refs) {
-        if (refStart(nx) !== endNode || nx.road === cur.road || !refAllows(nx, cls)) continue;
-        const d = distTo.get(key(cur)) + lenOf(nx);
-        if (d < (distTo.has(key(nx)) ? distTo.get(key(nx)) : Infinity)) {
-          distTo.set(key(nx), d); prev.set(key(nx), cur); open.push(nx);
-        }
+      const L = polyLen(roadPts(r));
+      for (const dir of ["forward", "backward"]) {
+        const ref = { road: r.id, dir };
+        if (!lanesOf(ref).length || !refAllows(ref, cls)) continue;
+        const start = dir === "forward" ? r.from : r.to;
+        if (!out.has(start)) out.set(start, []);
+        out.get(start).push({ ref, len: L });
       }
     }
-    if (!distTo.has(key(b))) return null;
+    return out;
+  }
+  const refKey = (r) => r.road + "|" + dirOf(r);
+  // Shortest chains of road directions (by length) from the end of `a` to
+  // every road direction a class can reach: Dijkstra with a binary heap.
+  function routesFrom(a, cls, graph = refGraph(cls)) {
+    const distTo = new Map([[refKey(a), 0]]), prev = new Map(), done = new Set();
+    const heap = [[0, a]];
+    const up = (i) => { while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+    const down = (i) => {
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1;
+        let m = i;
+        if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+        if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+        if (m === i) return;
+        [heap[m], heap[i]] = [heap[i], heap[m]]; i = m;
+      }
+    };
+    while (heap.length) {
+      const [d, cur] = heap[0];
+      const last = heap.pop();
+      if (heap.length) { heap[0] = last; down(0); }
+      const k = refKey(cur);
+      if (done.has(k) || !roadById(cur.road)) continue;
+      done.add(k);
+      for (const { ref: nx, len } of graph.get(refEnd(cur)) || []) {
+        if (nx.road === cur.road) continue; // no U-turn onto the same road
+        const nk = refKey(nx), nd = d + len;
+        if (nd < (distTo.has(nk) ? distTo.get(nk) : Infinity)) { distTo.set(nk, nd); prev.set(nk, cur); heap.push([nd, nx]); up(heap.length - 1); }
+      }
+    }
+    return { distTo, prev };
+  }
+  // Shortest chain of road directions from the end of `a` to the start of `b` for a class.
+  function routeBetween(a, b, cls) {
+    const { distTo, prev } = routesFrom(a, cls);
+    if (!distTo.has(refKey(b))) return null;
     const path = [b];
     let c = b;
-    while (!refEq(c, a)) { c = prev.get(key(c)); path.push(c); }
+    while (!refEq(c, a)) { c = prev.get(refKey(c)); path.push(c); }
     return path.reverse();
   }
+  // Stops on a route, in the order a vehicle reaches them. A route that uses
+  // a road direction more than once (a loop) serves its stops each time.
   function stopsOnRoute(route, cls) {
-    const found = [];
-    S.stops.forEach((st) => {
-      const k = route.findIndex((r) => refEq(r, st.at));
-      const lane = lanesOf(st.at)[st.lane || 0];
-      if (k >= 0 && lane && allows(lane, cls)) found.push([k, st.pos, st.id]);
+    const out = [];
+    route.forEach((ref) => {
+      const here = S.stops.filter((st) => { const lane = lanesOf(st.at)[st.lane || 0]; return refEq(ref, st.at) && lane && allows(lane, cls); });
+      here.sort((x, y) => x.pos - y.pos);
+      for (const st of here) if (out[out.length - 1] !== st.id) out.push(st.id);
     });
-    found.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-    return found.map((x) => x[2]);
+    return out;
   }
   // Road ends at boundary nodes (nodes with one road): entries and exits.
   function boundaryRefs() {
@@ -652,10 +739,12 @@
   function autoDemand(cls, perEntry) {
     const { entries, exits } = boundaryRefs();
     let made = 0;
+    const graph = refGraph(cls);
     edit(() => {
       for (const e of entries) {
         if (!refAllows(e, cls)) continue;
-        const targets = exits.filter((x) => x.road !== e.road && refAllows(x, cls) && routeBetween(e, x, cls));
+        const { distTo } = routesFrom(e, cls, graph); // one search per entry
+        const targets = exits.filter((x) => x.road !== e.road && refAllows(x, cls) && distTo.has(refKey(x)));
         for (const x of targets) {
           S.flows.push({ class: cls, from: { ...e }, to: { ...x }, per_hour: Math.round((perEntry / targets.length) * 10) / 10 });
           made++;
@@ -667,6 +756,7 @@
 
   // ------------------------------------------------------------ tools: pointer
   let ptr = null; // active pointer gesture
+  const DRAGS = ["dragNode", "dragShape", "dragPed", "dragVehicle"];
   const pointers = new Map();
   let pinch = null;
   function localXY(e) { const r = canvas.getBoundingClientRect(); return V(e.clientX - r.left, e.clientY - r.top); }
@@ -679,6 +769,8 @@
       const [a, b] = [...pointers.values()];
       const mid = V((a.x + b.x) / 2, (a.y + b.y) / 2);
       pinch = { dist: Math.max(1, dist(a, b)), scale: cam.scale, world: toWorld(mid.x, mid.y) };
+      // A second finger ends a drag: keep what the first finger moved (undoable).
+      if (ptr && ptr.moved && DRAGS.includes(ptr.kind)) commit(ptr.before);
       ptr = null;
       return;
     }
@@ -742,7 +834,7 @@
     if (!ptr) return;
     const g = ptr;
     ptr = null;
-    if (["dragNode", "dragShape", "dragPed", "dragVehicle"].includes(g.kind)) { if (g.moved) commit(g.before); else draw(); return; }
+    if (DRAGS.includes(g.kind)) { if (g.moved) commit(g.before); else draw(); return; }
     if (g.kind === "sketch") { if (e.type !== "pointercancel") { g.pts.push(hover || g.pts[g.pts.length - 1]); sketchRoad(g.pts); } return; }
     if (g.kind === "pan" || g.moved) return;
     if (e.type === "pointercancel") return;
@@ -834,14 +926,29 @@
     if (polyLen(pts) < END_CLEAR) { toast("Too short: a road must be at least 12 m long."); draw(); return; }
     const t0 = roadTarget(pts[0]), t1 = roadTarget(pts[pts.length - 1]);
     if (t0.node && t1.node && t0.node.id === t1.node.id) { toast("A road must end at a different point from where it starts."); draw(); return; }
-    edit(() => {
-      const a = targetNode(t0);
-      const b = targetNode(t1);
-      const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
-      const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
-      if (r) sel = { type: "road", i: S.roads.indexOf(r) };
-      draft = null;
-    });
+    const before = snapshot();
+    const oldIds = new Set(S.roads.map((r) => r.id));
+    const a = targetNode(t0);
+    // The split for the start can cut the road of the end in two: the end
+    // then joins the half that holds its point.
+    if (t1.split != null && t0.split != null && t0.road === t1.road) {
+      const halves = S.roads.filter((r) => r.id === t1.road || !oldIds.has(r.id));
+      let best = null, bd = Infinity;
+      for (const r of halves) { const d = project(roadPts(r), t1.p).d; if (d < bd) { bd = d; best = r; } }
+      if (best) t1.road = best.id;
+    }
+    const b = targetNode(t1);
+    if (a.id === b.id) {
+      S = JSON.parse(before);
+      toast("A road must end at a different point from where it starts.");
+      draw();
+      return;
+    }
+    const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
+    const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
+    if (r) sel = { type: "road", i: S.roads.indexOf(r) };
+    draft = null;
+    commit(before);
   }
   function clickVehicle(w) {
     const h = hitSide(w, 3);
@@ -907,7 +1014,9 @@
   function clickRail(w) {
     const p = snapPt(w);
     if (!draft || draft.tool !== "rail") draft = { tool: "rail", points: [] };
-    draft.points.push([round(p.x), round(p.y)]);
+    const q = [round(p.x), round(p.y)], last = draft.points[draft.points.length - 1];
+    // A double-click gives two clicks on one point: keep one.
+    if (!last || dist(P(last), P(q)) > 0.5) draft.points.push(q);
     renderSide();
     draw();
   }
@@ -1341,6 +1450,12 @@
   const WORKER_LIB = `
     const enc = new TextEncoder(), dec = new TextDecoder();
     const out = (x) => dec.decode(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len()));
+    // After a trap: the core's panic message (file, line and text), if any.
+    function fault(x, e) {
+      let m = "";
+      try { if (x && x.tw_panic_len) m = dec.decode(new Uint8Array(x.memory.buffer, x.tw_panic_ptr(), x.tw_panic_len())); } catch (_) { /* no message */ }
+      return m || String(e && e.message || e);
+    }
     function call(x, fn, text) {
       const b = enc.encode(text);
       const p = x.tw_alloc(b.length);
@@ -1364,7 +1479,7 @@
         let net = null;
         if (network && report.ok) { const n = call(x, "tw_network", text); if (n.code === 0) net = JSON.parse(n.out); }
         postMessage({ seq, report, network: net });
-      } catch (e) { x = null; postMessage({ seq, error: String(e && e.message || e) }); }
+      } catch (e) { postMessage({ seq, error: fault(x, e) }); x = null; }
     };`;
   }
   // One check at a time; while one runs, only the newest request waits.
@@ -1411,9 +1526,11 @@
     if (chk.waiting) { sendCheck(); return; } // the scenario changed: this result is old
     if (m.error) {
       problems = [{ severity: "error", path: "", message: "The core stopped with an internal error: " + m.error + ". This is a core fault; please report the scenario file." }];
+      problemsText = req.text;
       chk.lastKey = null;
     } else {
       problems = m.report.problems;
+      problemsText = req.text;
       built = m.network;
       chk.lastKey = req.key;
     }
@@ -1430,6 +1547,7 @@
       : warns ? `<span class="ok">Runs.</span> <span class="warn">${warns} warning(s)</span>` : '<span class="ok">No problems found. The scenario runs.</span>';
     const box = $("problems");
     box.innerHTML = "";
+    box.classList.toggle("stale", problems.length > 0 && problemsText !== snapshot());
     for (const p of problems) {
       const b = document.createElement("button");
       b.className = p.severity === "error" ? "bad" : "warn";
@@ -1467,8 +1585,8 @@
       case "vehicle": case "stop": { const q = refPose(o.at, o.lane || 0, o.pos); return q && q.p; }
       case "flow": case "trip": { const q = flowCurve(o); return q && bez(q, 0.5); }
       case "pedflow": case "pedtrip": return mul(add(P(o.from), P(o.to)), 0.5);
-      case "line": { const r = roadById(o.route[0] && o.route[0].road); return r ? V(nodeById(r.from).x, nodeById(r.from).y) : null; }
-      case "rail": return P(o.points[0]);
+      case "line": { const r = roadById(o.route[0] && o.route[0].road); const n = r && nodeById(r.from); return n ? V(n.x, n.y) : null; }
+      case "rail": return o.points.length ? P(o.points[0]) : null;
     }
     return null;
   }
@@ -1513,6 +1631,12 @@
     return out;
   };
   const parseRef = (v) => { if (!v) return null; const [road, dir] = v.split("|"); return { road, dir }; };
+  // Options plus the current reference when the list lacks it (a class that
+  // cannot use it, or a road that is gone), so that the field shows the truth.
+  const withRef = (opts, ref) => {
+    const v = ref.road + "|" + dirOf(ref);
+    return opts.some((o) => o[0] === v) ? opts : [...opts, [v, refName(ref) + " (not usable)"]];
+  };
   const classOptions = (list = CLASSES) => list.map((c) => [c, c]);
 
   function renderSide() {
@@ -1541,7 +1665,8 @@
         } else {
           out.push(h("div", { class: "muted" }, "Drag to draw a curved road. Or click to start, click empty ground to add curve points, and click a node or a road (or press Enter) to end it. No grid snap."));
         }
-        if (draft) out.push(h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Esc)"));
+        if (draft && draft.tool === "road") out.push(h("div", { class: "row" }, h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Enter)"),
+          h("button", { onclick: () => { draft = null; renderSide(); draw(); } }, "Cancel (Esc)")));
         break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
@@ -1578,7 +1703,7 @@
     return [
       h("h2", {}, "Scenario"),
       row("Name", text(S.name, (v) => (S.name = v))),
-      row("Seed", num(S.seed, (v) => (S.seed = Math.max(0, Math.round(v || 0))), { step: 1, min: 0 })),
+      row("Seed", num(S.seed, (v) => (S.seed = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(v || 0)))), { step: 1, min: 0, max: Number.MAX_SAFE_INTEGER })),
       row("Record (s)", num(S.duration, (v) => (S.duration = v || 0), { min: 1 })),
       row("Warm-up (s)", num(S.warm_up, (v) => (S.warm_up = v || 0), { min: 0 })),
       row("Frame step (s)", num(S.frame_interval, (v) => (S.frame_interval = v || 0.5), { min: 0.25 })),
@@ -1622,7 +1747,7 @@
       case "road": {
         const two = o.backward && o.backward.length > 0;
         return [h("h2", {}, `Road ${o.id}`), h("div", { class: "muted" }, `${o.from} → ${o.to}, ${polyLen(roadPts(o)).toFixed(0)} m. ${two ? "Two-way." : "One-way."}`),
-          row("Apply type", selectEl("", [["", "choose…"], ...Object.entries(TEMPLATES).map(([k, v]) => [k, v.label])], (v) => { if (!v) return; edit(() => { const t = templateLanes(v); o.forward = t.forward; o.backward = t.backward; o.sidewalk = t.sidewalk; }); })),
+          row("Apply type", selectEl("", [["", "choose…"], ...Object.entries(TEMPLATES).map(([k, v]) => [k, v.label])], (v) => { if (!v) return; edit(() => { const t = templateLanes(v); o.forward = t.forward; o.backward = t.backward; o.sidewalk = t.sidewalk; o.priority = t.priority; }); })),
           h("div", { class: "muted" }, `Forward lanes (${o.from} → ${o.to}): type, km/h, width`), ...laneEditor(o, "forward"),
           h("div", { class: "muted" }, `Backward lanes (${o.to} → ${o.from})${two ? "" : ": none, so the road is one-way"}`), ...laneEditor(o, "backward"),
           row("Sidewalk m", num(o.sidewalk || 0, (v) => (o.sidewalk = Math.max(0, v || 0)), { min: 0, step: 0.5 })),
@@ -1641,13 +1766,13 @@
           row("On", h("span", {}, `${refName(o.at)}, lane ${o.lane || 0}`)),
           row("Position", num(o.pos, (v) => (o.pos = Math.min(1, Math.max(0, v || 0))), { min: 0, max: 1, step: 0.01 })),
           row("Speed km/h", num(o.speed_kmh || 0, (v) => (o.speed_kmh = Math.max(0, v || 0)), { min: 0 })),
-          row("Goes to", selectEl(o.to ? o.to.road + "|" + dirOf(o.to) : "", refOptions(o.class || "car"), (v) => edit(() => { const r = parseRef(v); if (r) o.to = r; else delete o.to; }))),
+          row("Goes to", selectEl(o.to ? o.to.road + "|" + dirOf(o.to) : "", o.to ? withRef(refOptions(o.class || "car"), o.to) : refOptions(o.class || "car"), (v) => edit(() => { const r = parseRef(v); if (r) o.to = r; else delete o.to; }))),
           h("div", { class: "muted" }, "Drag the vehicle to move it."), del];
       case "flow": case "trip":
         return [h("h2", {}, s.type === "flow" ? `Flow ${s.i + 1}` : `Trip ${s.i + 1}`),
           row("Class", selectEl(o.class || "car", classOptions(), (v) => edit(() => (o.class = v)))),
-          row("From", selectEl(o.from.road + "|" + dirOf(o.from), refOptions(o.class || "car").slice(1), (v) => edit(() => (o.from = parseRef(v))))),
-          row("To", selectEl(o.to.road + "|" + dirOf(o.to), refOptions(o.class || "car").slice(1), (v) => edit(() => (o.to = parseRef(v))))),
+          row("From", selectEl(o.from.road + "|" + dirOf(o.from), withRef(refOptions(o.class || "car").slice(1), o.from), (v) => edit(() => (o.from = parseRef(v))))),
+          row("To", selectEl(o.to.road + "|" + dirOf(o.to), withRef(refOptions(o.class || "car").slice(1), o.to), (v) => edit(() => (o.to = parseRef(v))))),
           s.type === "flow" ? row("Vehicles/h", num(o.per_hour, (v) => (o.per_hour = Math.max(0, v || 0)), { min: 0 })) : row("Depart s", num(o.depart || 0, (v) => (o.depart = Math.max(0, v || 0)))),
           s.type === "flow" ? row("Start, end s", num(o.start || 0, (v) => (o.start = Math.max(0, v || 0))), num(o.end, (v) => { if (v == null) delete o.end; else o.end = v; }, { placeholder: "run end" })) : null,
           del];
@@ -1756,12 +1881,15 @@
   function openText(t, name) {
     let s;
     try { s = JSON.parse(t); } catch (e) { toast(`Cannot read ${name}: ${e.message}`, 5000); return; }
-    if (s.format && s.format !== "traffic-scenario") { toast(`${name} is not a scenario file.`, 5000); return; }
+    if (s && s.format && s.format !== "traffic-scenario") { toast(`${name} is not a scenario file.`, 5000); return; }
+    try { s = normalise(s); } catch (e) { toast(`Cannot open ${name}: ${e.message}.`, 8000); return; }
     const before = snapshot();
-    S = normalise(s);
+    S = s;
     sel = null; draft = null;
     commit(before);
     fit();
+    // JavaScript numbers keep integers exactly only up to 2^53 - 1.
+    if (!Number.isSafeInteger(S.seed)) toast(`The seed of ${name} is larger than the editor can keep exactly (2^53 - 1); it changes when you save.`, 8000);
   }
 
   // ------------------------------------------------------------ run and play
@@ -1771,18 +1899,23 @@
     return `
     onmessage = async (ev) => {
       const { module, text } = ev.data;
+      let x = null;
       try {
-        const x = (await WebAssembly.instantiate(module, {})).exports;
+        x = (await WebAssembly.instantiate(module, {})).exports;
         const start = call(x, "tw_start", text);
         if (start.code !== 0) { postMessage({ kind: "problems", report: JSON.parse(start.out) }); return; }
         const end = x.tw_end_time();
         let t = 0;
-        while (t < end - 1e-9) { t = x.tw_advance(5); postMessage({ kind: "progress", t, end }); }
-        x.tw_finish();
+        while (t < end - 1e-9) {
+          t = x.tw_advance(5);
+          if (!(t >= 0)) throw new Error("the run stopped (tw_advance returned " + t + ")");
+          postMessage({ kind: "progress", t, end });
+        }
+        if (x.tw_finish() !== 0) throw new Error(out(x));
         const rec = out(x);
         x.tw_summary();
         postMessage({ kind: "done", recording: rec, summary: JSON.parse(out(x)) });
-      } catch (e) { postMessage({ kind: "error", message: String(e && e.message || e) }); }
+      } catch (e) { postMessage({ kind: "error", message: fault(x, e) }); }
     };`;
   }
   function run() {
@@ -1797,7 +1930,7 @@
       const m = ev.data;
       if (m.kind === "progress") { $("runProg").value = m.t / m.end; $("runText").textContent = `Simulating ${m.t.toFixed(0)} of ${m.end.toFixed(0)} s…`; return; }
       stopWorker();
-      if (m.kind === "problems") { problems = m.report.problems; renderProblems(); draw(); toast("The scenario has errors. See Check."); return; }
+      if (m.kind === "problems") { problems = m.report.problems; problemsText = text; renderProblems(); draw(); toast("The scenario has errors. See Check."); return; }
       if (m.kind === "error") { toast("The core stopped with an internal error: " + m.message, 8000); return; }
       lastRecording = m.recording;
       const s = m.summary;
@@ -1807,7 +1940,8 @@
       window.trafficViewer.load(lastRecording, fileName() + ".jsonl");
     };
     worker.onerror = (e) => { stopWorker(); toast("Run failed: " + e.message, 8000); };
-    worker.postMessage({ module: wasm.module, text: snapshot() });
+    const text = snapshot();
+    worker.postMessage({ module: wasm.module, text });
   }
   function stopWorker() {
     if (worker) worker.terminate();
@@ -1866,13 +2000,16 @@
   window.addEventListener("keydown", (e) => {
     if (playing()) return;
     e.stopImmediatePropagation();
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     const k = e.key.toLowerCase();
+    // Save also from a field (else the browser saves the page); the field's
+    // change event comes first.
+    if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); if (e.target.blur) e.target.blur(); $("saveBtn").click(); return; }
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
-    if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); $("saveBtn").click(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (k === "escape") { if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
+    // Esc cancels a street; it finishes a line or a rail line (as Enter does).
+    if (k === "escape") { if (draft && draft.tool === "road") { draft = null; renderSide(); draw(); } else if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
     if (k === "enter") { finishDraft(); return; }
     if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSelection(); return; }
     if (k === "f") { fit(); return; }
@@ -1887,7 +2024,10 @@
   try {
     const saved = localStorage.getItem(STORE_KEY);
     if (saved) S = normalise(JSON.parse(saved));
-  } catch (e) { S = emptyScenario(); }
+  } catch (e) {
+    S = emptyScenario();
+    setTimeout(() => toast("The scenario saved in this browser could not be read (" + e.message + "). The editor starts empty.", 8000), 0);
+  }
   if (!S.nodes.length && !S.rail_lines.length && window.TRAFFIC_EXAMPLES && window.TRAFFIC_EXAMPLES.length) {
     S = normalise(JSON.parse(JSON.stringify(window.TRAFFIC_EXAMPLES[0].scenario)));
   }
@@ -1900,7 +2040,8 @@
   // For tests and the browser console.
   window.scenarioEditor = {
     get scenario() { return S; },
-    set scenario(s) { S = normalise(s); changed(); },
+    set scenario(s) { S = normalise(s); sel = null; draft = null; changed(); },
+    open: (text, name = "test.json") => openText(text, name),
     get problems() { return problems; },
     get ready() { return !!wasm; },
     setTool, click: (x, y) => click(V(x, y)), finishDraft, undo, redo, run, fit, runCheck, toScreen: (x, y) => toScreen(V(x, y)),
@@ -1910,5 +2051,7 @@
     set: (k, v) => { opt[k] = v; renderSide(); },
     setDrawMode: (v) => setDrawMode(v),
     get draft() { return draft; },
+    // Internals for editor/test/editor.test.js.
+    internals: { LANE_TYPES, CLASSES, normalise, splitRoad, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();

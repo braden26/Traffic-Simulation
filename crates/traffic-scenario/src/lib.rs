@@ -19,5 +19,8 @@ mod load;
 mod record;
 
 pub use format::{Scenario, FORMAT_NAME, FORMAT_VERSION};
-pub use load::{check, load, parse, Loaded, Problem, Severity, PED_SNAP, TRACK_SPACING};
+pub use load::{
+    check, load, parse, Loaded, Problem, Severity, MAX_EXACT_SEED, MAX_FRAMES, MAX_RAIL_TURN_DEG,
+    PED_SNAP, TRACK_SPACING,
+};
 pub use record::{Recorder, RunSummary};

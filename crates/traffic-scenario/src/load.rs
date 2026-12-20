@@ -23,6 +23,14 @@ use crate::format::*;
 pub const PED_SNAP: f64 = 40.0;
 /// Distance between the centre lines of the two rail tracks (m).
 pub const TRACK_SPACING: f64 = 4.0;
+/// Largest seed that a JavaScript number (the editor) keeps exactly: 2^53 - 1.
+pub const MAX_EXACT_SEED: u64 = (1 << 53) - 1;
+/// More recorded frames than this get a warning: the recording may not fit
+/// in the memory of a browser tab.
+pub const MAX_FRAMES: f64 = 20_000.0;
+/// Largest turn (degrees) at a point of a rail line. A sharper turn folds the
+/// two tracks onto each other.
+pub const MAX_RAIL_TURN_DEG: f64 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +183,34 @@ fn v2(p: [f64; 2]) -> Vec2 {
     Vec2::new(p[0], p[1])
 }
 
+/// The point where segments a0-a1 and b0-b1 cross, if they do.
+fn crossing(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> {
+    let (r, q) = (a1 - a0, b1 - b0);
+    let den = r.cross(q);
+    if den.abs() < 1e-12 {
+        return None;
+    }
+    let w = b0 - a0;
+    let t = w.cross(q) / den;
+    let u = w.cross(r) / den;
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then(|| a0 + r * t)
+}
+
+/// Two nodes closer than this (m) are at the same place.
+const SAME_PLACE: f64 = 0.5;
+
+/// The points without consecutive repeats (closer than 1 mm).
+fn distinct(pts: &[[f64; 2]]) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        let p = v2(p);
+        if out.last().is_none_or(|q| q.distance(p) > 1e-3) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn ref_name(r: &RoadRef) -> String {
     match r.dir {
         Dir::Forward => format!("{} (forward)", r.road),
@@ -218,6 +254,34 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         );
     }
     let end = s.warm_up + s.duration;
+    if s.seed > MAX_EXACT_SEED {
+        pr.warn(
+            "seed",
+            format!("more than {MAX_EXACT_SEED} (2^53 - 1): the editor cannot keep this seed exactly and changes it when it saves the file"),
+        );
+    }
+    if finite(s.frame_interval) && s.frame_interval >= params.sim.dt {
+        let steps = s.frame_interval / params.sim.dt;
+        if (steps - steps.round()).abs() > 1e-6 {
+            pr.warn(
+                "frame_interval",
+                format!(
+                    "not a whole number of time steps ({} s): frames are recorded every {} s",
+                    params.sim.dt,
+                    steps.round() * params.sim.dt
+                ),
+            );
+        }
+        if finite(s.duration) && s.duration > 0.0 && s.duration / s.frame_interval > MAX_FRAMES {
+            pr.warn(
+                "duration",
+                format!(
+                    "the recording has about {:.0} frames: it may not fit in the memory of a browser tab (use a longer frame_interval or a shorter duration)",
+                    s.duration / s.frame_interval
+                ),
+            );
+        }
+    }
 
     // ------------------------------------------------------------ nodes
     let mut node_idx: HashMap<&str, usize> = HashMap::new();
@@ -268,6 +332,34 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 _ => {}
             }
         }
+    }
+
+    // Two nodes at one place: their junctions would be one on top of the other.
+    let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, n) in s.nodes.iter().enumerate() {
+        if !(finite(n.x) && finite(n.y)) {
+            continue;
+        }
+        let c = (
+            (n.x / SAME_PLACE).floor() as i64,
+            (n.y / SAME_PLACE).floor() as i64,
+        );
+        let near = (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dy| (c.0 + dx, c.1 + dy)))
+            .filter_map(|k| cells.get(&k))
+            .flatten()
+            .copied()
+            .find(|&j| (s.nodes[j].x - n.x).hypot(s.nodes[j].y - n.y) < SAME_PLACE);
+        if let Some(j) = near {
+            pr.error(
+                format!("nodes[{i}]"),
+                format!(
+                    "at the same place as node \"{}\" (closer than {SAME_PLACE} m): join the roads at one node",
+                    s.nodes[j].id
+                ),
+            );
+        }
+        cells.entry(c).or_default().push(i);
     }
 
     // ------------------------------------------------------------ roads
@@ -337,6 +429,20 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
         if r.shape.iter().any(|p| !(finite(p[0]) && finite(p[1]))) {
             pr.error(format!("{path}.shape"), "points must be finite numbers");
+        } else if let (Some(a), Some(b)) = (a, b) {
+            let (na, nb) = (&s.nodes[a], &s.nodes[b]);
+            let mut pts = vec![[na.x, na.y]];
+            pts.extend(r.shape.iter().copied());
+            pts.push([nb.x, nb.y]);
+            if a != b
+                && pts.iter().all(|p| finite(p[0]) && finite(p[1]))
+                && distinct(&pts).len() < 2
+            {
+                pr.error(
+                    &path,
+                    "the road has no length: its nodes and bend points are all at one place",
+                );
+            }
         }
     }
     for (i, n) in s.nodes.iter().enumerate() {
@@ -418,17 +524,32 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             if !(finite(per_hour) && (0.0..=20000.0).contains(&per_hour)) {
                 pr.error(format!("{path}.per_hour"), "must be 0 to 20000");
             }
-            let stop = stop.unwrap_or(end);
+            let stop = stop.unwrap_or(end.max(start));
             if !(finite(start) && finite(stop) && start >= 0.0 && stop >= start) {
                 pr.error(
                     path,
                     "start must be 0 or more and end must not be before start",
+                );
+            } else if start >= end && finite(end) {
+                pr.warn(
+                    format!("{path}.start"),
+                    format!("at or after the end of the run ({end} s): the flow sends no one"),
                 );
             }
         };
     let check_depart = |pr: &mut Problems, path: &str, depart: f64| {
         if !(finite(depart) && depart >= 0.0) {
             pr.error(format!("{path}.depart"), "must be 0 or more");
+        } else if depart >= end && finite(end) {
+            pr.warn(
+                format!("{path}.depart"),
+                format!("at or after the end of the run ({end} s): the trip does not start"),
+            );
+        }
+    };
+    let check_point = |pr: &mut Problems, path: String, p: [f64; 2]| {
+        if !(finite(p[0]) && finite(p[1])) {
+            pr.error(path, "must be finite numbers");
         }
     };
 
@@ -477,16 +598,16 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
     }
     for (i, f) in s.pedestrian_flows.iter().enumerate() {
-        check_window(
-            &mut pr,
-            &format!("pedestrian_flows[{i}]"),
-            f.per_hour,
-            f.start,
-            f.end,
-        );
+        let path = format!("pedestrian_flows[{i}]");
+        check_window(&mut pr, &path, f.per_hour, f.start, f.end);
+        check_point(&mut pr, format!("{path}.from"), f.from);
+        check_point(&mut pr, format!("{path}.to"), f.to);
     }
     for (i, t) in s.pedestrian_trips.iter().enumerate() {
-        check_depart(&mut pr, &format!("pedestrian_trips[{i}]"), t.depart);
+        let path = format!("pedestrian_trips[{i}]");
+        check_depart(&mut pr, &path, t.depart);
+        check_point(&mut pr, format!("{path}.from"), t.from);
+        check_point(&mut pr, format!("{path}.to"), t.to);
     }
 
     // Stops and lines (references only; route checks need the network).
@@ -567,14 +688,35 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 }
             }
         }
-        if l.stops.len() == 1 {
+        if l.stops.is_empty() {
+            pr.warn(
+                format!("{path}.stops"),
+                "the line has no stops: its vehicles carry no passengers",
+            );
+        } else if l.stops.len() == 1 {
             pr.warn(format!("{path}.stops"), "the last stop of a line is its terminus, where passengers only alight: with one stop, no one boards");
+        }
+        for k in 1..l.stops.len() {
+            if l.stops[k] == l.stops[k - 1] {
+                pr.warn(
+                    format!("{path}.stops[{k}]"),
+                    format!(
+                        "stop \"{}\" is listed twice in a row: the second is ignored",
+                        l.stops[k]
+                    ),
+                );
+            }
         }
         if !(finite(l.headway) && l.headway >= 10.0) {
             pr.error(format!("{path}.headway"), "must be at least 10 s");
         }
         if !(finite(l.first_departure) && l.first_departure >= 0.0) {
             pr.error(format!("{path}.first_departure"), "must be 0 or more");
+        } else if l.first_departure >= end && finite(end) {
+            pr.warn(
+                format!("{path}.first_departure"),
+                format!("at or after the end of the run ({end} s): no vehicle departs"),
+            );
         }
         if !(finite(l.demand_per_hour) && l.demand_per_hour >= 0.0) {
             pr.error(format!("{path}.demand_per_hour"), "must be 0 or more");
@@ -609,6 +751,52 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
         if r.points.iter().any(|p| !(finite(p[0]) && finite(p[1]))) {
             pr.error(format!("{path}.points"), "points must be finite numbers");
+        } else if r.points.len() >= 2 {
+            let pts = distinct(&r.points);
+            if pts.len() < 2 {
+                pr.error(
+                    format!("{path}.points"),
+                    "a rail line needs at least two different points",
+                );
+            }
+            for k in 1..pts.len().saturating_sub(1) {
+                let (a, b) = (pts[k] - pts[k - 1], pts[k + 1] - pts[k]);
+                let cos = (a.dot(b) / (a.length() * b.length())).clamp(-1.0, 1.0);
+                if cos.acos().to_degrees() > MAX_RAIL_TURN_DEG {
+                    pr.error(
+                        format!("{path}.points"),
+                        format!(
+                            "the line turns back on itself at ({:.0}, {:.0}): the two tracks would lie on each other",
+                            pts[k].x, pts[k].y
+                        ),
+                    );
+                }
+            }
+            for i in 0..pts.len().saturating_sub(1) {
+                for j in i + 2..pts.len() - 1 {
+                    if let Some(x) = crossing(pts[i], pts[i + 1], pts[j], pts[j + 1]) {
+                        pr.warn(
+                            format!("{path}.points"),
+                            format!("the line crosses itself at ({:.0}, {:.0}). All rail lines are on one level, so trains that meet there overlap", x.x, x.y),
+                        );
+                    }
+                }
+            }
+            for (k, o) in s.rail_lines.iter().enumerate().take(i) {
+                if o.points.iter().any(|p| !(finite(p[0]) && finite(p[1]))) {
+                    continue;
+                }
+                let q = distinct(&o.points);
+                let hit = pts
+                    .windows(2)
+                    .find_map(|a| q.windows(2).find_map(|b| crossing(a[0], a[1], b[0], b[1])));
+                if let Some(x) = hit {
+                    pr.warn(
+                        format!("{path}.points"),
+                        format!("crosses rail line {} at ({:.0}, {:.0}). All rail lines are on one level, so trains that meet there overlap", k + 1, x.x, x.y),
+                    );
+                }
+            }
         }
         if !(finite(r.speed_kmh) && r.speed_kmh > 0.0 && r.speed_kmh <= 350.0) {
             pr.error(
@@ -881,32 +1069,52 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             Fare::Cash => CoreFare::Cash,
             Fare::Free => CoreFare::Free,
         };
-        let stops: Vec<usize> = l
-            .stops
-            .iter()
-            .map(|sid| stop_core[stop_idx[sid.as_str()]])
-            .collect();
-        // Stops must be in route order (the core serves them in list order).
-        let order: Vec<(usize, f64)> = l
-            .stops
-            .iter()
-            .map(|sid| {
-                let st = &s.stops[stop_idx[sid.as_str()]];
-                (l.route.iter().position(|r| *r == st.at).unwrap(), st.pos)
-            })
-            .collect();
-        if order.windows(2).any(|w| w[1] < w[0]) {
+        // Stops in route order (the core serves them in list order). A route
+        // can use a road direction more than once (a loop), so each stop takes
+        // the first route position at or after the previous stop's. A stop
+        // listed twice in a row counts once.
+        let mut listed: Vec<usize> = Vec::new();
+        for sid in &l.stops {
+            let si = stop_idx[sid.as_str()];
+            if listed.last() != Some(&si) {
+                listed.push(si);
+            }
+        }
+        let mut order: Vec<(usize, f64, usize)> = Vec::new();
+        let mut prev = (0usize, f64::NEG_INFINITY);
+        for &si in &listed {
+            let st = &s.stops[si];
+            let k = (prev.0..l.route.len())
+                .find(|&k| l.route[k] == st.at && (k > prev.0 || st.pos >= prev.1));
+            match k {
+                Some(k) => {
+                    prev = (k, st.pos);
+                    order.push((k, st.pos, stop_core[si]));
+                }
+                None => {
+                    order.clear();
+                    break;
+                }
+            }
+        }
+        if order.len() != listed.len() {
             pr.warn(
                 format!("{path}.stops"),
                 "stops are not in route order; they are sorted along the route",
             );
+            order = listed
+                .iter()
+                .map(|&si| {
+                    let st = &s.stops[si];
+                    (
+                        l.route.iter().position(|r| *r == st.at).unwrap(),
+                        st.pos,
+                        stop_core[si],
+                    )
+                })
+                .collect();
+            order.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap());
         }
-        let mut sorted: Vec<(usize, f64, usize)> = order
-            .iter()
-            .zip(&stops)
-            .map(|(&(r, p), &st)| (r, p, st))
-            .collect();
-        sorted.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap());
         let line = CoreLine {
             id: 0,
             name: if l.name.is_empty() {
@@ -916,7 +1124,7 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             },
             class: l.class.to_core(),
             route,
-            stops: sorted.iter().map(|x| x.2).collect(),
+            stops: order.iter().map(|x| x.2).collect(),
             fare,
             board_streams: doors,
             alight_streams: doors,
@@ -926,7 +1134,9 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             signal_priority: l.signal_priority,
         };
         let id = sim.add_line(line);
-        for &st in &stops {
+        // Passengers arrive at every stop but the terminus, where no one boards.
+        let last = order.len().saturating_sub(1);
+        for &(_, _, st) in &order[..last] {
             sim.set_stop_demand(st, id, l.demand_per_hour);
         }
         schedule.push((id, l.headway, l.first_departure));
@@ -961,8 +1171,9 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         placed.push((sim.vehicles[id].agent_key, i));
     }
 
-    // Pedestrians: snap end points to sidewalk ends (nodes with one edge) or
-    // any walk node when there are none.
+    // Pedestrians: snap end points to the nearest node of the walking network
+    // (the ends of sidewalk segments at junction corners and road ends, and
+    // crossing ends).
     let ends_w: Vec<usize> = sim
         .net
         .walk_nodes
@@ -1069,9 +1280,12 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 st.name.clone()
             };
             // Stop the train centre at the station: front is half a train ahead.
-            let so = (out.project(p).0 + r.train_length / 2.0).clamp(r.train_length, lo);
-            let sb =
-                lo + turn + (back.project(p).0 + r.train_length / 2.0).clamp(r.train_length, lb);
+            let so = (out.project(p).0 + r.train_length / 2.0)
+                .clamp(r.train_length, lo.max(r.train_length));
+            let sb = lo
+                + turn
+                + (back.project(p).0 + r.train_length / 2.0)
+                    .clamp(r.train_length, lb.max(r.train_length));
             for pos in [so, sb] {
                 stations.push(Station {
                     name: name.clone(),

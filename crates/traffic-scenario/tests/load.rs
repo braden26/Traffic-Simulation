@@ -377,3 +377,242 @@ fn opposite_sidewalks_need_a_crossing() {
     });
     assert_error(&s, "pedestrian_flows[0]", "no walking path");
 }
+
+fn warnings(s: &Scenario) -> Vec<(String, String)> {
+    check(s, &Params::default())
+        .into_iter()
+        .filter(|p| p.severity == Severity::Warning)
+        .map(|p| (p.path, p.message))
+        .collect()
+}
+
+fn assert_warning(s: &Scenario, path: &str, contains: &str) {
+    let w = warnings(s);
+    assert!(
+        w.iter().any(|(p, m)| p == path && m.contains(contains)),
+        "expected warning at {path} with \"{contains}\", got {w:?}"
+    );
+}
+
+fn node(id: &str, x: f64, y: f64) -> Node {
+    Node {
+        id: id.into(),
+        x,
+        y,
+        control: Control::Priority,
+        signal: None,
+        crossings: Crossings::None,
+    }
+}
+
+fn rail(points: Vec<[f64; 2]>) -> RailLine {
+    RailLine {
+        name: String::new(),
+        points,
+        signalling: Signalling::MovingBlock,
+        speed_kmh: 60.0,
+        stations: vec![],
+        trains: 1,
+        train_length: 50.0,
+        train_capacity: 600,
+        door_streams: 12,
+    }
+}
+
+#[test]
+fn nodes_at_one_place_are_errors_not_panics() {
+    // A road between two nodes at one place used to panic in the core.
+    let mut s = base();
+    s.nodes[1].x = 0.0;
+    assert_error(&s, "nodes[1]", "same place");
+    assert_error(&s, "roads[0]", "no length");
+    // Also without a road between them.
+    let mut s = base();
+    s.nodes.push(node("c", 200.2, 0.1));
+    assert_error(&s, "nodes[2]", "same place as node \"b\"");
+}
+
+#[test]
+fn rail_line_geometry_is_checked() {
+    let mut s = base();
+    s.rail_lines.push(rail(vec![[0.0, -50.0], [0.0, -50.0]]));
+    assert_error(&s, "rail_lines[0].points", "two different points");
+    // Repeated points (a double-click) are dropped: this line is fine.
+    s.rail_lines[0] = rail(vec![
+        [0.0, -50.0],
+        [300.0, -50.0],
+        [300.0, -50.0],
+        [600.0, -50.0],
+    ]);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    // Out and back on itself: the two tracks would lie on each other.
+    s.rail_lines[0] = rail(vec![[0.0, -50.0], [300.0, -50.0], [0.0, -50.5]]);
+    assert_error(&s, "rail_lines[0].points", "turns back");
+    // A figure of eight crosses itself; two lines cross each other.
+    s.rail_lines[0] = rail(vec![
+        [0.0, -100.0],
+        [300.0, -400.0],
+        [300.0, -100.0],
+        [0.0, -400.0],
+    ]);
+    assert_warning(&s, "rail_lines[0].points", "crosses itself");
+    s.rail_lines[0] = rail(vec![[0.0, -100.0], [600.0, -100.0]]);
+    s.rail_lines
+        .push(rail(vec![[300.0, 100.0], [300.0, -400.0]]));
+    assert_warning(&s, "rail_lines[1].points", "crosses rail line 1");
+}
+
+/// Square loop a-b-c-d of two-way roads with a short road out of each
+/// corner, and stops "s1" on a-b and "s2" on c-d.
+fn square() -> Scenario {
+    let mut s = Scenario::default();
+    for (id, x, y) in [
+        ("a", 0.0, 0.0),
+        ("b", 200.0, 0.0),
+        ("c", 200.0, 200.0),
+        ("d", 0.0, 200.0),
+        ("a2", -60.0, -60.0),
+        ("b2", 260.0, -60.0),
+        ("c2", 260.0, 260.0),
+        ("d2", -60.0, 260.0),
+    ] {
+        s.nodes.push(node(id, x, y));
+    }
+    let mut road = base().roads.remove(0);
+    road.sidewalk = 0.0;
+    for (id, from, to) in [
+        ("ab", "a", "b"),
+        ("bc", "b", "c"),
+        ("cd", "c", "d"),
+        ("da", "d", "a"),
+        ("a2", "a2", "a"),
+        ("b2", "b2", "b"),
+        ("c2", "c2", "c"),
+        ("d2", "d2", "d"),
+    ] {
+        let mut r = road.clone();
+        r.id = id.into();
+        r.from = from.into();
+        r.to = to.into();
+        s.roads.push(r);
+    }
+    for (id, at) in [("s1", "ab"), ("s2", "cd")] {
+        s.stops.push(Stop {
+            id: id.into(),
+            name: String::new(),
+            at: fwd(at),
+            lane: 0,
+            pos: 0.5,
+            bay: false,
+        });
+    }
+    s
+}
+
+fn bus_line(route: &[&str], stops: &[&str]) -> Line {
+    Line {
+        name: String::new(),
+        class: VehicleClass::Bus,
+        route: route.iter().map(|r| fwd(r)).collect(),
+        stops: stops.iter().map(|x| x.to_string()).collect(),
+        headway: 60.0,
+        first_departure: 0.0,
+        demand_per_hour: 360.0,
+        capacity: None,
+        seats: None,
+        door_streams: None,
+        fare: None,
+        signal_priority: true,
+    }
+}
+
+#[test]
+fn loop_route_keeps_the_stop_order() {
+    // Twice round the loop: the stops are served on both passes, in list
+    // order (review finding E6: they were sorted into the first pass).
+    let mut s = square();
+    s.lines.push(bus_line(
+        &["ab", "bc", "cd", "da", "ab", "bc", "cd"],
+        &["s1", "s2", "s1", "s2"],
+    ));
+    assert!(warnings(&s).is_empty(), "{:?}", warnings(&s));
+    let run = load(&s, Params::default()).unwrap();
+    let names: Vec<&str> = run.sim.lines[0]
+        .stops
+        .iter()
+        .map(|&k| run.sim.stops[k].name.as_str())
+        .collect();
+    assert_eq!(names, ["s1", "s2", "s1", "s2"]);
+    // Out of order: a warning, and the stops are sorted along the route.
+    s.lines[0].stops = vec!["s2".into(), "s1".into()];
+    s.lines[0].route.truncate(3);
+    assert_warning(&s, "lines[0].stops", "not in route order");
+}
+
+#[test]
+fn line_stop_lists_are_checked() {
+    let mut s = square();
+    s.lines.push(bus_line(&["ab", "bc", "cd"], &[]));
+    assert_warning(&s, "lines[0].stops", "no stops");
+    s.lines[0].stops = vec!["s1".into(), "s1".into(), "s2".into()];
+    assert_warning(&s, "lines[0].stops[1]", "twice in a row");
+    // The repeat counts once; the terminus (s2) gets no waiting passengers.
+    let run = load(&s, Params::default()).unwrap();
+    assert_eq!(run.sim.lines[0].stops.len(), 2);
+    let s2 = run.sim.lines[0].stops[1];
+    assert!(
+        run.sim.stops[s2].arrival_rate.is_empty(),
+        "{:?}",
+        run.sim.stops[s2].arrival_rate
+    );
+    let s1 = run.sim.lines[0].stops[0];
+    assert_eq!(run.sim.stops[s1].arrival_rate.len(), 1);
+}
+
+#[test]
+fn times_after_the_end_of_the_run_are_warnings() {
+    let mut s = base();
+    s.duration = 100.0;
+    s.flows.push(Flow {
+        class: VehicleClass::Car,
+        from: fwd("r"),
+        to: fwd("r"),
+        per_hour: 100.0,
+        start: 150.0,
+        end: None,
+    });
+    s.trips.push(Trip {
+        class: VehicleClass::Car,
+        from: fwd("r"),
+        to: fwd("r"),
+        depart: 100.0,
+    });
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_warning(&s, "flows[0].start", "after the end of the run");
+    assert_warning(&s, "trips[0].depart", "after the end of the run");
+}
+
+#[test]
+fn header_warnings() {
+    let mut s = base();
+    s.seed = traffic_scenario::MAX_EXACT_SEED + 1;
+    s.frame_interval = 0.6;
+    assert_warning(&s, "seed", "2^53");
+    assert_warning(&s, "frame_interval", "every 0.5 s");
+    let mut s = base();
+    s.duration = 86400.0;
+    s.frame_interval = 0.25;
+    assert_warning(&s, "duration", "memory");
+}
+
+#[test]
+fn bad_points_in_code_are_errors_not_panics() {
+    // JSON cannot hold NaN, but the Rust API can.
+    let mut s = base();
+    s.pedestrian_trips.push(PedTrip {
+        from: [f64::NAN, 0.0],
+        to: [200.0, 4.0],
+        depart: 0.0,
+    });
+    assert_error(&s, "pedestrian_trips[0].from", "finite");
+}
