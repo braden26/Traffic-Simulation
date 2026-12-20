@@ -115,7 +115,84 @@
     return { network, ids: { ebW: ebW.id, ebWBus: ebWBus.id, wbE: wbE.id, wbEKerb: wbEKerb.id, nbS: nbS.map((l) => l.id), wbW: wbW.id } };
   }
 
-  const api = { build };
+  // Structures: an overpass with ramps on embankments, a surface railway
+  // with a level crossing and a station, a road tunnel with a cutting, and
+  // buildings of each kind.
+  // - Road A: east-west, two-way, y = 0. West of x = -70 it falls into a
+  //   cutting and a tunnel (6 m below ground at x = -150, grade 7.5 %).
+  // - Road B: north-south, two-way, x = 0. It rises on embankments at 5 %
+  //   to a 6 m bridge over road A and over the railway.
+  // - Railway: east-west, y = -60, at ground level, standard gauge.
+  // - Road C: north-south local road at x = 90, crosses the railway at
+  //   grade (level crossing with gates).
+  function buildStructures() {
+    const lanes = [];
+    let id = 0;
+    const lane = (kind, width, points, extra) => {
+      const l = Object.assign({ id: id++, kind, width, points }, extra || {});
+      lanes.push(l);
+      return l;
+    };
+    const W = 3.3, SW = 2.5, L = 150;
+    const sample = (a, b, n) => Array.from({ length: n + 1 }, (_, i) => a + ((b - a) * i) / n);
+    // Road A elevation by x.
+    const zA = (x) => (x >= -70 ? 0 : (-6 * (-70 - x)) / 80);
+    const xsA = sample(-L, L, 60);
+    const ptsA = (y, dir) => (dir > 0 ? xsA : xsA.slice().reverse()).map((x) => [x, y]);
+    const elevA = (pts) => pts.map((p) => zA(p[0]));
+    const a1 = ptsA(-W / 2, 1), a2 = ptsA(W / 2, -1);
+    lane("road", W, a1, { elevation: elevA(a1), speed_limit: 13.4 });
+    lane("road", W, a2, { elevation: elevA(a2), speed_limit: 13.4 });
+    for (const s of [-1, 1]) {
+      const p = ptsA(s * (W + SW / 2), 1);
+      lane("sidewalk", SW, p, { elevation: elevA(p) });
+    }
+    // Road B elevation by y: 0 below |y| = 140, 6 m for |y| < 20, 5 % between.
+    const zB = (y) => {
+      const d = Math.abs(y);
+      return d >= 140 ? 0 : d <= 20 ? 6 : (6 * (140 - d)) / 120;
+    };
+    const ysB = sample(-L, L, 60);
+    const ptsB = (x, dir) => (dir > 0 ? ysB : ysB.slice().reverse()).map((y) => [x, y]);
+    const elevB = (pts) => pts.map((p) => zB(p[1]));
+    const b1 = ptsB(W / 2, 1), b2 = ptsB(-W / 2, -1);
+    const bn = lane("road", W, b1, { elevation: elevB(b1), speed_limit: 13.4 });
+    lane("road", W, b2, { elevation: elevB(b2), speed_limit: 13.4 });
+    for (const s of [-1, 1]) {
+      const p = ptsB(s * (W + SW / 2), 1);
+      lane("sidewalk", SW, p, { elevation: elevB(p) });
+    }
+    // Railway (two tracks, 4.0 m apart) at ground level.
+    const yR = -60;
+    const rail = [];
+    for (const dy of [-2, 2]) {
+      const p = dy < 0 ? [[-L, yR + dy], [L, yR + dy]] : [[L, yR + dy], [-L, yR + dy]];
+      rail.push(lane("rail", 3.0, p, { elevation: [0, 0] }));
+    }
+    // Road C crosses the railway at grade.
+    const c1 = lane("road", W, [[90 + W / 2, -L], [90 + W / 2, -W - SW - 2]], { speed_limit: 11.2 });
+    lane("road", W, [[90 - W / 2, -W - SW - 2], [90 - W / 2, -L]], { speed_limit: 11.2 });
+    for (const s of [-1, 1]) lane("sidewalk", SW, [[90 + s * (W + SW / 2), -L], [90 + s * (W + SW / 2), -W - SW]]);
+
+    const B = (bid, kind, cx, cy, w, d, height, roof, name) => ({
+      id: bid, kind, height, roof, name,
+      footprint: [[cx - w / 2, cy - d / 2], [cx + w / 2, cy - d / 2], [cx + w / 2, cy + d / 2], [cx - w / 2, cy + d / 2]],
+    });
+    const buildings = [
+      B(1, "house", 30, 20, 11, 9, 7, "gable"), B(2, "house", 45, 20, 10, 9, 7, "hip"), B(3, "house", 60, 20, 12, 9, 7, "gable"),
+      B(4, "shop", 30, -14, 12, 14, 5, "flat"), B(5, "shop", 43, -14, 12, 14, 5, "flat"),
+      B(6, "apartment", -30, 22, 24, 14, 18, "flat"), B(7, "office", -35, -28, 24, 20, 40, "flat"),
+      B(8, "industrial", 125, -90, 36, 24, 9, "flat"), B(9, "civic", 125, 30, 30, 22, 12, "flat", "School"),
+      B(10, "parking", 60, -95, 28, 22, 12, "flat"), B(11, "parking", 25, -95, 24, 22, 0, "flat"),
+      B(12, "station", -60, -76, 40, 10, 8, "flat", "Asset Station"),
+    ];
+    buildings[3].front = [0, 1]; buildings[4].front = [0, 1];
+    const stops = [{ id: 0, kind: "rail", position: [-60, yR - 5], name: "Asset Station" }];
+    const network = { type: "network", schema_version: 1, left_hand_traffic: false, lanes, junctions: [], stops, signals: [], conflicts: [], signs: [], buildings };
+    return { network, ids: { bridgeLane: bn.id, rail: rail.map((r) => r.id), roadC: c1.id }, zA, zB, yR };
+  }
+
+  const api = { build, buildStructures };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.TrafficAssetScene = api;
 })(typeof window !== "undefined" ? window : this);

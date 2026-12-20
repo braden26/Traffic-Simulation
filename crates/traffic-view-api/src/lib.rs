@@ -53,6 +53,10 @@ pub struct NetworkView {
     /// Traffic signs (stop, yield, speed limit, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signs: Vec<SignView>,
+    /// Buildings (footprints). Optional: viewers may draw their own
+    /// decoration where this is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buildings: Vec<BuildingView>,
 }
 
 impl Default for NetworkView {
@@ -66,6 +70,7 @@ impl Default for NetworkView {
             signals: Vec::new(),
             conflicts: Vec::new(),
             signs: Vec::new(),
+            buildings: Vec::new(),
         }
     }
 }
@@ -92,6 +97,87 @@ pub struct LaneView {
     /// For a connector: the movement it makes through the junction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<TurnKind>,
+    /// Height of the lane surface above the surrounding ground at each
+    /// point of `points`, metres (negative = below ground). Same length as
+    /// `points`. Absent means at ground level, except for
+    /// [`LaneKind::Rail`], where absent means underground (old recordings).
+    /// Viewers draw bridges, embankments, cuttings and tunnels from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<Vec<f64>>,
+}
+
+impl LaneView {
+    /// Elevation at distance `s` along the centre line (linear between
+    /// points; clamped at the ends). 0 when the lane has no elevation.
+    pub fn elevation_at(&self, s: f64) -> f64 {
+        let Some(z) = self
+            .elevation
+            .as_ref()
+            .filter(|z| z.len() == self.points.len() && !z.is_empty())
+        else {
+            return 0.0;
+        };
+        let mut acc = 0.0;
+        for i in 1..self.points.len() {
+            let (a, b) = (self.points[i - 1], self.points[i]);
+            let seg = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if s <= acc + seg {
+                let t = if seg > 0.0 {
+                    ((s - acc) / seg).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                return z[i - 1] + (z[i] - z[i - 1]) * t;
+            }
+            acc += seg;
+        }
+        z[z.len() - 1]
+    }
+}
+
+/// A building footprint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuildingView {
+    pub id: u32,
+    pub kind: BuildingKind,
+    /// Outline, counter-clockwise, metres. Not closed (the last point is
+    /// not a copy of the first).
+    pub footprint: Vec<Point>,
+    /// Height to the roof (eaves for a pitched roof), metres.
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roof: Option<RoofKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildingKind {
+    House,
+    Shop,
+    Apartment,
+    Office,
+    Industrial,
+    /// School, hospital, town hall, ...
+    Civic,
+    Station,
+    Parking,
+    /// A building kind that this version of the schema does not know.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoofKind {
+    Flat,
+    /// Two slopes, ridge along the longer side.
+    Gable,
+    /// Four slopes.
+    Hip,
+    #[serde(other)]
+    Other,
 }
 
 /// Movement of a junction connector, as seen by the driver.
@@ -133,6 +219,8 @@ pub enum SignKind {
     SpeedLimit,
     NoEntry,
     PedestrianCrossing,
+    /// Crossbuck at a level (grade) crossing with a railway.
+    RailwayCrossing,
     /// A sign kind that this version of the schema does not know.
     #[serde(other)]
     Other,
@@ -282,6 +370,10 @@ pub struct AgentView {
     /// Acceleration, m/s^2 (negative when braking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accel: Option<f64>,
+    /// Height above the ground, metres (on a bridge: positive; in a
+    /// tunnel: negative). Absent means 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -452,6 +544,7 @@ pub fn round_frame(f: &mut FrameView) {
         a.s = a.s.map(|v| r(v, 1e-3));
         a.offset = a.offset.map(|v| r(v, 1e-3));
         a.accel = a.accel.map(|v| r(v, 1e-3));
+        a.z = a.z.map(|v| r(v, 1e-3));
     }
 }
 
@@ -557,9 +650,14 @@ pub fn overlap_is_fault(a: AgentKind, b: AgentKind) -> bool {
     !(a == AgentKind::Pedestrian && b == AgentKind::Pedestrian)
 }
 
+/// Height difference (metres) at or above which two agents are on
+/// different levels (a bridge and the road below it) and cannot collide.
+pub const LEVEL_SEPARATION: f64 = 2.5;
+
 /// Pairs of agent ids whose footprints overlap, where [`overlap_is_fault`]
-/// is true and both agents are on the same level (both or neither have
-/// [`flags::UNDERGROUND`]). Each pair is reported once, smaller id first. Uses a uniform
+/// is true and both agents are on the same level: both or neither have
+/// [`flags::UNDERGROUND`], and their `z` values differ by less than
+/// [`LEVEL_SEPARATION`]. Each pair is reported once, smaller id first. Uses a uniform
 /// grid, so the cost is close to linear in the number of agents.
 pub fn find_overlaps(frame: &FrameView) -> Vec<(u64, u64)> {
     use std::collections::HashMap;
@@ -585,6 +683,7 @@ pub fn find_overlaps(frame: &FrameView) -> Vec<(u64, u64)> {
                 let (a, b) = (&frame.agents[i], &frame.agents[j]);
                 if !overlap_is_fault(a.kind, b.kind)
                     || (a.flags ^ b.flags) & flags::UNDERGROUND != 0
+                    || (a.z.unwrap_or(0.0) - b.z.unwrap_or(0.0)).abs() >= LEVEL_SEPARATION
                 {
                     continue;
                 }
@@ -628,6 +727,7 @@ mod tests {
             load: None,
             capacity: None,
             accel: None,
+            z: None,
         }
     }
 
@@ -709,6 +809,7 @@ mod tests {
                 connector: false,
                 speed_limit: Some(13.9),
                 turn: None,
+                elevation: None,
             }],
             signals: vec![SignalView {
                 id: 7,
@@ -794,5 +895,92 @@ mod tests {
             SCHEMA_VERSION + 1
         );
         assert!(read_recording(line.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn agents_on_different_levels_do_not_overlap() {
+        let mut below = car(1, 0.0, 0.0, 0.0);
+        let mut above = car(2, 0.5, 0.0, 0.0);
+        let frame = |a: &AgentView, b: &AgentView| FrameView {
+            t: 0.0,
+            agents: vec![a.clone(), b.clone()],
+            signals: vec![],
+        };
+        assert_eq!(find_overlaps(&frame(&below, &above)), vec![(1, 2)]);
+        above.z = Some(6.0);
+        assert!(
+            find_overlaps(&frame(&below, &above)).is_empty(),
+            "bridge over road"
+        );
+        below.z = Some(4.0);
+        assert_eq!(
+            find_overlaps(&frame(&below, &above)),
+            vec![(1, 2)],
+            "2 m apart is the same level"
+        );
+    }
+
+    #[test]
+    fn elevation_at_interpolates_and_clamps() {
+        let mut l = LaneView {
+            id: 0,
+            kind: LaneKind::Road,
+            width: 3.0,
+            points: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 50.0]],
+            crossing: None,
+            connector: false,
+            speed_limit: None,
+            turn: None,
+            elevation: None,
+        };
+        assert_eq!(l.elevation_at(30.0), 0.0);
+        l.elevation = Some(vec![0.0, 6.0, 6.0]);
+        assert!((l.elevation_at(50.0) - 3.0).abs() < 1e-9);
+        assert!((l.elevation_at(120.0) - 6.0).abs() < 1e-9);
+        assert!((l.elevation_at(-5.0) - 0.0).abs() < 1e-9);
+        assert!((l.elevation_at(999.0) - 6.0).abs() < 1e-9);
+        // A wrong length is ignored, not a panic.
+        l.elevation = Some(vec![1.0]);
+        assert_eq!(l.elevation_at(10.0), 0.0);
+    }
+
+    #[test]
+    fn buildings_and_new_fields_round_trip() {
+        let net = NetworkView {
+            buildings: vec![BuildingView {
+                id: 3,
+                kind: BuildingKind::Apartment,
+                footprint: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 12.0], [0.0, 12.0]],
+                height: 18.0,
+                roof: Some(RoofKind::Flat),
+                name: None,
+            }],
+            signs: vec![SignView {
+                id: 0,
+                kind: SignKind::RailwayCrossing,
+                position: [1.0, 2.0],
+                heading: 0.0,
+                lane: None,
+                value: None,
+            }],
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&net).unwrap();
+        assert!(
+            text.contains("\"apartment\"") && text.contains("\"railway_crossing\""),
+            "{text}"
+        );
+        let back: NetworkView = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, net);
+        // Unknown kinds from a newer writer still read.
+        let b: BuildingView =
+            serde_json::from_str(r#"{"id":1,"kind":"stadium","footprint":[[0,0],[1,0],[1,1]],"height":30,"roof":"dome"}"#).unwrap();
+        assert_eq!(
+            (b.kind, b.roof),
+            (BuildingKind::Other, Some(RoofKind::Other))
+        );
+        // Old files without the new fields still read.
+        let old: NetworkView = serde_json::from_str(r#"{"schema_version":1,"lanes":[]}"#).unwrap();
+        assert!(old.buildings.is_empty());
     }
 }
