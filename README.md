@@ -15,6 +15,7 @@ transit stops. Models and parameters come from the research in
 ```
 cargo test --release --workspace                         # all tests
 cargo run --release --example demo -- 300 180 0.5 > demo.jsonl # demo city, all modes
+cargo run --release --example manhattan -- 180 900 1 1.0 > midtown.jsonl # Midtown Manhattan, 34th-57th St
 cargo run --release --example record -- 600 0.5 > grid.jsonl   # recording for viewer/
 cargo run --release --example calibrate                  # saturation-flow sweep
 cargo run --release --bin dump_params > data/params.json # after changing defaults

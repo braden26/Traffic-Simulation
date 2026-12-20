@@ -273,6 +273,41 @@ impl Controller {
         }
     }
 
+    /// Run the controller for `seconds` with no detected demand and without
+    /// touching the simulation's aspects. Use it before `add_controller` to
+    /// give a fixed-time plan an offset (signal coordination, green waves).
+    pub fn advance(&mut self, seconds: f64, dt: f64) {
+        let n = self
+            .phases
+            .iter()
+            .flat_map(|p| p.groups.iter().copied())
+            .chain(self.ped_clearance.iter().map(|x| x.0))
+            .max()
+            .map_or(0, |g| g + 1);
+        let demand = vec![GroupDemand::default(); n];
+        let mut aspects = vec![Aspect::Red; n];
+        for _ in 0..(seconds / dt).round() as u64 {
+            self.step(dt, &demand, &mut aspects);
+        }
+    }
+
+    /// Time (s) from now until `phase` next starts its green, with no
+    /// detected demand (exact for fixed-time control, to one step `dt`).
+    pub fn time_to_phase_start(&self, phase: usize, dt: f64) -> f64 {
+        assert!(phase < self.phases.len(), "no such phase");
+        let mut c = self.clone();
+        let mut t = 0.0;
+        loop {
+            let was_green = c.current == phase && c.stage == Stage::Green;
+            c.advance(dt, dt);
+            t += dt;
+            if !was_green && c.current == phase && c.stage == Stage::Green {
+                return t - c.green_time;
+            }
+            assert!(t < 3600.0, "phase {phase} never starts");
+        }
+    }
+
     /// Time (s) until the current phase can end at the earliest. Used by
     /// drivers for nothing yet; exposed for the UI.
     pub fn time_in_green(&self) -> f64 {

@@ -45,6 +45,14 @@ impl Window {
     }
 }
 
+/// Wait at the line (s) after which the first vehicle of a permissive turn
+/// may still go on amber (a "sneaker", HCM).
+const SNEAKER_WAIT: f64 = 5.0;
+
+/// Wait at the line (s) after which a vehicle that yields at a merge gets
+/// the next turn from the priority stream (zipper courtesy).
+const MERGE_COURTESY_WAIT: f64 = 12.0;
+
 impl Simulation {
     /// Distance from the vehicle front to the start of connector `c`
     /// (0 if the vehicle is already on it), or None if not approaching it.
@@ -166,7 +174,9 @@ impl Simulation {
                     continue;
                 }
             }
-            if best[node].is_none_or(|(w, _)| v.wait_time > w) {
+            // A vehicle whose exit is full cannot use the token (it would
+            // hold it while the vehicles that could move wait for it).
+            if best[node].is_none_or(|(w, _)| v.wait_time > w) && self.exit_room(id, c).is_some() {
                 best[node] = Some((v.wait_time, id));
             }
         }
@@ -194,6 +204,20 @@ impl Simulation {
                 vm.stop_time = t;
             }
             let v = &self.vehicles[id];
+            // A bicycle or e-scooter still part-way into its new lane (its
+            // sideways move held up by traffic alongside) finishes the change
+            // before the junction: its body straddles two lanes, and the
+            // connector belongs to only one of them.
+            if v.class.is_micro() && v.lc_from.is_some() {
+                let need = if d > 0.05 { v.v * v.v / (2.0 * d) } else { f64::INFINITY };
+                if !(v.v > 0.5 && need > v.driver.max_decel) {
+                    if v.committed.is_some() && d > 0.0 {
+                        self.vehicles[id].committed = None;
+                        self.release_reservation(id);
+                    }
+                    continue;
+                }
+            }
             let mut request = self.request_distance(id);
             // A movement that gives way decides at the line (gap acceptance):
             // a slow vehicle further back in the queue does not commit, or its
@@ -206,15 +230,30 @@ impl Simulation {
             // Only the front vehicle of a queue decides: a vehicle behind an
             // uncommitted leader cannot enter first, and a commit with a free
             // arrival estimate would block foes with a false window.
-            let behind_uncommitted = self.occ[v.lane]
-                .iter()
-                .any(|o| o.main && o.veh != id && o.pos > v.s && self.vehicles[o.veh].committed.is_none() && self.lat_overlap(v, v.lat, o));
+            let behind_uncommitted = self.occ[v.lane].iter().any(|o| {
+                o.main
+                    && o.veh != id
+                    && o.pos > v.s
+                    && self.vehicles[o.veh].committed.is_none()
+                    && self.lat_overlap(v, v.lat, o)
+                    && !(o.pos - o.len < v.s && self.beside_not_ahead(v, v.lat, o))
+            });
             if behind_uncommitted {
                 if v.committed.is_some() && d > 0.0 {
                     self.vehicles[id].committed = None;
                     self.release_reservation(id);
                 }
                 continue;
+            }
+            if v.class.is_micro() && d > 0.0 && self.micro_must_let_pass(id, c) {
+                let need = v.v * v.v / (2.0 * d.max(0.05));
+                if !(v.v > 0.5 && need > v.driver.max_decel) {
+                    if v.committed.is_some() {
+                        self.vehicles[id].committed = None;
+                        self.release_reservation(id);
+                    }
+                    continue;
+                }
             }
             if v.committed == Some(c) {
                 // Re-check the signal for committed vehicles that have not entered.
@@ -254,6 +293,92 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    /// Room on the exit lane of connector `c` for vehicle `id` (do not block
+    /// the box): the exit lane must have room for me after all vehicles
+    /// already on it or committed to it (jam storage), and a slow vehicle at
+    /// its start must leave room behind it. A moving vehicle on the exit lane
+    /// that holds a commit for its own next connector has space reserved
+    /// beyond it and is leaving: it does not count. (Counting it made short
+    /// links, such as roundabout segments, take far fewer vehicles than they
+    /// carry in motion.) Returns the free length, or None without room.
+    pub(crate) fn exit_room(&self, id: VehicleId, c: LaneId) -> Option<f64> {
+        let jp = &self.params.junction;
+        let v = &self.vehicles[id];
+        let exit = self.net.lanes[c].to_lane.unwrap();
+        let need = v.driver.length + v.driver.idm_s0;
+        let exit_len = self.net.lanes[exit].length;
+        let used: f64 = self.occ[exit]
+            .iter()
+            .filter(|o| o.main)
+            .filter(|o| {
+                let w = &self.vehicles[o.veh];
+                let Some(wc) = w.committed.filter(|_| w.v > jp.stop_speed.max(1.0)) else { return true };
+                // At a signal a commit is taken back when the aspect changes
+                // and the vehicle can still stop: it leaves for certain only
+                // once it can no longer stop before its line. (Counting it
+                // as gone earlier filled short blocks between two signals,
+                // and the vehicles behind it blocked the box.)
+                if self.net.lanes[wc].signal_group.is_some() {
+                    let d = exit_len - o.pos;
+                    return d > w.v * w.v / (2.0 * w.driver.idm_b);
+                }
+                false
+            })
+            .map(|o| o.len + self.vehicles[o.veh].driver.idm_s0)
+            .sum();
+        // Reservations of vehicles that are still moving count the same way:
+        // they flow through. Slow or stopped holders keep their full space.
+        let reserved_slow: f64 = self
+            .vehicles
+            .iter()
+            .filter(|w| w.alive && w.id != id && w.v < jp.stop_speed.max(1.0))
+            .filter_map(|w| w.reservation.filter(|r| r.0 == exit).map(|r| r.1))
+            .sum();
+        let free = exit_len - used - reserved_slow;
+        if free < need {
+            return None;
+        }
+        if let Some(last) = self.occ[exit].iter().min_by(|a, b| (a.pos - a.len).partial_cmp(&(b.pos - b.len)).unwrap()) {
+            let rear = last.pos - last.len;
+            if last.v < 2.0 && rear - self.reserved[exit] < need {
+                return None;
+            }
+        }
+        Some(free)
+    }
+
+    /// Two riders side by side in one lane whose paths through the junction
+    /// cross (the outer one turns towards the kerb, or the inner one turns
+    /// across): the one that turns across the other's path waits at the line
+    /// until the other has gone. When both cross, the lower id goes first.
+    fn micro_must_let_pass(&self, id: VehicleId, c: LaneId) -> bool {
+        let v = &self.vehicles[id];
+        let mine = self.net.lanes[c].turn;
+        let crosses = |turn: Turn, my_lat: f64, other_lat: f64| match turn {
+            Turn::Near => other_lat < my_lat,
+            Turn::Far | Turn::UTurn => other_lat > my_lat,
+            Turn::Straight => false,
+        };
+        self.occ[v.lane].iter().any(|o| {
+            if !o.main || !o.micro || o.veh == id {
+                return false;
+            }
+            // Alongside: the bodies overlap lengthwise (with a small margin).
+            if !(o.pos > v.s - v.driver.length - 0.5 && o.pos - o.len < v.s + 0.5) {
+                return false;
+            }
+            let w = &self.vehicles[o.veh];
+            let Some(wc) = w.plan_next else { return false };
+            if wc == c || !self.net.lanes[wc].is_connector() {
+                return false;
+            }
+            let theirs = self.net.lanes[wc].turn;
+            let i_cross = theirs != mine && crosses(mine, v.lat, o.lat);
+            let they_cross = theirs != mine && crosses(theirs, o.lat, v.lat);
+            i_cross && (!they_cross || o.veh < id)
+        })
     }
 
     /// Speed at which a vehicle counts as having "stopped" at its stop line:
@@ -339,7 +464,20 @@ impl Simulation {
             match self.signals.aspect(g) {
                 Aspect::Green => {}
                 Aspect::Amber => {
-                    if !self.yellow_go(id, d) {
+                    // Sneaker: the first vehicle of a permissive turn that
+                    // has waited at the line through the green for a gap in
+                    // the opposing stream goes at the end of the green (the
+                    // conflict checks below still apply: it goes after the
+                    // last opposing vehicles that could not stop).
+                    let v = &self.vehicles[id];
+                    let sneaker = d < 2.0
+                        && v.v < 0.5
+                        && v.wait_time > SNEAKER_WAIT
+                        && conn.conflicts.iter().any(|k| k.i_yield && matches!(k.other, PathRef::Lane(_)));
+                    if sneaker {
+                        // Keep the decision (signal_still_ok re-checks it).
+                        self.vehicles[id].amber_go = Some(true);
+                    } else if !self.yellow_go(id, d) {
                         return false;
                     }
                 }
@@ -379,43 +517,9 @@ impl Simulation {
             }
         }
 
-        // 3. Do not block the box: the exit lane must have room for me after
-        // all vehicles already on it or committed to it (jam storage), and a
-        // slow vehicle at its start must leave room behind it. A moving
-        // vehicle on the exit lane that holds a commit for its own next
-        // connector has space reserved beyond it and is leaving: it does not
-        // count. (Counting it made short links, such as roundabout
-        // segments, take far fewer vehicles than they carry in motion.)
-        let exit = conn.to_lane.unwrap();
-        let need = v.driver.length + v.driver.idm_s0;
-        let need_space = need;
-        let exit_len = self.net.lanes[exit].length;
-        let used: f64 = self.occ[exit]
-            .iter()
-            .filter(|o| o.main)
-            .filter(|o| {
-                let w = &self.vehicles[o.veh];
-                !(w.committed.is_some() && w.v > jp.stop_speed.max(1.0))
-            })
-            .map(|o| o.len + self.vehicles[o.veh].driver.idm_s0)
-            .sum();
-        // Reservations of vehicles that are still moving count the same way:
-        // they flow through. Slow or stopped holders keep their full space.
-        let reserved_slow: f64 = self
-            .vehicles
-            .iter()
-            .filter(|w| w.alive && w.id != id && w.v < jp.stop_speed.max(1.0))
-            .filter_map(|w| w.reservation.filter(|r| r.0 == exit).map(|r| r.1))
-            .sum();
-        if exit_len - used - reserved_slow < need {
-            return false;
-        }
-        if let Some(last) = self.occ[exit].iter().min_by(|a, b| (a.pos - a.len).partial_cmp(&(b.pos - b.len)).unwrap()) {
-            let rear = last.pos - last.len;
-            if last.v < 2.0 && rear - self.reserved[exit] < need {
-                return false;
-            }
-        }
+        // 3. Do not block the box (see `exit_room`).
+        let Some(free) = self.exit_room(id, c) else { return false };
+        let need_space = v.driver.length + v.driver.idm_s0;
 
         // 5. Follow-up headway for yielding movements. t_f is the headway
         // between successive entries at the line (HCM), so the test is on my
@@ -453,9 +557,27 @@ impl Simulation {
                             && !has_token
                             && w.committed.is_none()
                             && w.v < jp.stop_speed.max(1.0)
-                            && exit_len - used - reserved_slow < need_space + w.driver.length + w.driver.idm_s0
+                            && free < need_space + w.driver.length + w.driver.idm_s0
                             && !other_group.is_some_and(|g| self.signals.aspect(g).is_red())
                             && self.dist_to_connector(u, o).is_some_and(|d| d > 0.0 && d < QUEUED_FOE_RANGE)
+                        {
+                            return false;
+                        }
+                        // Merge courtesy (zipper) at a signal: a yielding foe
+                        // that has waited at its line for long goes next.
+                        // Without it a steady stream (cars that turn into a
+                        // one-lane street) starves the riders that merge
+                        // beside them. (Not on a roundabout: a circulating
+                        // vehicle that stops for an entrant blocks the ring.)
+                        if k.kind == ConflictKind::Merge
+                            && control == NodeControl::Signal
+                            && !k.i_yield
+                            && w.committed.is_none()
+                            && w.v < 0.5
+                            && w.wait_time > MERGE_COURTESY_WAIT
+                            && !other_group.is_some_and(|g| self.signals.aspect(g) != Aspect::Green)
+                            && self.dist_to_connector(u, o).is_some_and(|d| d > 0.0 && d < 3.0)
+                            && self.exit_room(u, o).is_some()
                         {
                             return false;
                         }
@@ -500,7 +622,23 @@ impl Simulation {
                         if self.net.lanes[o].sign == Sign::Stop && !w.stopped_at_line && !yield_all {
                             continue;
                         }
-                        if has_token && w.v < 0.5 {
+                        // The token holder (longest wait at the node) goes
+                        // ahead of an uncommitted foe that is stopped or can
+                        // still stop at a comfortable rate; otherwise a
+                        // steady priority stream (cars that turn into the
+                        // same one-lane street) would starve it for ever.
+                        // Merge courtesy, my side: after a long wait a
+                        // stopped, uncommitted priority foe lets me go next.
+                        if k.kind == ConflictKind::Merge
+                            && control == NodeControl::Signal
+                            && w.v < 0.5
+                            && self.vehicles[id].wait_time > MERGE_COURTESY_WAIT
+                        {
+                            continue;
+                        }
+                        if has_token
+                            && (w.v < 0.5 || self.dist_to_connector(u, o).is_some_and(|d| d > 1.0 + w.v * w.v / (2.0 * w.driver.idm_b)))
+                        {
                             continue;
                         }
                         let need = if k.kind == ConflictKind::Merge {
