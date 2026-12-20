@@ -3,7 +3,8 @@
 //! A scenario file is plain data that the editor (`editor/`) writes and the
 //! loader ([`crate::load`]) turns into a [`traffic_sim::Simulation`]. Units are
 //! SI except where a field name says otherwise (`speed_kmh`, `per_hour`).
-//! `x` is east and `y` is north, in metres.
+//! `x` is east and `y` is north, in metres, within 10 000 km (1e7 m) of the
+//! origin.
 //!
 //! Objects refer to each other by string ids (`"n1"`, `"r3"`), not by index,
 //! so that the editor can delete an object without renumbering the others.

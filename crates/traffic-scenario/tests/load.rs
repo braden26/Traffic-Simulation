@@ -616,3 +616,16 @@ fn bad_points_in_code_are_errors_not_panics() {
     });
     assert_error(&s, "pedestrian_trips[0].from", "finite");
 }
+
+#[test]
+fn huge_coordinates_are_errors_not_panics() {
+    // Finite but huge: the same-place check cast these to cell keys and
+    // overflowed (a panic in debug builds).
+    let mut s = base();
+    s.nodes[0].x = 1e19;
+    s.nodes[1].x = 1e19;
+    assert_error(&s, "nodes[0]", "within 10 000 km");
+    let mut s = base();
+    s.rail_lines.push(rail(vec![[0.0, -50.0], [1e300, -50.0]]));
+    assert_error(&s, "rail_lines[0].points", "within 10 000 km");
+}

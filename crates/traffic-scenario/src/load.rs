@@ -179,6 +179,15 @@ fn finite(v: f64) -> bool {
     v.is_finite()
 }
 
+/// Largest coordinate (m): 10 000 km from the origin, far more than a city.
+/// Larger values lose precision in the geometry (and overflow cell keys).
+pub const MAX_COORD: f64 = 1e7;
+const COORD_MSG: &str = "coordinates must be finite numbers within 10 000 km (1e7 m) of the origin";
+
+fn coord(v: f64) -> bool {
+    v.is_finite() && v.abs() <= MAX_COORD
+}
+
 fn v2(p: [f64; 2]) -> Vec2 {
     Vec2::new(p[0], p[1])
 }
@@ -295,8 +304,8 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 format!("duplicate node id \"{}\"", n.id),
             );
         }
-        if !(finite(n.x) && finite(n.y)) {
-            pr.error(&path, "position must be a finite number");
+        if !(coord(n.x) && coord(n.y)) {
+            pr.error(&path, COORD_MSG);
         }
         if n.crossings == Crossings::Signal && n.control != Control::Signal {
             pr.error(
@@ -337,7 +346,7 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
     // Two nodes at one place: their junctions would be one on top of the other.
     let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     for (i, n) in s.nodes.iter().enumerate() {
-        if !(finite(n.x) && finite(n.y)) {
+        if !(coord(n.x) && coord(n.y)) {
             continue;
         }
         let c = (
@@ -345,7 +354,7 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             (n.y / SAME_PLACE).floor() as i64,
         );
         let near = (-1..=1)
-            .flat_map(|dx| (-1..=1).map(move |dy| (c.0 + dx, c.1 + dy)))
+            .flat_map(|dx| (-1..=1).map(move |dy| (c.0.saturating_add(dx), c.1.saturating_add(dy))))
             .filter_map(|k| cells.get(&k))
             .flatten()
             .copied()
@@ -427,16 +436,14 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 "narrower than 1 m: pedestrians cannot pass each other",
             );
         }
-        if r.shape.iter().any(|p| !(finite(p[0]) && finite(p[1]))) {
-            pr.error(format!("{path}.shape"), "points must be finite numbers");
+        if r.shape.iter().any(|p| !(coord(p[0]) && coord(p[1]))) {
+            pr.error(format!("{path}.shape"), COORD_MSG);
         } else if let (Some(a), Some(b)) = (a, b) {
             let (na, nb) = (&s.nodes[a], &s.nodes[b]);
             let mut pts = vec![[na.x, na.y]];
             pts.extend(r.shape.iter().copied());
             pts.push([nb.x, nb.y]);
-            if a != b
-                && pts.iter().all(|p| finite(p[0]) && finite(p[1]))
-                && distinct(&pts).len() < 2
+            if a != b && pts.iter().all(|p| coord(p[0]) && coord(p[1])) && distinct(&pts).len() < 2
             {
                 pr.error(
                     &path,
@@ -548,8 +555,8 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
     };
     let check_point = |pr: &mut Problems, path: String, p: [f64; 2]| {
-        if !(finite(p[0]) && finite(p[1])) {
-            pr.error(path, "must be finite numbers");
+        if !(coord(p[0]) && coord(p[1])) {
+            pr.error(path, COORD_MSG);
         }
     };
 
@@ -749,8 +756,8 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 "a rail line needs at least two points",
             );
         }
-        if r.points.iter().any(|p| !(finite(p[0]) && finite(p[1]))) {
-            pr.error(format!("{path}.points"), "points must be finite numbers");
+        if r.points.iter().any(|p| !(coord(p[0]) && coord(p[1]))) {
+            pr.error(format!("{path}.points"), COORD_MSG);
         } else if r.points.len() >= 2 {
             let pts = distinct(&r.points);
             if pts.len() < 2 {
@@ -783,7 +790,7 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 }
             }
             for (k, o) in s.rail_lines.iter().enumerate().take(i) {
-                if o.points.iter().any(|p| !(finite(p[0]) && finite(p[1]))) {
+                if o.points.iter().any(|p| !(coord(p[0]) && coord(p[1]))) {
                     continue;
                 }
                 let q = distinct(&o.points);

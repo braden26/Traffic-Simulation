@@ -198,11 +198,14 @@ check("open: a file with a wrong structure is refused with the field name, and t
   assert.strictEqual(JSON.stringify(E.scenario), before);
 });
 
-check("start: a saved scenario that cannot be read gives an empty editor, not a broken page", () => {
+check("start: a saved scenario that cannot be read is kept as a backup, and the page works", () => {
   toasts.length = 0;
-  const E = start(JSON.stringify({ roads: [{ id: "r", from: "a", to: "b" }], nodes: 5 }));
-  assert.ok(E.scenario.nodes.length > 0 || E.scenario.roads.length === 0);
-  assert.ok(toasts.some((t) => t.includes("could not be read")), toasts.join(" | "));
+  const bad = JSON.stringify({ roads: [{ id: "r", from: "a", to: "b" }], nodes: 5 });
+  const E = start(bad);
+  assert.ok(E.scenario.nodes.length > 0, "the first example opens");
+  assert.ok(toasts.some((t) => t.includes("could not be read") && t.includes("backup") && t.includes("example")), toasts.join(" | "));
+  // The example now is the saved scenario, but the old text is not lost.
+  assert.strictEqual(E.backup, bad);
 });
 
 check("open: a seed above 2^53 - 1 gives a message", () => {
@@ -294,16 +297,46 @@ check("free-form sketch from one road to another point on the same road", () => 
   E.setDrawMode("grid");
 });
 
-check("road tool: Esc cancels a street", () => {
+check("road tool: Esc cancels a street, with the node or the split of its first click", () => {
+  for (const mode of ["free", "grid"]) {
+    const E = start();
+    E.scenario = twoRoads();
+    const before = JSON.stringify(E.scenario);
+    E.setTool("road");
+    E.setDrawMode(mode);
+    E.lookAt(100, 50, 3);
+    // First click on empty ground: a new node.
+    E.click(300, 300);
+    if (mode === "free") E.click(320, 330);
+    assert.ok(E.draft);
+    key("Escape");
+    assert.strictEqual(E.draft, null);
+    assert.strictEqual(JSON.stringify(E.scenario), before, mode + ": a lone node stays");
+    // First click on a road: a split.
+    E.click(100, 0);
+    assert.strictEqual(E.scenario.roads.length, 3);
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), before, mode + ": the split stays");
+    // First click on a node: nothing to take back.
+    E.click(0, 0);
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), before, mode);
+  }
+  window.scenarioEditor.setDrawMode("grid");
+});
+
+check("road tool: a street that ends on its own start node gives a message", () => {
   const E = start();
   E.scenario = twoRoads();
   E.setTool("road");
   E.setDrawMode("free");
-  E.click(300, 300);
-  E.click(320, 330);
-  assert.ok(E.draft);
-  key("Escape");
-  assert.strictEqual(E.draft, null);
+  E.lookAt(100, 50, 3);
+  E.click(0, 0); // node a, the start of r1
+  E.click(-10, 40); // curve points, so that the street is long enough
+  E.click(20, 40);
+  toasts.length = 0;
+  E.click(4, 0.5); // on r1, 4 m from its end: that is node a
+  assert.ok(toasts.some((t) => t.includes("different point")), toasts.join(" | "));
   assert.strictEqual(E.scenario.roads.length, 2);
   E.setDrawMode("grid");
 });

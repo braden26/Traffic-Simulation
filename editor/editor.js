@@ -46,6 +46,7 @@
     { id: "station", key: "t", icon: "◉", name: "Station", hint: "Click on a rail line to add a station." },
   ];
   const STORE_KEY = "traffic-scenario-editor-v1";
+  const BACKUP_KEY = STORE_KEY + "-unreadable"; // saved text that could not be opened
 
   // ------------------------------------------------------------ state
   const $ = (id) => document.getElementById(id);
@@ -897,15 +898,35 @@
       const shape = draft.shape || [];
       if (polyLen([V(a.x, a.y), ...shape.map(P), t.p]) < END_CLEAR) { toast("Too short: a road must be at least 12 m long. Junction areas need room."); return; }
       const n = targetNode(t);
+      // A click near a road end gives that end node: it can be the start.
+      if (n.id === a.id) { toast("A road must end at a different point from where it starts."); return; }
       const r = makeRoad(a, n, shape);
       if (r) sel = { type: "road", i: S.roads.indexOf(r) };
       // The street is done: drag to move the camera, then click a node for the next one.
       draft = null;
     } else {
-      draft = { tool: "road", from: targetNode(t).id, shape: [] };
+      // `before`: the scenario before the first click (a split or a new
+      // node), so that Esc can take the whole street back.
+      draft = { tool: "road", from: targetNode(t).id, shape: [], before };
     }
     commit(before);
     renderSide();
+  }
+  // Esc on a street: take back what its first click did (a split or a new
+  // node), unless other edits came after it (then those stay, and Undo can
+  // take back the click).
+  function cancelRoad() {
+    const d = draft;
+    draft = null;
+    if (d && d.before && undoStack[undoStack.length - 1] === d.before) {
+      undoStack.pop();
+      S = JSON.parse(d.before);
+      if (sel && !objectOf(sel)) sel = null;
+      changed();
+    } else {
+      renderSide();
+      draw();
+    }
   }
   function makeRoad(a, n, shape) {
     const r = addRoad(a, n, shape.length > 0);
@@ -1666,7 +1687,7 @@
           out.push(h("div", { class: "muted" }, "Drag to draw a curved road. Or click to start, click empty ground to add curve points, and click a node or a road (or press Enter) to end it. No grid snap."));
         }
         if (draft && draft.tool === "road") out.push(h("div", { class: "row" }, h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Enter)"),
-          h("button", { onclick: () => { draft = null; renderSide(); draw(); } }, "Cancel (Esc)")));
+          h("button", { onclick: cancelRoad }, "Cancel (Esc)")));
         break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
@@ -2009,7 +2030,7 @@
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     // Esc cancels a street; it finishes a line or a rail line (as Enter does).
-    if (k === "escape") { if (draft && draft.tool === "road") { draft = null; renderSide(); draw(); } else if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
+    if (k === "escape") { if (draft && draft.tool === "road") cancelRoad(); else if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
     if (k === "enter") { finishDraft(); return; }
     if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSelection(); return; }
     if (k === "f") { fit(); return; }
@@ -2025,8 +2046,13 @@
     const saved = localStorage.getItem(STORE_KEY);
     if (saved) S = normalise(JSON.parse(saved));
   } catch (e) {
+    // Keep the unreadable text (the next change overwrites STORE_KEY), so
+    // that no work is lost: scenarioEditor.backup gives it back.
+    try { localStorage.setItem(BACKUP_KEY, localStorage.getItem(STORE_KEY)); } catch (e2) { /* no storage */ }
     S = emptyScenario();
-    setTimeout(() => toast("The scenario saved in this browser could not be read (" + e.message + "). The editor starts empty.", 8000), 0);
+    setTimeout(() => toast("The scenario saved in this browser could not be read (" + e.message + "). It is kept as a backup " +
+      "(in the browser console: copy(scenarioEditor.backup)). " +
+      (window.TRAFFIC_EXAMPLES && window.TRAFFIC_EXAMPLES.length ? "The editor opens an example." : "The editor starts empty."), 12000), 0);
   }
   if (!S.nodes.length && !S.rail_lines.length && window.TRAFFIC_EXAMPLES && window.TRAFFIC_EXAMPLES.length) {
     S = normalise(JSON.parse(JSON.stringify(window.TRAFFIC_EXAMPLES[0].scenario)));
@@ -2044,6 +2070,8 @@
     open: (text, name = "test.json") => openText(text, name),
     get problems() { return problems; },
     get ready() { return !!wasm; },
+    // A saved scenario that could not be read at start (text), or null.
+    get backup() { try { return localStorage.getItem(BACKUP_KEY); } catch (e) { return null; } },
     setTool, click: (x, y) => click(V(x, y)), finishDraft, undo, redo, run, fit, runCheck, toScreen: (x, y) => toScreen(V(x, y)),
     lookAt(x, y, scale) { cam.x = x; cam.y = y; if (scale) cam.scale = scale; draw(); },
     select(type, i) { sel = { type, i }; renderSide(); draw(); },
