@@ -2,7 +2,7 @@
 
 This document describes how the Rust simulation core (`traffic_sim`) is built.
 The model choices and all parameter values come from the research documents in
-`docs/research/` (passes 1-9). A later pass wins over an earlier one. The
+`docs/research/` (passes 1-10). A later pass wins over an earlier one. The
 current parameter registry is `docs/research/06-review-and-gap-research.md`
 Section 3. Values tagged [V] are verified in a source, [K] are literature
 values not re-read, [D] are design choices.
@@ -224,8 +224,9 @@ records the demonstration city (`scenarios::demo_city`, 4 x 3 blocks:
 signalised arterial with a bus line, all-way stops with zebras, a tram
 street, a T junction with a stop sign, a street at 30 degrees, a Y junction,
 a single-lane roundabout, a freeway with a deceleration lane, off-ramp,
-on-ramp and acceleration lane (eastbound only: the viewer has no bridges),
-a subway loop, cars, bicycles, e-scooters, pedestrians).
+on-ramp and acceleration lane (eastbound only: the simulation core does not
+yet model multi-level road elevation), a subway loop, cars, bicycles,
+e-scooters, pedestrians).
 `examples/manhattan.rs` records the Midtown scenario
 (`manhattan::midtown_scaled`, arguments: seconds, warm-up, frame interval,
 demand scale) and checks every frame with `find_overlaps`. Demand levels
@@ -233,7 +234,7 @@ for the demo page: 0.4 light, 0.7 moderate, 1.0 normal, 1.2 rush hour.
 `NetworkBuilder::set_end_offsets` shifts a link's reference line at its
 end nodes so that the lanes of joining links line up (lane add or drop,
 ramps); `Network::map_pos` maps a position to a neighbouring lane by
-projection. A bus in a bay is drawn one lane
+projection. A bus in a bay is drawn half a lane width plus half the vehicle
 width to the kerb side (`snapshot::draw_lat`).
 
 ## 9. Tests
@@ -244,6 +245,8 @@ width to the kerb side (`snapshot::draw_lat`).
   grids, multilane max-pressure grid with lane changes, zebra grids in both
   handedness, bus corridor, turn on red. Each checks no 1D overlaps, no two
   users in one conflict area, no stuck vehicles and arrival shares.
+- `tests/roundabout.rs`: roundabout safety, clearance and HCM entry capacity.
+- `tests/curved_sidewalk.rs`: curved road sidewalk geometry.
 - `tests/view_overlaps.rs`: independent 2D footprint check with
   `traffic_view_api::find_overlaps` on every frame (grids and the demo
   city).
@@ -290,10 +293,15 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 - Research pass 9 backlog: traffic devices as data (humps, tables, cushions,
   bumps), all-way stop headways by case, tolls, ramp meters, RRFB, enforcement
   level, level crossing closure, work zones.
+- Research pass 10 backlog: road grades and vehicle grade performance, sags
+  and tunnel speed/capacity effects, multi-level road elevation in the
+  simulation core (bridges/tunnels are rendered by the viewer), movable bridges,
+  and railway track geometry.
 - Midtown Manhattan demo simplifications: no Park Avenue Viaduct, First
   Avenue tunnel (its lanes are on the surface road), FDR Drive or Lincoln
-  Tunnel helix (the viewer has no levels; tunnels are gateways at their
-  portal roads); no trucks, parking, curb deliveries or bus lanes; four
+  Tunnel helix (the simulation core does not yet model multi-level road
+  elevation; tunnels are gateways at their portal roads); no trucks, parking,
+  curb deliveries or bus lanes; four
   subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
   At 1.0 and 1.2 the network runs steady for one hour; at 1.4 queues grow

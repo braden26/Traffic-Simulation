@@ -14,16 +14,17 @@ file, so a game engine can replace it later without changes to the core.
 
 ## Use
 
-1. Make a recording. Until the core exports frames, use the test recording:
-   ```
-   cd crates/traffic-view-api
-   cargo run --release --example demo_recording -- 120 0.5 > demo.jsonl
-   ```
-   (arguments: duration in seconds, seconds between frames)
-
-   With the simulation core, use its `record` example (a 3 x 3 signal grid):
-   `cargo run --release --example record -- 600 0.5 > grid.jsonl`
-2. Open `viewer/index.html` in a browser. Drop `demo.jsonl` on the page, or
+1. Make a recording from the repository root:
+   - Simulation core 3 x 3 signal grid:
+     `cargo run --release --example record -- 600 0.5 > grid.jsonl`
+   - Demonstration city (all modes):
+     `cargo run --release --example demo -- 600 0.5 > demo.jsonl`
+   - Midtown Manhattan (duration, warm-up, interval, demand scale):
+     `cargo run --release --example manhattan -- 600 300 0.5 1.0 > manhattan.jsonl`
+   - Standalone synthetic recording from `traffic-view-api` (no simulation core):
+     `cargo run --release -p traffic-view-api --example demo_recording -- 120 0.5 > synth.jsonl`
+     (arguments: duration in seconds, seconds between frames)
+2. Open `viewer/index.html` in a browser. Drop the `.jsonl` file on the page, or
    click **Open**. When the page is served over HTTP, `index.html?src=demo.jsonl`
    also works.
 
@@ -44,7 +45,9 @@ metre, agents use the simple debug shapes so a whole city stays readable.
   lanes, stop bars, yield lines (triangles), continental (zebra) crossings,
   signalised crossings, lane-use arrows, BUS ONLY words, bike lane symbols.
 - Signs: STOP, ALL WAY plaque, YIELD, SPEED LIMIT, DO NOT ENTER, pedestrian
-  crossing. A sign face is true size, but never smaller than 18 pixels.
+  crossing, railway crossing. Signs are hidden below 1.5 pixels per metre;
+  above that, a sign face is true size with a minimum of 8 to 18 pixels
+  (scaling with zoom).
 - Signal heads: 3-lamp vehicle heads; pedestrian heads with a walking person,
   a raised hand, or a flashing hand.
 - Vehicles: compact cars, sedans, wagons, SUVs and pickups (body type from
@@ -74,8 +77,9 @@ metre, agents use the simple debug shapes so a whole city stays readable.
   long with 30 ft gaps, signs in mph.
 - **International**: white lines, Vienna-convention signs, km/h.
 
-**Trees, lights, shelters, varied people** turns the decoration on or off.
-The simulation does not model these things.
+**Trees, lights, shelters, varied people** turns decoration (including
+auto-generated decorative buildings) on or off. The simulation does not model
+these things.
 
 Markings are derived from lane geometry, the connector `turn` field, signal
 heads and the network `signs` (see the top of `detailed.js`).
@@ -105,10 +109,10 @@ the checks.
   Underground agents are faded and can be hidden. Junction movement paths
   (connectors) are thin guide lines.
 - **Checks:** agents whose footprints overlap get a red ring. "Scan all
-  frames" lists every frame with an overlap; click one to jump to it.
-  Pedestrian-to-pedestrian overlaps and overlaps between an underground and a
-  surface agent are not faults and are not reported (same rules as
-  `traffic_view_api::find_overlaps`).
+  frames" counts every frame with an overlap and lists up to the first 500;
+  click one to jump to it. Pedestrian-to-pedestrian overlaps and overlaps
+  between an underground and a surface agent are not faults and are not
+  reported (same rules as `traffic_view_api::find_overlaps`).
 
 ## Recording format (schema version 1)
 
@@ -121,10 +125,12 @@ life, because the viewer interpolates between frames by id. The Rust types in
 
 Optional fields (added in schema version 1, old files stay valid):
 - `network.signs`: `{id, kind, position, heading, lane, value}`. `kind` is
-  `stop`, `all_way_stop`, `yield`, `speed_limit`, `no_entry` or
-  `pedestrian_crossing`; an unknown kind reads as `other`. `heading` is the
-  travel direction of the traffic that the sign controls. `value` is the
-  speed limit in m/s.
+  `stop`, `all_way_stop`, `yield`, `speed_limit`, `no_entry`,
+  `pedestrian_crossing` or `railway_crossing`; an unknown kind reads as
+  `other`. Where a recording has no `railway_crossing` signs, the viewer adds
+  crossbucks at the level crossings it finds. `heading` is the travel
+  direction of the traffic that the sign controls. `value` is the speed limit
+  in m/s.
 - `lane.turn` on connectors: `straight`, `left`, `right` or `u_turn`.
   Without it, the viewer uses the connector geometry.
 - `lane.elevation`: height of the lane surface above the local ground at
@@ -137,8 +143,6 @@ Optional fields (added in schema version 1, old files stay valid):
 - `network.buildings`: `{id, kind, footprint, height, roof, name}`. `kind`
   is `house`, `shop`, `apartment`, `office`, `industrial`, `civic`,
   `station`, `parking` (or `other`); `roof` is `flat`, `gable` or `hip`.
-- Sign kind `railway_crossing` (crossbuck). Where a recording has none, the
-  viewer adds them at the level crossings it finds.
 
 ## For the simulation core
 
