@@ -389,11 +389,19 @@
     const px = 1 / cam.scale;
     const byKind = $("colourMode").value === "kind";
     const showUnder = $("optUnder").checked;
-    const sorted = agents.slice().sort((a, b) => ((b.flags | 0) & FLAG.UNDERGROUND) - ((a.flags | 0) & FLAG.UNDERGROUND));
+    // Draw order: underground first, then people, cycles, cars, large vehicles.
+    const sorted = agents.slice().sort((a, b) => drawRank(a) - drawRank(b));
+    const detailed = useDetailed() && cam.scale >= 2;
+    const dopt = { leftHand: !!(rec.network.left_hand_traffic), t: cur };
     for (const a of sorted) {
       const fl = a.flags | 0;
       const under = fl & FLAG.UNDERGROUND;
       if (under && !showUnder) continue;
+      if (detailed) {
+        window.TrafficDetailed.drawAgent(ctx, a, dopt, byKind ? null : speedColour(a.speed));
+        drawRings(a, bad, px);
+        continue;
+      }
       ctx.globalAlpha = under ? 0.35 : 1;
       const col = byKind ? (AGENT_COLOUR[a.kind] || "#ccc") : speedColour(a.speed);
       ctx.fillStyle = col;
@@ -429,20 +437,33 @@
         }
       }
       ctx.globalAlpha = 1;
-      if (bad.has(a.id)) {
-        ctx.strokeStyle = "#ff3030";
-        ctx.lineWidth = Math.max(0.3, 2 * px);
-        ctx.beginPath();
-        ctx.arc(a.x, a.y, Math.max(a.length, a.width) * 0.7 + 4 * px, 0, 7);
-        ctx.stroke();
-      }
-      if (a.id === follow || (hover && a.id === hover.id)) {
-        ctx.strokeStyle = a.id === follow ? "#5aa9ff" : "#ffffff";
-        ctx.lineWidth = Math.max(0.2, 1.5 * px);
-        ctx.beginPath();
-        ctx.arc(a.x, a.y, Math.max(a.length, a.width) * 0.6 + 3 * px, 0, 7);
-        ctx.stroke();
-      }
+      drawRings(a, bad, px);
+    }
+  }
+
+  const RANK = { pedestrian: 1, bike: 2, e_scooter: 2, car: 3, truck: 4, bus: 4, tram: 5, train: 5 };
+  function drawRank(a) {
+    return ((a.flags | 0) & FLAG.UNDERGROUND ? 0 : 10) + (RANK[a.kind] || 3);
+  }
+  function useDetailed() {
+    return $("styleMode").value === "detailed" && !!window.TrafficDetailed;
+  }
+
+  // Overlap ring (fault) and follow / hover ring.
+  function drawRings(a, bad, px) {
+    if (bad.has(a.id)) {
+      ctx.strokeStyle = "#ff3030";
+      ctx.lineWidth = Math.max(0.3, 2 * px);
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, Math.max(a.length, a.width) * 0.7 + 4 * px, 0, 7);
+      ctx.stroke();
+    }
+    if (a.id === follow || (hover && a.id === hover.id)) {
+      ctx.strokeStyle = a.id === follow ? "#5aa9ff" : "#ffffff";
+      ctx.lineWidth = Math.max(0.2, 1.5 * px);
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, Math.max(a.length, a.width) * 0.6 + 3 * px, 0, 7);
+      ctx.stroke();
     }
   }
 
@@ -495,7 +516,7 @@
   function draw() {
     const w = canvas.width, h = canvas.height;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = "#1b1d21";
+    ctx.fillStyle = rec && useDetailed() ? window.TrafficDetailed.PAL.ground : "#1b1d21";
     ctx.fillRect(0, 0, w, h);
     if (!rec) return;
     const idx = frameIndexAt(cur);
@@ -509,8 +530,22 @@
     const bad = new Set();
     for (const [a, b] of ov) { bad.add(a); bad.add(b); }
     setWorldTransform();
-    drawNetwork();
-    drawSignals(frame);
+    if (useDetailed()) {
+      if (!rec.detail) rec.detail = window.TrafficDetailed.prepare(rec.network);
+      const o = {
+        px: 1 / cam.scale, scale: cam.scale, showUnder: $("optUnder").checked,
+        showGuides: $("optConflicts").checked, yellowCentre: $("markStyle").value === "na", now: performance.now(),
+      };
+      window.TrafficDetailed.drawNetwork(ctx, rec.network, rec.detail, o);
+      if ($("optConflicts").checked) {
+        ctx.fillStyle = "#ff00aa";
+        for (const c of rec.network.conflicts) { ctx.beginPath(); ctx.arc(c.position[0], c.position[1], 3 / cam.scale, 0, 7); ctx.fill(); }
+      }
+      window.TrafficDetailed.drawSignals(ctx, rec.network, frame.signalState, o);
+    } else {
+      drawNetwork();
+      drawSignals(frame);
+    }
     drawAgents(agents, bad);
     drawScreenOverlays(frame, agents);
     updatePanel(idx, frame, ov);
@@ -659,7 +694,7 @@
   $("fitBtn").onclick = () => { follow = null; fit(); draw(); };
   $("scanBtn").onclick = scanAll;
   $("colourMode").onchange = () => { buildLegend(); draw(); };
-  for (const id of ["optInterp", "optIds", "optUnder", "optConflicts"]) $(id).onchange = draw;
+  for (const id of ["optInterp", "optIds", "optUnder", "optConflicts", "styleMode", "markStyle"]) $(id).onchange = draw;
 
   const stage = $("stage");
   stage.addEventListener("dragover", (e) => { e.preventDefault(); $("drop").classList.add("over"); });

@@ -75,6 +75,14 @@
   </div>
   <div id="side">
     <h2>Display</h2>
+    <label>Style <select id="styleMode">
+      <option value="detailed" selected>detailed</option>
+      <option value="debug">debug</option>
+    </select></label>
+    <label>Markings <select id="markStyle">
+      <option value="intl" selected>white centre</option>
+      <option value="na">yellow centre</option>
+    </select></label>
     <label>Colour <select id="colourMode">
       <option value="kind">by agent kind</option>
       <option value="speed">by speed</option>
@@ -82,7 +90,7 @@
     <label><input type="checkbox" id="optInterp" checked> Smooth between frames</label>
     <label><input type="checkbox" id="optIds"> Show agent ids</label>
     <label><input type="checkbox" id="optUnder" checked> Show underground</label>
-    <label><input type="checkbox" id="optConflicts"> Show conflict points</label>
+    <label><input type="checkbox" id="optConflicts"> Show conflict points and paths</label>
     <div id="legend"></div>
 
     <h2>Frame</h2>
@@ -102,6 +110,7 @@
       <kbd>C</kbd> colour · wheel zoom · drag pan · click agent to follow, <kbd>Esc</kbd> stop</div>
   </div>
 </div>
+<script src="detailed.js"></script>
 <script src="viewer.js"></script>
 </body>
 </html>
