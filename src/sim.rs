@@ -149,6 +149,10 @@ pub struct Simulation {
     pub(crate) group_demand: Vec<GroupDemand>,
 }
 
+/// Smallest gap behind a mandatory lane changer at which a follower holds
+/// back for it (m).
+const COURTESY_MIN_GAP: f64 = 1.0;
+
 impl Simulation {
     pub fn new(net: Network, params: Params, seed: u64) -> Self {
         let problems = params.validate();
@@ -457,6 +461,7 @@ impl Simulation {
             transit,
             reservation: None,
             lc_side: 0.0,
+            lc_aborted: false,
             agent_key: key,
             driver,
         };
@@ -515,12 +520,26 @@ impl Simulation {
         // Position and lateral offset are measured in the sibling's own frame
         // (the paths separate inside the zone; a kerb-side rider on a far turn
         // swings across the straight path).
+        // The copy spans the projections of both ends of the body: on a turn
+        // the body is at an angle to the sibling, and its rear end (not the
+        // front) may be the part that still reaches across the sibling path.
         for &(other, z) in &self.net.lanes[v.lane].diverge {
             if v.s - v.driver.length < z {
                 let (front, _) = self.net.lane_pose(v.lane, v.s, v.lat);
-                let (s_o, left) = self.net.lanes[other].geom.project(front);
-                let lat_o = -self.net.kerb_sign() * left;
-                self.occ[other].push(Occ { pos: s_o, lat: lat_o, main: false, diverge: true, ..base });
+                let (rear, _) = self.net.lane_pose(v.lane, (v.s - v.driver.length).max(0.0), v.lat);
+                let g = &self.net.lanes[other].geom;
+                let ((sf, lf), (sr, lr)) = (g.project(front), g.project(rear));
+                let (lo, hi) = (sf.min(sr), sf.max(sr));
+                let k = -self.net.kerb_sign();
+                self.occ[other].push(Occ {
+                    pos: hi,
+                    len: (hi - lo).max(0.5),
+                    lat: k * (lf + lr) / 2.0,
+                    width: v.driver.width + (lf - lr).abs(),
+                    main: false,
+                    diverge: true,
+                    ..base
+                });
             }
         }
         // Tails: the body may extend back over up to two previous lanes.
@@ -564,6 +583,15 @@ impl Simulation {
         }
     }
 
+    /// A rider and a motor vehicle side by side (the other's rear is beside
+    /// my front: the caller checks that) whose bodies do not touch: the
+    /// other is beside me, not ahead. The passing clearance of
+    /// `lat_overlap` applies to a rider ahead, not to one that is alongside
+    /// already (else the two wait for each other at the stop line).
+    pub(crate) fn beside_not_ahead(&self, me: &Vehicle, my_lat: f64, o: &Occ) -> bool {
+        me.class.is_micro() != o.micro && (my_lat - o.lat).abs() >= (me.driver.width + o.width) / 2.0 + 0.1
+    }
+
     /// Lateral overlap test between a vehicle and an occupancy entry.
     pub(crate) fn lat_overlap(&self, me: &Vehicle, my_lat: f64, o: &Occ) -> bool {
         // Two motor vehicles in one lane always interact: a car that has begun a
@@ -585,6 +613,12 @@ impl Simulation {
         // centre (lat 0): a micro-vehicle treats it as in its path already,
         // or it would ride on alongside until the car cuts in close ahead.
         if me.class.is_micro() && !o.micro && o.main && self.vehicles[o.veh].lc_from.is_some() && my_lat.abs() < reach {
+            return true;
+        }
+        // The same from the other side: a motor vehicle that is changing
+        // lanes ends at the lane centre, so a rider it would then overlap is
+        // already ahead of it (or it slides in beside the rider).
+        if !me.class.is_micro() && o.micro && me.lc_from.is_some() && o.lat.abs() < reach {
             return true;
         }
         (my_lat - o.lat).abs() < reach
@@ -785,17 +819,26 @@ impl Simulation {
                     if o.veh == id {
                         continue;
                     }
-                    if first && o.pos <= pos0 {
+                    if first && !self.is_ahead(id, lane0, pos0, o) {
                         continue;
                     }
                     if !self.lat_overlap(v, lat, o) {
                         continue;
                     }
                     let gap = base + o.pos - o.len;
+                    if gap < 0.0 && self.beside_not_ahead(v, lat, o) {
+                        continue;
+                    }
                     emit(gap, o.v, o.a, &mut acc);
                     leader_gap = leader_gap.min(gap);
-                    found = true;
-                    break;
+                    // A micro-vehicle ahead may ride beside the lane centre
+                    // (kerb position, a slow lateral move after a lane
+                    // change): someone further ahead can still be in my
+                    // path. Only a motor vehicle ends the search.
+                    if !o.micro {
+                        found = true;
+                        break;
+                    }
                 }
             }
             // Conflict areas ahead (safety net for the reservation logic): stop
@@ -869,7 +912,11 @@ impl Simulation {
             }
             let pos_o = self.net.map_pos(from, o.s, lane0);
             let gap = pos_o - o.driver.length - pos0;
-            if gap > 0.0 && gap < 40.0 {
+            // Closer than the changer needs (the body-fit check keeps 0.5 m
+            // clear) the gap cannot open by waiting: holding back would only
+            // freeze both (a standstill follower right at the rear of a bus
+            // that waits for it).
+            if gap > COURTESY_MIN_GAP && gap < 40.0 {
                 let a = acc_model(&p, speed, v0, gap, o.v, o.a);
                 if a > -self.params.mobil.courtesy_decel && a < acc {
                     acc = a;
@@ -958,7 +1005,9 @@ impl Simulation {
                         continue;
                     }
                     a = a.min(acc_model(&p, v.v, v0, o.pos - o.len - pos, o.v, o.a));
-                    break;
+                    if !o.micro {
+                        break;
+                    }
                 }
             }
             self.accel[id] = a;
@@ -1028,9 +1077,15 @@ impl Simulation {
                 v.s -= len;
                 v.tail = [Some(lane), v.tail[0]];
                 v.lane = next;
-                v.lc_from = None;
+                let was_changing = v.lc_from.take().is_some();
+                v.lc_aborted = false;
                 if !v.class.is_micro() {
                     v.lat = 0.0;
+                } else if was_changing {
+                    // Safety net (a rider that could not stop before the line
+                    // mid-change): the body moves into the new lane.
+                    let max = (self.net.lanes[next].width - v.driver.width) / 2.0;
+                    v.lat = v.lat.clamp(-max.max(0.0), max.max(0.0));
                 }
                 if self.net.lanes[next].is_connector() {
                     self.conn_last_entry[next] = self.time + dt;
@@ -1169,6 +1224,29 @@ impl Simulation {
     /// Vehicles on a lane, front first: (id, front position).
     pub fn lane_vehicles(&self, lane: LaneId) -> Vec<(VehicleId, f64)> {
         self.occ[lane].iter().filter(|o| o.main).map(|o| (o.veh, o.pos)).collect()
+    }
+
+    /// True if occupant `o` of `lane` is ahead of vehicle `id` at `pos`.
+    /// A diverge copy of a vehicle on a sibling connector (same start) is
+    /// compared by that vehicle's own position on its connector: the copy is
+    /// mapped into this lane's frame, and two side-by-side riders whose paths
+    /// cross could each see the other's copy a few centimetres ahead and
+    /// wait for ever. Equal positions: the lower id goes first.
+    fn is_ahead(&self, id: VehicleId, lane: LaneId, pos: f64, o: &Occ) -> bool {
+        if o.diverge {
+            let other = &self.vehicles[o.veh];
+            let (me, ol) = (&self.net.lanes[lane], &self.net.lanes[other.lane]);
+            if me.is_connector() && ol.is_connector() && other.lane != lane && ol.from_lane == me.from_lane {
+                return other.s > pos || (other.s == pos && o.veh < id);
+            }
+        }
+        o.pos > pos
+    }
+
+    /// Every body on a lane (main entries, lane-change shadows, tails and
+    /// diverge copies), front first. For debugging and tools.
+    pub fn lane_occupancy(&self, lane: LaneId) -> &[Occ] {
+        &self.occ[lane]
     }
 
     pub fn aspect_of_crossing(&self, x: CrossingId) -> Option<Aspect> {

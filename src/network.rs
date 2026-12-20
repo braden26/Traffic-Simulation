@@ -462,10 +462,19 @@ pub fn acute_end_setback(cos: f64, h_self: f64, h_other: f64) -> f64 {
 }
 
 /// Smallest distance from `p` to the body (length `len`, width `width`) of a
-/// vehicle that drives along `path` (extended straight at both ends), with
-/// its centre on the path half a length behind the front and its axis along
-/// the rear-to-front chord. Negative if `p` is inside the body.
+/// vehicle that drives along `path` (see `body_distance`). Negative if `p` is
+/// inside the body at some point.
 fn swept_body_distance(path: &Polyline, p: Vec2, len: f64, width: f64) -> f64 {
+    let total = path.length();
+    let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
+    (0..=steps).map(|k| body_distance(path, (total + len) * k as f64 / steps as f64, len, width, p)).fold(f64::INFINITY, f64::min)
+}
+
+/// Distance from `p` to the body of a vehicle (length `len`, width `width`)
+/// whose front is at `s` on `path` (extended straight at both ends): the body
+/// lies along the chord from the path point a length behind the front to the
+/// front (as drawn, see snapshot::vehicle_pose). Negative if `p` is inside.
+fn body_distance(path: &Polyline, s: f64, len: f64, width: f64, p: Vec2) -> f64 {
     let total = path.length();
     let at = |s: f64| -> Vec2 {
         if s < 0.0 {
@@ -476,18 +485,16 @@ fn swept_body_distance(path: &Polyline, p: Vec2, len: f64, width: f64) -> f64 {
             path.point_at(s)
         }
     };
-    let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
-    let mut best = f64::INFINITY;
-    for k in 0..=steps {
-        let s = (total + len) * k as f64 / steps as f64;
-        let (front, rear, mid) = (at(s), at(s - len), at(s - len / 2.0));
-        let axis = (front - rear).normalized();
-        let q = p - mid;
-        let (a, b) = (q.dot(axis).abs() - len / 2.0, q.dot(axis.perp_left()).abs() - width / 2.0);
-        let d = if a <= 0.0 && b <= 0.0 { a.max(b) } else { Vec2::new(a.max(0.0), b.max(0.0)).length() };
-        best = best.min(d);
+    let (front, rear) = (at(s), at(s - len));
+    let mid = (front + rear) * 0.5;
+    let axis = (front - rear).normalized();
+    let q = p - mid;
+    let (a, b) = (q.dot(axis).abs() - len / 2.0, q.dot(axis.perp_left()).abs() - width / 2.0);
+    if a <= 0.0 && b <= 0.0 {
+        a.max(b)
+    } else {
+        Vec2::new(a.max(0.0), b.max(0.0)).length()
     }
-    best
 }
 
 /// One road end at a node (a road = link plus its reverse link).
@@ -648,8 +655,11 @@ impl Network {
                             if std::ptr::eq(ei, ej) {
                                 continue;
                             }
-                            let hi = ei.half_left.max(ei.half_right);
-                            let hj = ej.half_left.max(ej.half_right);
+                            // With crossings, the sidewalk ends and the crossing
+                            // ends must keep clear of the other road too.
+                            let walk = |e: &RoadEnd| if crossing_nodes[n] { e.sidewalk_left.max(e.sidewalk_right) } else { 0.0 };
+                            let hi = ei.half_left.max(ei.half_right) + walk(ei);
+                            let hj = ej.half_left.max(ej.half_right) + walk(ej);
                             t = t.max(acute_end_setback(far_dir(ei).dot(far_dir(ej)), hi, hj));
                         }
                         t
@@ -888,9 +898,44 @@ impl Network {
                             local.push((a, c, m));
                         }
                     };
+                    // A cycle lane with general traffic lanes on the side
+                    // of the turn (a left-side protected lane and a right
+                    // turn) gets no turn connector: the rider would have to
+                    // cross every traffic lane inside the junction. Real
+                    // riders merge early or turn in two stages, which the
+                    // model does not have; the router finds another way.
+                    let crosses_motor = |a: LaneId, kerb_side: bool| -> bool {
+                        let idx = self.lanes[a].index;
+                        let lanes = &self.links[il].lanes;
+                        let others: Vec<LaneId> = if kerb_side { lanes[..idx].to_vec() } else { lanes[idx + 1..].to_vec() };
+                        cat == modes::MICRO && others.iter().any(|&q| self.lanes[q].modes & modes::MOTOR != 0)
+                    };
+                    // A cycle-only lane on the turn side of the motor lanes
+                    // turns into the nearest out lane, so motor traffic turns
+                    // into the next one (two turning lanes side by side,
+                    // no merge).
+                    let cycle_lane_beside = |a: LaneId, kerb_side: bool| -> bool {
+                        let idx = self.lanes[a].index;
+                        let lanes = &self.links[il].lanes;
+                        let others = if kerb_side { &lanes[..idx] } else { &lanes[idx + 1..] };
+                        cat == modes::MOTOR
+                            && outs.len() >= 2
+                            && others.iter().any(|&q| self.lanes[q].modes & modes::MICRO != 0 && self.lanes[q].modes & modes::MOTOR == 0)
+                    };
                     match turn {
-                        Turn::Near => add(ins[0], outs[0]),
-                        Turn::Far => add(*ins.last().unwrap(), *outs.last().unwrap()),
+                        Turn::Near => {
+                            if !crosses_motor(ins[0], true) {
+                                let o = if cycle_lane_beside(ins[0], true) { outs[1] } else { outs[0] };
+                                add(ins[0], o)
+                            }
+                        }
+                        Turn::Far => {
+                            let a = *ins.last().unwrap();
+                            if !crosses_motor(a, false) {
+                                let o = if cycle_lane_beside(a, false) { outs[outs.len() - 2] } else { *outs.last().unwrap() };
+                                add(a, o)
+                            }
+                        }
                         Turn::Straight => {
                             for (i, &a) in ins.iter().enumerate() {
                                 let c = outs[i.min(outs.len() - 1)];
@@ -1016,13 +1061,27 @@ impl Network {
                 // Inside the junction area the turning paths sweep the corners:
                 // move the sidewalk end (and so the crossing end) outwards until
                 // it keeps clear of every connector lane.
+                // Lanes of the other roads at this node: a push must not move
+                // the point onto one of them (a skewed road next to the
+                // corner); then the point moves back along its own road.
+                let others: Vec<LaneId> = road_ends[n]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != k)
+                    .flat_map(|(_, e2)| [e2.inbound, e2.outbound].into_iter().flatten())
+                    .flat_map(|l| self.links[l].lanes.clone())
+                    .collect();
+                let on_road = |net: &Network, p: Vec2, half_w: f64| -> bool {
+                    others.iter().any(|&q| net.lanes[q].geom.distance_to(p) < net.lanes[q].width / 2.0 + half_w + 0.2)
+                };
                 let clear = |net: &Network, mut p: Vec2, out: Vec2, half_w: f64| -> Vec2 {
-                    for _ in 0..8 {
+                    for _ in 0..16 {
                         let need = net.connector_clearance_deficit(n, p, half_w, design);
                         if need <= 0.0 {
                             break;
                         }
-                        p = p + out * (need + 0.05);
+                        let q = p + out * (need + 0.05);
+                        p = if on_road(net, q, half_w) { p + e.dir * (need + 0.05) } else { q };
                     }
                     p
                 };

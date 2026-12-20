@@ -16,6 +16,7 @@ pub mod geom;
 pub mod junction;
 pub mod lane_change;
 mod lane_sim;
+pub mod manhattan;
 pub mod network;
 pub mod params;
 pub mod ped_sim;

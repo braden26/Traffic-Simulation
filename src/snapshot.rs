@@ -250,6 +250,13 @@ fn sign_shapes(net: &Network) -> Vec<SignShape> {
     let place = |lane: usize, cands: &mut dyn Iterator<Item = (f64, f64)>| -> Option<(Vec2, f64)> {
         cands.map(|(s, off)| kerb_point(lane, s, off)).find(|&(p, _)| is_clear(p))
     };
+    // Speed limits of the motor links into each node.
+    let mut in_limits: Vec<Vec<f64>> = vec![Vec::new(); net.nodes.len()];
+    for link in &net.links {
+        if link.lanes.iter().any(|&l| net.lanes[l].modes & modes::MOTOR != 0) {
+            in_limits[link.to].push(link.speed_limit);
+        }
+    }
     for link in &net.links {
         // The kerb lane of this link that carries motor traffic.
         let Some(&kerb_lane) = link.lanes.iter().find(|&&l| net.lanes[l].modes & modes::MOTOR != 0) else {
@@ -290,8 +297,13 @@ fn sign_shapes(net: &Network) -> Vec<SignShape> {
                 }
             }
         }
-        // Speed limit sign near the start of links long enough to need one.
-        if lane.length >= 40.0 {
+        // Speed limit sign (MUTCD R2-1) where the limit changes: on a link
+        // that enters the area or that a road with another limit leads into.
+        // (A sign on every block of a city grid with one limit hides the
+        // map.) Only on links long enough to need one.
+        let ins = &in_limits[link.from];
+        let change = net.nodes[link.from].boundary || ins.is_empty() || ins.iter().any(|&v| (v - link.speed_limit).abs() > 0.01);
+        if lane.length >= 40.0 && change {
             // Near the start; further along where a ramp or another lane is
             // in the way.
             let len = lane.length;
@@ -333,10 +345,12 @@ fn point_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) 
     }
 }
 
-/// Centre and heading of a vehicle body. The centre is the path point half
-/// a length behind the front (the body stays in its lane, also for long
-/// vehicles in a turn); the heading is the direction from the rear point to
-/// the front point on the path.
+/// Centre and heading of a vehicle body. Front and rear are points on the
+/// path one body length apart; the body lies along the chord between them
+/// (centre at the chord midpoint, heading from rear to front). On a turn the
+/// middle of a long vehicle so cuts the inside of the curve a little, as the
+/// rear axle of a real one does, and the ends stay on the path: no outward
+/// swing into the next lane. (The real rear end tracks further inside.)
 /// Lateral offset to draw a vehicle at. A bus in a bay has left the travel
 /// lane (it is not in the lane's occupancy index): draw it one lane width
 /// further to the kerb side, so it does not seem to block the lane. (The walk
@@ -353,7 +367,7 @@ pub fn vehicle_pose(sim: &Simulation, v: &crate::vehicle::Vehicle) -> (crate::ge
     let lat = draw_lat(sim, v);
     let (front, h_front) = sim.net.lane_pose(v.lane, v.s, lat);
     let rear = point_behind_front(sim, v, v.driver.length);
-    let centre = point_behind_front(sim, v, v.driver.length / 2.0);
+    let centre = (front + rear) * 0.5;
     let d = front - rear;
     let heading = if d.length() > 1e-6 { d.y.atan2(d.x) } else { h_front };
     (centre, heading)

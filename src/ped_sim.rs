@@ -367,7 +367,8 @@ impl Simulation {
                 }
             }
             // Safety net on a crossing: do not step into a lane strip that a
-            // vehicle body occupies now (the vehicle may have slowed after the
+            // vehicle body occupies now, or that a committed vehicle that can
+            // no longer stop will reach first (it may have slowed after my
             // commit). Wait at the strip edge until it is clear.
             if let Some(x) = edge.crossing {
                 for k in &self.net.crossings[x].conflicts {
@@ -383,7 +384,15 @@ impl Simulation {
                     let vehicle_due = self.users_of_connector(c).into_iter().any(|u| {
                         let w = &self.vehicles[u];
                         let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
-                        committed && self.vehicle_window(u, c, k.other_begin, k.other_end, true).is_some_and(|win| win.t_in < t_clear + h)
+                        // A vehicle that can still stop before the strip
+                        // yields: it stops for a pedestrian on its zone. Only
+                        // a vehicle that cannot stop holds me (else the two
+                        // can wait for each other).
+                        let d = self.dist_to_connector(u, c).unwrap_or(0.0) + k.other_begin;
+                        let can_stop = w.v < 0.5 || d > w.v * w.v / (2.0 * 3.0) + 0.5 * w.v;
+                        committed
+                            && !can_stop
+                            && self.vehicle_window(u, c, k.other_begin, k.other_end, true).is_some_and(|win| win.t_in < t_clear + h)
                     });
                     if vehicle_due || self.path_occupied(PathRef::Lane(c), k.other_begin, k.other_end, usize::MAX) {
                         let st = zb - p.radius - 0.05;

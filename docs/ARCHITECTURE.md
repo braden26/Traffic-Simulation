@@ -28,7 +28,8 @@ values not re-read, [D] are design choices.
 | `transit` | Bus and tram lines, stops, TCQSM dwell. |
 | `rail` | Rail lines on their own track: fixed block or moving block, braking curves, stations. |
 | `routing` | A* on smoothed travel times with per-agent noise; walk paths. |
-| `scenarios` | Test networks (grid, signal approach, ring, T junction). |
+| `scenarios` | Test networks (grid, signal approach, ring, T junction) and the demo city. |
+| `manhattan` | Midtown Manhattan demonstration scenario (34th-57th St, 12th-1st Ave) from NYC open data and OpenStreetMap. |
 | `snapshot` | Read-only network and frame snapshots for renderers. |
 | `view` | Bridge from `snapshot` to the renderer-neutral `traffic-view-api` crate (graphics workstream). |
 
@@ -90,6 +91,17 @@ lane always interact (no lateral filtering), so a lane changer is a leader for
 the new follower at once. The new-follower search includes vehicles upstream
 on connectors into the target lane.
 
+A bicycle or e-scooter keeps its lateral position when it changes lanes and
+moves sideways at its own rate. The change ends only when its body is inside
+the new lane; until then it keeps the shadow in the old lane, checks road
+users in both lanes before each sideways step, and does not commit to a
+connector. A rider that stays stopped for 8 s in a held change gives it up:
+the return to the old lane is itself a lane change (shadow in the lane given
+up), which is not given up a second time. A rider and a motor vehicle side
+by side whose bodies do not touch are beside each other, not leader and
+follower (the passing clearance applies only to a rider ahead); otherwise
+the two can wait for each other at a stop line.
+
 ## 5. Junctions
 
 Connectors are Bezier lanes inside the junction. Conflict areas between
@@ -124,7 +136,16 @@ vehicle of a queue may commit. `may_commit` checks, in order:
    courtesy crossings: logit by design and speed).
 
 A deadlock token goes to the longest-waiting vehicle at a node (at a signal,
-only one with a green aspect); with the token, stopped foes are ignored.
+only one with a green aspect, and only one with room on its exit); with the
+token, foes that are stopped or can still stop comfortably are ignored.
+Do-not-block-the-box room counts a moving vehicle on the exit lane as gone
+only if it holds a commit for a connector with no signal, or can no longer
+stop before its line (a vehicle that may stop at a red signal stays in the
+storage). At a signal, a merge (two movements into one lane) has a courtesy
+rule: after a yielding vehicle has waited 12 s at the line with a green
+aspect, the priority stream lets it in. A permissive left turn that has
+waited more than 5 s at the line may clear at amber when its foes stop.
+A vehicle stopped behind a courtesy gap of 1 m or less is not held by it.
 Safety nets in `path_accel` stop a vehicle before any conflict area that is
 occupied, or that a committed user of the other path reaches first.
 
@@ -158,7 +179,10 @@ violation (early impatience, then a hazard rate). At unsignalised crossings
 stopped uncommitted vehicles count as yielding. A commit expires after 4 s if
 the pedestrian has not stepped on. On the crossing a pedestrian stops at the
 edge of a lane strip that a vehicle occupies or that a committed vehicle will
-reach before the pedestrian clears it.
+reach before the pedestrian clears it and that can no longer stop (a vehicle
+that can still stop yields to the pedestrian on the crossing, so the two do
+not wait for each other). Crossing ends and corner walkways keep clear of the
+lanes of every road at the node, not only of the connectors.
 
 Driver yield probability (pass 7 Section 2.2): logit of the zebra value
 (legal priority, default 0.404 US) or the courtesy value (0.20), plus design
@@ -186,7 +210,13 @@ added to the dwell.
 `snapshot` gives a read-only network snapshot and per-frame agent states
 (ids: vehicles = unique agent key; pedestrians `(1 << 40) + key`; trains
 `(2 << 40) + id`). Vehicle pose: centre on the path half a length behind the
-front (through tail lanes), heading from the rear point to the front point.
+front (through tail lanes) projected to the chord midpoint between the
+rear point and the front point, heading from the rear point to the front
+point. On a curve the body cuts the inside of the arc and never swings out
+over the lane beside it. A diverge copy covers the whole body (front and
+rear projected into the sibling connector). Speed limit signs are placed only
+where the limit changes (a link that enters the area or that a road with
+another limit leads into), not on every block.
 `view::ViewBridge` maps this to the `traffic-view-api` crate (workspace
 member, from the graphics workstream); `examples/record.rs` writes a JSON
 Lines recording for the browser viewer in `viewer/`; `examples/demo.rs`
@@ -196,6 +226,10 @@ street, a T junction with a stop sign, a street at 30 degrees, a Y junction,
 a single-lane roundabout, a freeway with a deceleration lane, off-ramp,
 on-ramp and acceleration lane (eastbound only: the viewer has no bridges),
 a subway loop, cars, bicycles, e-scooters, pedestrians).
+`examples/manhattan.rs` records the Midtown scenario
+(`manhattan::midtown_scaled`, arguments: seconds, warm-up, frame interval,
+demand scale) and checks every frame with `find_overlaps`. Demand levels
+for the demo page: 0.4 light, 0.7 moderate, 1.0 normal, 1.2 rush hour.
 `NetworkBuilder::set_end_offsets` shifts a link's reference line at its
 end nodes so that the lanes of joining links line up (lane add or drop,
 ramps); `Network::map_pos` maps a position to a neighbouring lane by
@@ -213,6 +247,11 @@ width to the kerb side (`snapshot::draw_lat`).
 - `tests/view_overlaps.rs`: independent 2D footprint check with
   `traffic_view_api::find_overlaps` on every frame (grids and the demo
   city).
+- `tests/manhattan.rs`: the Midtown network builds and a 150 s run at
+  0.7 demand has no footprint overlap, red run, conflict-area overlap or
+  pedestrian conflict, with cars, buses, bikes, e-scooters, pedestrians and
+  trains in the frames. The long checks (one hour at 0.7, 1.0, 1.2 and 1.4)
+  are run with `examples/manhattan.rs`.
 
 Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 `examples/debug_stuck.rs`, `scan_overlaps.rs`, `check_kerbs.rs`,
@@ -251,5 +290,14 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 - Research pass 9 backlog: traffic devices as data (humps, tables, cushions,
   bumps), all-way stop headways by case, tolls, ramp meters, RRFB, enforcement
   level, level crossing closure, work zones.
+- Midtown Manhattan demo simplifications: no Park Avenue Viaduct, First
+  Avenue tunnel (its lanes are on the surface road), FDR Drive or Lincoln
+  Tunnel helix (the viewer has no levels; tunnels are gateways at their
+  portal roads); no trucks, parking, curb deliveries or bus lanes; four
+  subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
+  westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
+  At 1.0 and 1.2 the network runs steady for one hour; at 1.4 queues grow
+  (over capacity, about 4,000 vehicles), the expected gridlock limit is
+  about 1.3 times normal demand.
 - TCQSM 4th edition rail values and HCM 7th edition exhibits were not readable
   (research pass 7 open items).

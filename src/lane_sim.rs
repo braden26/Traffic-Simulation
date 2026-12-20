@@ -7,6 +7,9 @@ use crate::network::LaneId;
 use crate::sim::{Occ, Simulation};
 use crate::vehicle::{DriverType, Vehicle, VehicleId};
 
+/// Seconds a stalled micro-vehicle keeps trying to finish a lane change.
+const MICRO_LC_GIVE_UP: f64 = 8.0;
+
 impl Simulation {
     // ------------------------------------------------------------------
     // Lane changes (MOBIL + mandatory changes)
@@ -192,6 +195,7 @@ impl Simulation {
             let v = &mut self.vehicles[id];
             v.lc_from = Some(old);
             v.lc_side = side;
+            v.lc_aborted = false;
             v.lane = n;
             v.s = pos_n;
             v.lat -= side * spacing;
@@ -209,6 +213,7 @@ impl Simulation {
     // ------------------------------------------------------------------
 
     pub(crate) fn lateral_update(&mut self, dt: f64) {
+        let mut aborts = Vec::new();
         for id in 0..self.vehicles.len() {
             if !self.vehicles[id].alive {
                 continue;
@@ -224,6 +229,13 @@ impl Simulation {
             } else {
                 1.0
             };
+            // A rider whose sideways move has been held up while it waits
+            // (two riders that swap lanes side by side block each other) gives
+            // up the change: its body never left the old lane.
+            if micro && v.lc_from.is_some() && !v.lc_aborted && target == v.lat && v.v < 0.5 && v.stuck_time > MICRO_LC_GIVE_UP {
+                aborts.push(id);
+                continue;
+            }
             let dl = target - v.lat;
             let step = rate * dt;
             let new_lat = if dl.abs() <= step { target } else { v.lat + step * dl.signum() };
@@ -231,12 +243,49 @@ impl Simulation {
             if micro && v.lc_from.is_none() && !self.lat_free(id, new_lat) {
                 continue;
             }
+            // A lane change ends only when the body is inside the new lane: a
+            // micro-vehicle that halts its sideways move (someone alongside)
+            // keeps its shadow in the old lane until it is clear of it.
+            let half = self.net.lanes[lane].width / 2.0;
             let v = &mut self.vehicles[id];
             v.lat = new_lat;
-            if v.lc_from.is_some() && (v.lat - target).abs() < 0.05 {
+            let inside = !micro || v.lat.abs() + v.driver.width / 2.0 <= half + 0.05;
+            if v.lc_from.is_some() && (v.lat - target).abs() < 0.05 && inside {
                 v.lc_from = None;
+                v.lc_aborted = false;
             }
         }
+        for id in aborts {
+            self.abort_lane_change(id);
+        }
+    }
+
+    /// Return a vehicle that is part-way through a lane change to its old
+    /// lane. The body still overlaps both lanes, so the return is itself a
+    /// lane change (shadow in the lane given up) that ends when the body is
+    /// back inside the old lane.
+    fn abort_lane_change(&mut self, id: VehicleId) {
+        let v = &self.vehicles[id];
+        let Some(from) = v.lc_from else { return };
+        let lane = v.lane;
+        let side = v.lc_side;
+        let s_from = self.net.map_pos(lane, v.s, from);
+        let lat = v.lat + v.lc_side * self.net.lane_spacing(from, lane);
+        if v.committed.is_some() {
+            self.vehicles[id].committed = None;
+            self.release_reservation(id);
+        }
+        let v = &mut self.vehicles[id];
+        v.lane = from;
+        v.s = s_from;
+        v.lat = lat;
+        v.lc_from = Some(lane);
+        v.lc_side = -side;
+        v.lc_aborted = true;
+        v.last_lc_time = self.time;
+        let k = v.route_idx;
+        let pn = self.next_on_route(id, from, k);
+        self.vehicles[id].plan_next = pn;
     }
 
     /// In-lane lateral target of a bicycle or e-scooter: keep to the kerb,
@@ -287,24 +336,41 @@ impl Simulation {
         let lo = v.lat.min(lat);
         let hi = v.lat.max(lat);
         // The body is on the current lane and may extend back over tail lanes.
-        let mut lanes = vec![(v.lane, v.s)];
+        // Entries: (lane, my front position on it, offset that turns a lateral
+        // position on that lane into my frame).
+        let mut lanes = vec![(v.lane, v.s, 0.0)];
         let mut offset = 0.0;
         for t in v.tail.iter().flatten() {
             if v.s - v.driver.length + offset >= 0.0 {
                 break;
             }
             offset += self.net.lanes[*t].length;
-            lanes.push((*t, v.s + offset));
+            lanes.push((*t, v.s + offset, 0.0));
         }
-        for (lane, front) in lanes {
+        // During a lane change the body still overlaps the old lane: road
+        // users there are beside me too.
+        if let Some(from) = v.lc_from {
+            let shift = -v.lc_side * self.net.lane_spacing(from, v.lane);
+            lanes.push((from, self.net.map_pos(v.lane, v.s, from), shift));
+        }
+        for (lane, front, shift) in lanes {
             let blocked = self.occ[lane].iter().any(|o| {
-                if o.veh == id || !(o.pos > front - v.driver.length - 1.0 && o.pos - o.len < front + 1.0) {
+                // Window: alongside, or close enough ahead or behind that a
+                // sideways move into the path leaves no room to brake (the
+                // rider behind, or the road user behind me, at a comfortable
+                // deceleration).
+                let ahead = 1.0 + v.v * 0.5 + (v.v - o.v).max(0.0).powi(2) / (2.0 * 2.0);
+                // A stopped road user behind keeps only a small margin: it
+                // follows me already, and the bodies do not touch.
+                let behind = if o.v < 0.5 && v.v < 0.5 { 0.3 } else { 1.0 + o.v * 0.5 + (o.v - v.v).max(0.0).powi(2) / (2.0 * 2.0) };
+                if o.veh == id || !(o.pos > front - v.driver.length - behind && o.pos - o.len < front + ahead) {
                     return false;
                 }
+                let o_lat = o.lat + shift;
                 let half = (o.width + v.driver.width) / 2.0 + 0.2;
-                let touches = o.lat + half > lo && o.lat - half < hi;
+                let touches = o_lat + half > lo && o_lat - half < hi;
                 // Moving straight away from someone is always allowed.
-                let away = (lat - o.lat).abs() > (v.lat - o.lat).abs() && (lat - o.lat).signum() == (v.lat - o.lat).signum();
+                let away = (lat - o_lat).abs() > (v.lat - o_lat).abs() && (lat - o_lat).signum() == (v.lat - o_lat).signum();
                 touches && !away
             });
             if blocked {

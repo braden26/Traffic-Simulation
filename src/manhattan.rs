@@ -1,0 +1,952 @@
+//! Midtown Manhattan demonstration scenario: river to river from 34th Street
+//! to 57th Street (12th Avenue to 1st Avenue).
+//!
+//! Sources (downloaded 2026-12-20):
+//! - NYC street centerline (CSCL, NYC Open Data `inkn-q76z`): traffic
+//!   direction and number of travel lanes of each block, posted speeds,
+//!   missing blocks (Javits Center, Bryant Park, Grand Central Terminal,
+//!   DeWitt Clinton Park), the grade-level tunnel approach streets.
+//! - NYC bike routes (`mzxg-pwib`): protected lanes on 1st, 2nd, 3rd, 6th,
+//!   7th, 8th, 9th, 10th and 11th Avenues and on Broadway.
+//! - OpenStreetMap: positions of the avenues and streets, Broadway (open to
+//!   cars from 57th to 47th St and in two short parts south of 42nd St).
+//!
+//! Frame: metres, origin at Times Square (40.7580 N, 73.9855 W), axes turned
+//! 29 degrees so that +y points up the avenues ("Manhattan north") and +x
+//! points along the streets to the East River.
+//!
+//! Simplifications (see docs/ARCHITECTURE.md, Manhattan demo):
+//! - The viewer has no bridges or levels, so roads at other levels are left
+//!   out: the Park Avenue Viaduct (Park Avenue stops at 41st St and starts
+//!   again at 46th St), the First Avenue tunnel (its lanes are added to the
+//!   surface road), FDR Drive and the Lincoln Tunnel helix. Each tunnel is a
+//!   gateway at its grade-level portal road.
+//! - No trucks (long rigid bodies sweep outside their lane on tight turns),
+//!   no parking, no curb deliveries, no bus lanes (the core does not yet let
+//!   cars enter a bus lane to turn).
+//! - Subway lines are drawn under four avenues only: lines that cross each
+//!   other at other depths (the 7 and the E/M) are left out because the
+//!   viewer has one underground level.
+
+use crate::geom::Vec2;
+use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId};
+use crate::params::Params;
+use crate::rail::{RailLine, Signalling, Station};
+use crate::rng::SplitMix64;
+use crate::scenarios::DemoCity;
+use crate::signals::{auto_plan, ControlMode, Controller};
+use crate::sim::Simulation;
+use crate::transit::{Fare, Line};
+use crate::vehicle::VehicleClass;
+use std::collections::HashMap;
+
+const MPH: f64 = 0.44704;
+/// NYC signals in Midtown run a fixed 90 s cycle.
+pub const CYCLE: f64 = 90.0;
+/// Speed of the green wave on one-way avenues (the 25 mph limit).
+const PROGRESSION_SPEED: f64 = 25.0 * MPH;
+
+/// Streets: (number, y of the centre line in m).
+pub const STREETS: [(u32, f64); 24] = [
+    (34, -888.5),
+    (35, -805.0),
+    (36, -727.0),
+    (37, -649.0),
+    (38, -571.5),
+    (39, -491.5),
+    (40, -413.0),
+    (41, -335.0),
+    (42, -250.3),
+    (43, -164.5),
+    (44, -85.1),
+    (45, -5.6),
+    (46, 73.7),
+    (47, 153.0),
+    (48, 232.4),
+    (49, 312.0),
+    (50, 391.7),
+    (51, 470.7),
+    (52, 551.0),
+    (53, 629.3),
+    (54, 709.4),
+    (55, 790.0),
+    (56, 868.0),
+    (57, 954.8),
+];
+
+/// x of 12th Avenue at each street (it bends between 41st and 45th St and
+/// again north of 54th St).
+const TWELFTH_X: [f64; 24] = [
+    -1378.0, -1378.0, -1378.0, -1378.0, -1378.0, -1378.0, -1378.0, -1378.0, -1370.0, -1346.0, -1321.0, -1305.0, -1305.0, -1305.0, -1305.0,
+    -1305.0, -1305.0, -1305.0, -1305.0, -1305.0, -1305.0, -1320.0, -1352.0, -1380.0,
+];
+
+struct Avenue {
+    name: &'static str,
+    x: f64,
+    /// 23 blocks (34th-35th ... 56th-57th): "N4" northbound 4 lanes, "S3",
+    /// "T3" two-way 3 lanes each way, "T4/3" two-way 4 lanes northbound and
+    /// 3 southbound, "-" no road. "N4*18" repeats a token.
+    blocks: &'static str,
+    /// Protected bike lane on the left side of the one-way blocks.
+    bike: bool,
+}
+
+const AVENUES: [Avenue; 14] = [
+    Avenue { name: "12th Ave", x: -1378.0, blocks: "T4/3*12 T4*11", bike: false },
+    Avenue { name: "11th Ave", x: -1094.0, blocks: "T3*6 S5*4 S4*13", bike: true },
+    Avenue { name: "10th Ave", x: -822.0, blocks: "N4*18 N3*5", bike: true },
+    Avenue { name: "9th Ave", x: -549.0, blocks: "S4*23", bike: true },
+    Avenue { name: "8th Ave", x: -275.0, blocks: "N4*23", bike: true },
+    Avenue { name: "7th Ave", x: -1.0, blocks: "S3*6 S4*5 S5 S2 S3 S4*9", bike: true },
+    Avenue { name: "6th Ave", x: 273.0, blocks: "N4*11 N3*12", bike: true },
+    Avenue { name: "5th Ave", x: 584.0, blocks: "S4*23", bike: false },
+    Avenue { name: "Madison Ave", x: 738.0, blocks: "N2*8 N4*15", bike: false },
+    Avenue { name: "Park Ave", x: 893.0, blocks: "T2*7 -*5 T3*11", bike: false },
+    Avenue { name: "Lexington Ave", x: 1049.0, blocks: "S3*23", bike: false },
+    Avenue { name: "3rd Ave", x: 1201.0, blocks: "N4*22 N3", bike: true },
+    Avenue { name: "2nd Ave", x: 1418.0, blocks: "S5 S4 S6 S4*5 S5*12 S4 S5*2", bike: true },
+    Avenue { name: "1st Ave", x: 1647.0, blocks: "N4*23", bike: true },
+];
+
+/// Street blocks, 13 per street, west to east (12th-11th ... 2nd-1st):
+/// "E1" eastbound 1 lane, "W2", "T2" two-way 2 lanes each way, "-" none.
+const STREET_BLOCKS: [&str; 24] = [
+    "T2*4 T1 T2*8",             // 34th (wide two-way crosstown street)
+    "- W2*5 W1*5 W2 W1",        // 35th (Javits Center west of 11th)
+    "- E2*7 E1*3 E3 E2",        // 36th
+    "- W2*7 W1*3 W2 W3",        // 37th
+    "- E2*7 E1*4 E2",           // 38th
+    "- W2 W1*11",               // 39th
+    "T1 E2*3 E1*9",             // 40th
+    "W2*3 W1*3 - E1*3 E3 T1*2", // 41st (Bryant Park; eastbound east of 5th)
+    "T2*13",                    // 42nd
+    "W2*2 W1*6 -*2 W1*3",       // 43rd (Grand Central Terminal)
+    "E1*8 -*2 E1*3",            // 44th (Grand Central Terminal)
+    "W1*2 W2*9 W1*2",           // 45th (passes under the viaduct)
+    "E1*3 E2 E1*9",             // 46th
+    "W1*13",                    // 47th
+    "E1*2 E2*4 E1*7",           // 48th
+    "W1*5 W2*8",                // 49th
+    "E1*13",                    // 50th
+    "W1*13",                    // 51st
+    "E1*13",                    // 52nd
+    "- W1*12",                  // 53rd (DeWitt Clinton Park)
+    "E1*10 E2 E1*2",            // 54th
+    "W1*13",                    // 55th
+    "E1*13",                    // 56th
+    "T2*13",                    // 57th
+];
+
+/// Streets that continue east of 1st Avenue (to York Ave, Sutton Pl, FDR
+/// Drive): (street, token of the boundary stub).
+const EAST_STUBS: [(u32, &str); 17] = [
+    (34, "T2"),
+    (35, "W1"),
+    (36, "E1"),
+    (37, "W2"),
+    (38, "T1"),
+    (41, "W2"),
+    (42, "E2"),
+    (48, "E2"),
+    (49, "W2"),
+    (50, "E1"),
+    (51, "W1"),
+    (52, "T1"),
+    (53, "W1"),
+    (54, "E1"),
+    (55, "W1"),
+    (56, "E1"),
+    (57, "T2"),
+];
+
+/// Broadway, southbound, where cars may use it: (street, x).
+const BROADWAY_NORTH: [(u32, f64); 11] = [
+    (57, -182.0),
+    (56, -148.0),
+    (55, -126.0),
+    (54, -107.0),
+    (53, -99.0),
+    (52, -90.0),
+    (51, -86.0),
+    (50, -83.0),
+    (49, -79.0),
+    (48, -64.0),
+    (47, -51.0),
+];
+const BROADWAY_SOUTH_A: [(u32, f64); 3] = [(42, 49.0), (41, 73.0), (40, 95.0)];
+const BROADWAY_SOUTH_B: [(u32, f64); 4] = [(39, 120.0), (38, 140.0), (37, 163.0), (36, 192.0)];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dir {
+    /// North or east (the "forward" direction).
+    Fwd,
+    /// South or west.
+    Back,
+    Two,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Block {
+    dir: Dir,
+    /// Lanes north- or eastbound.
+    fwd: usize,
+    /// Lanes south- or westbound.
+    back: usize,
+}
+
+fn parse_token(t: &str) -> Option<Block> {
+    if t == "-" {
+        return None;
+    }
+    let (c, rest) = t.split_at(1);
+    let (a, b) = match rest.split_once('/') {
+        Some((a, b)) => (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()),
+        None => {
+            let n = rest.parse::<usize>().unwrap();
+            (n, n)
+        }
+    };
+    Some(match c {
+        "N" | "E" => Block { dir: Dir::Fwd, fwd: a, back: 0 },
+        "S" | "W" => Block { dir: Dir::Back, fwd: 0, back: a },
+        "T" => Block { dir: Dir::Two, fwd: a, back: b },
+        _ => panic!("bad block token {t}"),
+    })
+}
+
+fn expand(s: &str) -> Vec<Option<Block>> {
+    let mut out = Vec::new();
+    for t in s.split_whitespace() {
+        let (tok, n) = match t.split_once('*') {
+            Some((tok, n)) => (tok, n.parse::<usize>().unwrap()),
+            None => (t, 1),
+        };
+        for _ in 0..n {
+            out.push(parse_token(tok));
+        }
+    }
+    out
+}
+
+fn avenue_x(i: usize, j: usize) -> f64 {
+    if i == 0 {
+        TWELFTH_X[j]
+    } else {
+        AVENUES[i].x
+    }
+}
+
+fn street_index(num: u32) -> usize {
+    STREETS.iter().position(|s| s.0 == num).expect("street in the model")
+}
+
+/// Kinds of road, for lanes and sidewalks.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Avenue {
+        bike: bool,
+    },
+    Twelfth,
+    Street,
+    Broadway {
+        bike: bool,
+    },
+    /// Tunnel approach road (no bicycles).
+    Tunnel,
+}
+
+fn lanes(kind: Kind, n: usize) -> Vec<LaneSpec> {
+    let v = 25.0 * MPH;
+    match kind {
+        Kind::Avenue { bike: true } | Kind::Broadway { bike: true } => {
+            let mut l = vec![LaneSpec::motor().with_speed(v); n];
+            l.push(LaneSpec::bike().with_width(2.0));
+            l
+        }
+        Kind::Avenue { bike: false } | Kind::Broadway { bike: false } | Kind::Street => vec![LaneSpec::road().with_speed(v); n],
+        Kind::Twelfth => vec![LaneSpec::road().with_width(3.4).with_speed(30.0 * MPH); n],
+        Kind::Tunnel => vec![LaneSpec::motor().with_width(3.4).with_speed(v); n],
+    }
+}
+
+fn sidewalk(kind: Kind) -> f64 {
+    match kind {
+        Kind::Avenue { .. } => 4.5,
+        Kind::Broadway { .. } => 4.0,
+        Kind::Street => 3.5,
+        Kind::Twelfth => 3.0,
+        Kind::Tunnel => 0.0,
+    }
+}
+
+/// The Midtown network while it is built.
+struct Builder {
+    b: NetworkBuilder,
+    /// Links by (from node, to node).
+    link_of: HashMap<(NodeId, NodeId), LinkId>,
+    entries: Vec<LinkId>,
+    exits: Vec<LinkId>,
+    /// Signalised nodes.
+    signals: Vec<NodeId>,
+    /// Progression distance (m) of each signalised node along its one-way
+    /// main road, if it has one (None: no green wave).
+    wave: HashMap<NodeId, f64>,
+    /// Main-road green share at each signalised node.
+    main_share: HashMap<NodeId, f64>,
+}
+
+impl Builder {
+    fn link(&mut self, from: NodeId, to: NodeId, kind: Kind, n: usize) -> LinkId {
+        let mut s = LinkSpec::new(from, to, lanes(kind, n));
+        s.sidewalk = sidewalk(kind);
+        let l = self.b.add_link(s);
+        let old = self.link_of.insert((from, to), l);
+        assert!(old.is_none(), "two links between nodes {from} and {to}");
+        l
+    }
+
+    /// Links for one block (or a run of blocks) from `a` (south / west end)
+    /// to `c` (north / east end).
+    fn block_links(&mut self, a: NodeId, c: NodeId, blk: Block, kind: Kind) {
+        match blk.dir {
+            Dir::Fwd => {
+                self.link(a, c, kind, blk.fwd);
+            }
+            Dir::Back => {
+                self.link(c, a, kind, blk.back);
+            }
+            Dir::Two => {
+                // Bike lanes are only on one-way blocks.
+                let k = match kind {
+                    Kind::Avenue { .. } => Kind::Avenue { bike: false },
+                    other => other,
+                };
+                self.link(a, c, k, blk.fwd);
+                self.link(c, a, k, blk.back);
+            }
+        }
+    }
+
+    /// Boundary stub from `n` to a new node at `end`. `inbound` and
+    /// `outbound` lane counts (0 = no link that way).
+    fn stub(&mut self, n: NodeId, end: Vec2, kind: Kind, inbound: usize, outbound: usize) -> (Option<LinkId>, Option<LinkId>) {
+        let e = self.b.add_node(end, NodeControl::Priority);
+        let i = (inbound > 0).then(|| self.link(e, n, kind, inbound));
+        let o = (outbound > 0).then(|| self.link(n, e, kind, outbound));
+        if let Some(i) = i {
+            self.entries.push(i);
+        }
+        if let Some(o) = o {
+            self.exits.push(o);
+        }
+        (i, o)
+    }
+}
+
+/// Bus line definition: name, route as node chain, headway (s), first dispatch (s), SBS.
+struct BusPlan {
+    name: String,
+    nodes: Vec<NodeId>,
+    headway: f64,
+    first: f64,
+    select: bool,
+}
+
+/// Midtown Manhattan with all road and pedestrian demand multiplied by
+/// `demand_scale` (1.0 = normal weekday midday, about 10,000 cars per hour
+/// entering the area). Transit timetables do not change.
+pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
+    assert!(demand_scale >= 0.0, "demand_scale must not be negative");
+    // New York City: no turn on red (NYC Traffic Rules 4-03(a)(2)).
+    params.signal.turn_on_red = false;
+    let k = demand_scale;
+    let (ni, nj) = (AVENUES.len(), STREETS.len());
+    let ave_blocks: Vec<Vec<Option<Block>>> = AVENUES.iter().map(|a| expand(a.blocks)).collect();
+    let st_blocks: Vec<Vec<Option<Block>>> = STREET_BLOCKS.iter().map(|s| expand(s)).collect();
+    for (a, v) in AVENUES.iter().zip(&ave_blocks) {
+        assert_eq!(v.len(), nj - 1, "{}: block count", a.name);
+    }
+    for (s, v) in STREETS.iter().zip(&st_blocks) {
+        assert_eq!(v.len(), ni - 1, "street {}: block count", s.0);
+    }
+    let y = |j: usize| STREETS[j].1;
+    let mut m = Builder {
+        b: NetworkBuilder::new(),
+        link_of: HashMap::new(),
+        entries: vec![],
+        exits: vec![],
+        signals: vec![],
+        wave: HashMap::new(),
+        main_share: HashMap::new(),
+    };
+
+    // 1. Grid nodes: where an avenue and a street both reach the point.
+    let ave_at = |i: usize, j: usize| (j > 0 && ave_blocks[i][j - 1].is_some()) || (j < nj - 1 && ave_blocks[i][j].is_some());
+    let east_stub = |j: usize| EAST_STUBS.iter().find(|e| e.0 == STREETS[j].0).map(|e| e.1);
+    let st_at = |j: usize, i: usize| {
+        (i > 0 && st_blocks[j][i - 1].is_some()) || (i < ni - 1 && st_blocks[j][i].is_some()) || (i == ni - 1 && east_stub(j).is_some())
+    };
+    let mut grid = vec![vec![None; nj]; ni];
+    for i in 0..ni {
+        for j in 0..nj {
+            if ave_at(i, j) && st_at(j, i) {
+                let n = m.b.add_node(Vec2::new(avenue_x(i, j), y(j)), NodeControl::Signal);
+                grid[i][j] = Some(n);
+                m.signals.push(n);
+            }
+        }
+    }
+    // Points along each street: (x, node), west to east.
+    let mut street_pts: Vec<Vec<(f64, NodeId)>> =
+        (0..nj).map(|j| (0..ni).filter_map(|i| grid[i][j].map(|n| (avenue_x(i, j), n))).collect()).collect();
+    let mut extra = |m: &mut Builder, num: u32, x: f64| -> NodeId {
+        let j = street_index(num);
+        let n = m.b.add_node(Vec2::new(x, y(j)), NodeControl::Signal);
+        m.signals.push(n);
+        street_pts[j].push((x, n));
+        n
+    };
+    let bw_n: Vec<NodeId> = BROADWAY_NORTH.iter().map(|&(s, x)| extra(&mut m, s, x)).collect();
+    let bw_a: Vec<NodeId> = BROADWAY_SOUTH_A.iter().map(|&(s, x)| extra(&mut m, s, x)).collect();
+    let bw_b: Vec<NodeId> = BROADWAY_SOUTH_B.iter().map(|&(s, x)| extra(&mut m, s, x)).collect();
+    // Lincoln Tunnel: Dyer Ave (exit, northbound 39th-42nd St) and Galvin
+    // Ave (entrance, southbound 41st-40th St). Queens-Midtown Tunnel: Tunnel
+    // Exit St (northbound 37th-41st St) and Tunnel Approach St (southbound
+    // 40th-37th St).
+    let dyer: Vec<NodeId> = [39, 40, 41, 42].iter().map(|&s| extra(&mut m, s, -670.0)).collect();
+    let galvin: Vec<NodeId> = [(41, -918.0), (40, -932.0)].iter().map(|&(s, x)| extra(&mut m, s, x)).collect();
+    let qmt_exit: Vec<NodeId> = [37, 38, 39, 40, 41].iter().map(|&s| extra(&mut m, s, 1287.0)).collect();
+    let qmt_appr: Vec<NodeId> = [40, 39, 38, 37].iter().map(|&s| extra(&mut m, s, 1502.0)).collect();
+    for p in &mut street_pts {
+        p.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    }
+
+    // 2. Street links between consecutive points, where every block in
+    // between has the same road.
+    for j in 0..nj {
+        let pts = street_pts[j].clone();
+        for w in pts.windows(2) {
+            let ((xa, a), (xc, c)) = (w[0], w[1]);
+            let spanned: Vec<Option<Block>> =
+                (0..ni - 1).filter(|&q| avenue_x(q, j) < xc - 1.0 && avenue_x(q + 1, j) > xa + 1.0).map(|q| st_blocks[j][q]).collect();
+            if spanned.iter().any(|b| b.is_none()) {
+                continue;
+            }
+            let blk = spanned[0].unwrap();
+            assert!(spanned.iter().all(|b| *b == Some(blk)), "street {}: mixed blocks between nodes", STREETS[j].0);
+            m.block_links(a, c, blk, Kind::Street);
+            // Main road at a Broadway or tunnel-road node is that road; on
+            // the grid it is the avenue (set below).
+        }
+    }
+    // 3. Avenue links.
+    for i in 0..ni {
+        let kind = if i == 0 { Kind::Twelfth } else { Kind::Avenue { bike: AVENUES[i].bike } };
+        let pts: Vec<(usize, NodeId)> = (0..nj).filter_map(|j| grid[i][j].map(|n| (j, n))).collect();
+        for w in pts.windows(2) {
+            let ((ja, a), (jc, c)) = (w[0], w[1]);
+            let spanned = &ave_blocks[i][ja..jc];
+            if spanned.iter().any(|b| b.is_none()) {
+                continue;
+            }
+            let blk = spanned[0].unwrap();
+            assert!(spanned.iter().all(|b| *b == Some(blk)), "{}: mixed blocks between nodes", AVENUES[i].name);
+            m.block_links(a, c, blk, kind);
+        }
+    }
+    // 4. Broadway (southbound) and the tunnel roads.
+    for (q, w) in bw_n.windows(2).enumerate() {
+        let n = if q < 6 { 2 } else { 1 }; // 2 lanes from 57th to 51st St
+        m.link(w[0], w[1], Kind::Broadway { bike: true }, n);
+    }
+    for part in [&bw_a, &bw_b] {
+        for w in part.windows(2) {
+            m.link(w[0], w[1], Kind::Broadway { bike: false }, 1);
+        }
+    }
+    for w in dyer.windows(2) {
+        m.link(w[0], w[1], Kind::Tunnel, 3);
+    }
+    m.link(galvin[0], galvin[1], Kind::Tunnel, 3);
+    for w in qmt_exit.windows(2) {
+        m.link(w[0], w[1], Kind::Tunnel, 3);
+    }
+    for w in qmt_appr.windows(2) {
+        m.link(w[0], w[1], Kind::Tunnel, 2);
+    }
+
+    // 5. Boundary stubs. Avenues south of 34th and north of 57th St.
+    let mut south_stub = vec![(None, None); ni];
+    let mut north_stub = vec![(None, None); ni];
+    for i in 0..ni {
+        let kind = if i == 0 { Kind::Twelfth } else { Kind::Avenue { bike: AVENUES[i].bike } };
+        let kind2 = |b: &Block| if b.dir == Dir::Two && i != 0 { Kind::Avenue { bike: false } } else { kind };
+        if let (Some(n), Some(b0)) = (grid[i][0], ave_blocks[i][0]) {
+            let end = Vec2::new(avenue_x(i, 0), y(0) - 80.0);
+            south_stub[i] = m.stub(n, end, kind2(&b0), b0.fwd, b0.back);
+        }
+        if let (Some(n), Some(bl)) = (grid[i][nj - 1], ave_blocks[i][nj - 2]) {
+            let dir = if i == 0 { Vec2::new(-15.0, 89.0).normalized() } else { Vec2::new(0.0, 1.0) };
+            let end = Vec2::new(avenue_x(i, nj - 1), y(nj - 1)) + dir * 80.0;
+            north_stub[i] = m.stub(n, end, kind2(&bl), bl.back, bl.fwd);
+        }
+    }
+    // Broadway from Columbus Circle.
+    let bw_entry =
+        m.stub(bw_n[0], Vec2::new(-182.0, 954.8) + Vec2::new(-34.0, 87.0).normalized() * 90.0, Kind::Broadway { bike: true }, 2, 0).0;
+    // Streets east of 1st Avenue.
+    let mut east = HashMap::new();
+    for &(num, tok) in &EAST_STUBS {
+        let j = street_index(num);
+        let n = grid[ni - 1][j].expect("1st Ave node");
+        let b = parse_token(tok).unwrap();
+        // Eastbound lanes leave the area, westbound lanes enter it.
+        east.insert(num, m.stub(n, Vec2::new(AVENUES[ni - 1].x + 110.0, y(j)), Kind::Street, b.back, b.fwd));
+    }
+    // West 42nd St at Pier 83 (Circle Line), west of 12th Ave: the M42
+    // terminal.
+    let j42 = street_index(42);
+    let pier83 = m.stub(grid[0][j42].expect("12th Ave at 42nd St"), Vec2::new(avenue_x(0, j42) - 80.0, y(j42)), Kind::Street, 1, 1);
+    // Tunnel portals.
+    let lincoln_out = m.stub(dyer[0], Vec2::new(-670.0, -540.0), Kind::Tunnel, 3, 0).0.unwrap();
+    let lincoln_in =
+        m.stub(galvin[1], Vec2::new(-932.0, -413.0) + Vec2::new(-14.0, -78.0).normalized() * 50.0, Kind::Tunnel, 0, 3).1.unwrap();
+    let qmt_out = m.stub(qmt_exit[0], Vec2::new(1287.0, -700.0), Kind::Tunnel, 3, 0).0.unwrap();
+    let qmt_in = m.stub(qmt_appr[3], Vec2::new(1502.0, -700.0), Kind::Tunnel, 0, 2).1.unwrap();
+
+    // 6. Green waves and splits. One-way avenues: progression distance from
+    // the upstream end of the area. Broadway: from 57th St.
+    for i in 0..ni {
+        for j in 0..nj {
+            let Some(n) = grid[i][j] else { continue };
+            let blk = ave_blocks[i][j.min(nj - 2)].or(ave_blocks[i][j.saturating_sub(1)]);
+            let major_street = matches!(STREETS[j].0, 34 | 42 | 57);
+            m.main_share.insert(n, if major_street { 0.5 } else { 0.6 });
+            match blk.map(|b| b.dir) {
+                Some(Dir::Fwd) => {
+                    m.wave.insert(n, y(j) - y(0));
+                }
+                Some(Dir::Back) => {
+                    m.wave.insert(n, y(nj - 1) - y(j));
+                }
+                _ => {}
+            }
+        }
+    }
+    for (q, &n) in bw_n.iter().enumerate() {
+        m.wave.insert(n, y(street_index(BROADWAY_NORTH[0].0)) - y(street_index(BROADWAY_NORTH[q].0)));
+        m.main_share.insert(n, 0.5);
+    }
+    for &n in bw_a.iter().chain(&bw_b).chain(&dyer).chain(&galvin).chain(&qmt_exit).chain(&qmt_appr) {
+        m.main_share.insert(n, 0.5);
+    }
+
+    for &n in &m.signals {
+        m.b.add_crossings(n, CrossingControl::Signal);
+    }
+    let Builder { b, link_of, entries, exits, signals, wave, main_share } = m;
+    let mut net = b.build(&params).expect("Midtown network builds");
+
+    // 7. Fixed-time signals, 90 s cycle.
+    let dt = params.sim.dt;
+    let mut controllers = Vec::new();
+    for &n in &signals {
+        let mut c = auto_plan(&mut net, n, ControlMode::FixedTime, &params);
+        let main = main_phase(&net, &c);
+        set_split(&mut c, main, main_share[&n]);
+        if let Some(&d) = wave.get(&n) {
+            let start = c.time_to_phase_start(main, dt);
+            let offset = (d / PROGRESSION_SPEED).rem_euclid(CYCLE);
+            c.advance((start - offset).rem_euclid(CYCLE), dt);
+        }
+        controllers.push(c);
+    }
+    let corner_walk_nodes: Vec<usize> = net.walk_nodes.iter().filter(|w| w.edges.len() >= 2).map(|w| w.id).collect();
+    let walk_nodes: Vec<usize> = net.walk_nodes.iter().filter(|w| w.edges.len() == 1).map(|w| w.id).collect();
+    let mut sim = Simulation::new(net, params, seed);
+    for c in controllers {
+        sim.add_controller(c);
+    }
+
+    // 8. Buses. Local routes on the avenue pairs and Select Bus Service
+    // crosstown on 34th St; M42 and M57 crosstown.
+    let ave_chain = |i: usize, north: bool| -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = (0..nj).filter_map(|j| grid[i][j]).collect();
+        if !north {
+            v.reverse();
+        }
+        v
+    };
+    let street_chain = |j: usize, eastward: bool| -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = street_pts[j].iter().map(|p| p.1).collect();
+        if !eastward {
+            v.reverse();
+        }
+        v
+    };
+    let stub_node = |l: Option<LinkId>, entry: bool| -> NodeId {
+        let l = l.expect("stub link");
+        if entry {
+            sim.net.links[l].from
+        } else {
+            sim.net.links[l].to
+        }
+    };
+    let (j34, j57) = (street_index(34), street_index(57));
+    let along = |a: Vec<NodeId>, b: Vec<NodeId>| -> Vec<NodeId> {
+        let mut v = a;
+        for n in b {
+            if v.last() != Some(&n) {
+                v.push(n);
+            }
+        }
+        v
+    };
+    let ave_run = |i: usize, j0: usize, j1: usize| -> Vec<NodeId> {
+        let v: Vec<NodeId> =
+            if j0 <= j1 { (j0..=j1).filter_map(|j| grid[i][j]).collect() } else { (j1..=j0).rev().filter_map(|j| grid[i][j]).collect() };
+        v
+    };
+    let mut plans = Vec::new();
+    let pair = |name: &str, up: usize, down: usize, headway: f64, select: bool, plans: &mut Vec<BusPlan>| {
+        plans.push(BusPlan {
+            name: format!("{name} north"),
+            nodes: along(along(vec![stub_node(south_stub[up].0, true)], ave_chain(up, true)), vec![stub_node(north_stub[up].1, false)]),
+            headway,
+            first: 10.0,
+            select,
+        });
+        plans.push(BusPlan {
+            name: format!("{name} south"),
+            nodes: along(
+                along(vec![stub_node(north_stub[down].0, true)], ave_chain(down, false)),
+                vec![stub_node(south_stub[down].1, false)],
+            ),
+            headway,
+            first: 10.0 + headway / 2.0,
+            select,
+        });
+    };
+    pair("M15 SBS", 13, 12, 360.0, true, &mut plans);
+    pair("M101", 11, 10, 480.0, false, &mut plans);
+    pair("M5", 6, 7, 600.0, false, &mut plans);
+    pair("M11", 2, 3, 600.0, false, &mut plans);
+    let e34 = east[&34];
+    let e42 = east[&42];
+    let e57 = east[&57];
+    // M34 SBS: 12th Ave (from the south) - 34th St - east end, and back.
+    plans.push(BusPlan {
+        name: "M34 SBS east".into(),
+        nodes: along(vec![stub_node(south_stub[0].0, true)], along(street_chain(j34, true), vec![stub_node(e34.1, false)])),
+        headway: 420.0,
+        first: 30.0,
+        select: true,
+    });
+    plans.push(BusPlan {
+        name: "M34 SBS west".into(),
+        nodes: along(along(vec![stub_node(e34.0, true)], street_chain(j34, false)), vec![stub_node(south_stub[0].1, false)]),
+        headway: 420.0,
+        first: 240.0,
+        select: true,
+    });
+    // M42: Pier 83 - 42nd St - United Nations (east of 1st Ave). The
+    // stub east of 1st Ave only leads out of the area, so westbound buses
+    // come down 2nd Ave and turn right into 42nd St.
+    let i2 = ni - 2;
+    plans.push(BusPlan {
+        name: "M42 east".into(),
+        nodes: along(vec![stub_node(pier83.0, true)], along(street_chain(j42, true), vec![stub_node(e42.1, false)])),
+        headway: 600.0,
+        first: 60.0,
+        select: false,
+    });
+    plans.push(BusPlan {
+        name: "M42 west".into(),
+        nodes: along(
+            along(vec![stub_node(north_stub[i2].0, true)], ave_run(i2, nj - 1, j42)),
+            along(
+                street_chain(j42, false).into_iter().skip_while(|&n| Some(n) != grid[i2][j42]).collect(),
+                vec![stub_node(pier83.1, false)],
+            ),
+        ),
+        headway: 600.0,
+        first: 360.0,
+        select: false,
+    });
+    // M57: 12th Ave (from the north) - 57th St - east end, and back.
+    plans.push(BusPlan {
+        name: "M57 east".into(),
+        nodes: along(vec![stub_node(north_stub[0].0, true)], along(street_chain(j57, true), vec![stub_node(e57.1, false)])),
+        headway: 600.0,
+        first: 90.0,
+        select: false,
+    });
+    plans.push(BusPlan {
+        name: "M57 west".into(),
+        nodes: along(along(vec![stub_node(e57.0, true)], street_chain(j57, false)), vec![stub_node(north_stub[0].1, false)]),
+        headway: 600.0,
+        first: 390.0,
+        select: false,
+    });
+    let mut schedule = Vec::new();
+    for plan in plans {
+        let route: Vec<LinkId> = plan
+            .nodes
+            .windows(2)
+            .map(|w| *link_of.get(&(w[0], w[1])).unwrap_or_else(|| panic!("{}: no link {} -> {}", plan.name, w[0], w[1])))
+            .collect();
+        // Stops about every 250 m (every second avenue on crosstown routes),
+        // in the kerb lane at 55 % of the block, not on the boundary stubs.
+        let mut stops = Vec::new();
+        let mut since = 0.0;
+        for (q, &l) in route.iter().enumerate() {
+            let lane = sim.net.links[l].lanes[0];
+            let len = sim.net.lanes[lane].length;
+            since += len;
+            // No stop where the bus must leave the kerb lane for its next
+            // turn (it would have to cross every lane after the stop).
+            let kerb_turns = route.get(q + 1).is_some_and(|&nl| {
+                sim.net.lanes[lane].next.iter().any(|&c| sim.net.lanes[c].to_lane.and_then(|t| sim.net.lanes[t].link) == Some(nl))
+            });
+            if q > 0 && q + 1 < route.len() && len >= 50.0 && since >= 230.0 && kerb_turns {
+                let name = format!("{} {}", plan.name, stops.len() + 1);
+                stops.push(sim.add_stop(&name, lane, len * 0.55, false));
+                since = 0.0;
+            }
+        }
+        let line = sim.add_line(Line {
+            id: 0,
+            name: plan.name.clone(),
+            class: VehicleClass::Bus,
+            route,
+            stops: stops.clone(),
+            // Select Bus Service: pay before boarding, all doors.
+            fare: if plan.select { Fare::Free } else { Fare::SmartCard },
+            board_streams: if plan.select { 3 } else { 1 },
+            alight_streams: 2,
+            capacity: if plan.select { 110 } else { 70 },
+            seats: if plan.select { 50 } else { 35 },
+            alight_share: 0.15,
+            signal_priority: false,
+        });
+        for &s in &stops {
+            sim.set_stop_demand(s, line, 40.0);
+        }
+        schedule.push((line, plan.headway, plan.first));
+    }
+
+    // 9. Subway: four north-south lines under the avenues, both tracks as
+    // one loop (northbound on the east track). Stations: (name, y of the
+    // platform centre).
+    let subway = |sim: &mut Simulation, name: &str, x: f64, stations: &[(&str, f64)], train_len: f64, cap: u32, doors: u32| {
+        let (ys, yn, half) = (-1150.0, 1250.0, 5.0);
+        let shape = vec![
+            Vec2::new(x + half, ys),
+            Vec2::new(x + half, yn),
+            Vec2::new(x - half, yn),
+            Vec2::new(x - half, ys),
+            Vec2::new(x + half, ys),
+        ];
+        let side = yn - ys;
+        let length = 2.0 * side + 4.0 * half;
+        let mut st = Vec::new();
+        for &(s, yc) in stations {
+            // The train front stops half a train past the platform centre.
+            st.push(Station { name: format!("{s} (N)"), pos: yc + train_len / 2.0 - ys, waiting: 0, arrival_rate: 0.3, alight_share: 0.2 });
+            st.push(Station {
+                name: format!("{s} (S)"),
+                pos: side + 2.0 * half + (yn - (yc - train_len / 2.0)),
+                waiting: 0,
+                arrival_rate: 0.3,
+                alight_share: 0.2,
+            });
+        }
+        let l = sim.rail.add_line(RailLine {
+            name: name.into(),
+            length,
+            signalling: Signalling::MovingBlock,
+            speed_limit: 40.0 * MPH,
+            stations: st,
+            shape,
+        });
+        for q in 0..4 {
+            sim.rail.add_train(l, q as f64 * length / 4.0, train_len, cap, doors);
+        }
+    };
+    subway(
+        &mut sim,
+        "4 5 6 Lexington Ave",
+        1049.0,
+        &[("33 St", -968.0), ("Grand Central-42 St", -250.0), ("51 St", 471.0), ("59 St", 1104.0)],
+        156.0,
+        1100,
+        30,
+    );
+    subway(
+        &mut sim,
+        "1 2 3 7th Ave",
+        -1.0,
+        &[("34 St-Penn Station", -930.0), ("Times Sq-42 St", -250.0), ("50 St", 392.0)],
+        156.0,
+        1100,
+        30,
+    );
+    subway(
+        &mut sim,
+        "A C E 8th Ave",
+        -275.0,
+        &[("34 St-Penn Station", -930.0), ("42 St-Port Authority", -250.0), ("50 St", 392.0), ("59 St-Columbus Circle", 1104.0)],
+        183.0,
+        1400,
+        40,
+    );
+    subway(
+        &mut sim,
+        "B D F M 6th Ave",
+        273.0,
+        &[("34 St-Herald Sq", -888.0), ("42 St-Bryant Park", -250.0), ("47-50 Sts-Rockefeller Ctr", 270.0), ("57 St", 955.0)],
+        183.0,
+        1400,
+        40,
+    );
+
+    // 10. Road demand (veh/h at scale 1.0) by entry, spread over the exits
+    // in proportion to their lanes. Tunnels and 12th Ave carry the most.
+    let rate_of = |l: LinkId| -> f64 {
+        if l == lincoln_out {
+            return 800.0;
+        }
+        if l == qmt_out {
+            return 600.0;
+        }
+        if Some(l) == bw_entry {
+            return 200.0;
+        }
+        if (0..ni).any(|i| south_stub[i].0 == Some(l) || north_stub[i].0 == Some(l)) {
+            let i = (0..ni).find(|&i| south_stub[i].0 == Some(l) || north_stub[i].0 == Some(l)).unwrap();
+            return match i {
+                0 => 600.0,
+                9 => 200.0,
+                1 if south_stub[i].0 == Some(l) => 250.0,
+                _ => 450.0,
+            };
+        }
+        // Streets east of 1st Ave.
+        90.0 * sim.net.links[l].lanes.len() as f64
+    };
+    // Destinations: through traffic dominates, so an exit gets a weight of
+    // its lanes times cos^2 of the angle between the entry direction and the
+    // line from the entry to the exit (at least 0.05; turning trips spread
+    // over many streets instead of all turning at the first one).
+    let lanes_of =
+        |l: LinkId| sim.net.links[l].lanes.iter().filter(|&&q| sim.net.lanes[q].allows(crate::network::modes::CAR)).count() as f64;
+    let ahead = |e: LinkId, x: LinkId| -> f64 {
+        let r = &sim.net.links[e].reference;
+        let (p0, u) = (r.last(), r.end_dir());
+        let q = sim.net.links[x].reference.first();
+        let c = (q - p0).normalized().dot(u);
+        c.max(0.05).powi(2)
+    };
+    let mut flows = Vec::new();
+    for &e in &entries {
+        let rate = k * rate_of(e);
+        let origin_node = sim.net.links[e].from;
+        // No trip back out where it came in (same boundary node), and no
+        // tunnel to tunnel trips.
+        let tunnel = |x: LinkId| x == lincoln_in || x == qmt_in;
+        let ws: Vec<(LinkId, f64)> = exits
+            .iter()
+            .copied()
+            .filter(|&x| sim.net.links[x].to != origin_node && !((e == lincoln_out || e == qmt_out) && tunnel(x)))
+            .map(|x| (x, lanes_of(x) * ahead(e, x)))
+            .collect();
+        let total: f64 = ws.iter().map(|w| w.1).sum();
+        for (x, w) in ws {
+            flows.push((VehicleClass::Car, e, x, rate * w / total));
+        }
+    }
+    // Bicycles: from avenue and street entries with bike access to exits with
+    // bike access, about 60 per hour per entry at scale 1.0.
+    let bikes_ok = |l: LinkId| sim.net.links[l].lanes.iter().any(|&q| sim.net.lanes[q].allows(crate::network::modes::BICYCLE));
+    let bike_entries: Vec<LinkId> = entries.iter().copied().filter(|&e| bikes_ok(e)).collect();
+    let bike_exits: Vec<LinkId> = exits.iter().copied().filter(|&x| bikes_ok(x)).collect();
+    for (q, &e) in bike_entries.iter().enumerate() {
+        let origin_node = sim.net.links[e].from;
+        let targets: Vec<LinkId> = bike_exits.iter().copied().filter(|&x| sim.net.links[x].to != origin_node).collect();
+        for (r, off) in [5usize, 11, 17].into_iter().enumerate() {
+            let x = targets[(q + off) % targets.len()];
+            flows.push((if r == 2 { VehicleClass::EScooter } else { VehicleClass::Bicycle }, e, x, if r == 2 { 10.0 } else { 25.0 } * k));
+        }
+    }
+    for (class, e, x, rate) in flows {
+        if rate > 0.0 {
+            sim.add_flow(class, e, x, rate, 0.0, until);
+        }
+    }
+    // Pedestrians: short walks (150-700 m) between sidewalk corners, about
+    // 9,000 per hour at scale 1.0, plus walks in and out at the edges.
+    let mut rng = SplitMix64::keyed(&[seed, 0x4D48_5454]);
+    let pos = |w: usize| sim.net.walk_nodes[w].pos;
+    let mut ped_pairs = Vec::new();
+    while ped_pairs.len() < 300 {
+        let a = corner_walk_nodes[(rng.unit() * corner_walk_nodes.len() as f64) as usize % corner_walk_nodes.len()];
+        let c = corner_walk_nodes[(rng.unit() * corner_walk_nodes.len() as f64) as usize % corner_walk_nodes.len()];
+        let d = pos(a).distance(pos(c));
+        if (150.0..700.0).contains(&d) {
+            ped_pairs.push((a, c));
+        }
+    }
+    for (a, c) in ped_pairs {
+        sim.add_ped_flow(a, c, k * 30.0, 0.0, until);
+    }
+    let w = walk_nodes.len();
+    for q in 0..w {
+        sim.add_ped_flow(walk_nodes[q], walk_nodes[(q + w / 2) % w], k * 10.0, 0.0, until);
+    }
+    let mut all_entries = entries;
+    all_entries.sort_unstable();
+    let mut all_exits = exits;
+    all_exits.sort_unstable();
+    DemoCity { sim, entries: all_entries, exits: all_exits, walk_nodes, schedule }
+}
+
+/// The phase that serves the main road: avenue (north-south), Broadway or a
+/// tunnel road; the phase with a north-south approach. Phases of
+/// pedestrians only are never main.
+fn main_phase(net: &crate::network::Network, c: &Controller) -> usize {
+    let ns = |p: usize| {
+        c.phases[p].groups.iter().any(|&g| {
+            net.signal_groups[g].connectors.first().is_some_and(|&conn| {
+                let l = net.lanes[net.lanes[conn].from_lane.unwrap()].link.unwrap();
+                net.links[l].reference.end_dir().y.abs() > 0.7
+            })
+        })
+    };
+    (0..c.phases.len()).find(|&p| ns(p)).unwrap_or(0)
+}
+
+/// Split the 90 s cycle: the main phase gets `share` of the green time.
+fn set_split(c: &mut Controller, main: usize, share: f64) {
+    for p in &mut c.phases {
+        p.green = 0.0;
+    }
+    let lost = c.cycle_time();
+    let green = (CYCLE - lost).max(0.0);
+    let n = c.phases.len();
+    for (q, p) in c.phases.iter_mut().enumerate() {
+        let g = if n == 1 {
+            green
+        } else if q == main {
+            green * share
+        } else {
+            green * (1.0 - share) / (n - 1) as f64
+        };
+        p.green = g.max(p.min_green);
+    }
+}
+
+/// Midtown Manhattan at normal demand.
+pub fn midtown(params: Params, seed: u64, until: f64) -> DemoCity {
+    midtown_scaled(params, seed, until, 1.0)
+}

@@ -221,7 +221,10 @@ pub struct Vehicle {
     pub reservation: Option<(LaneId, f64)>,
     /// +1 if the current lane change goes towards the road centre, -1 towards the kerb.
     pub lc_side: f64,
-    /// Driver decided to yield to pedestrians at the current crossing approach (keyed draw).
+    /// The current lane change is a return to the old lane after a held
+    /// change was given up (it is not given up a second time).
+    pub lc_aborted: bool,
+    /// Stable key of this road user for keyed random draws.
     pub agent_key: u64,
 }
 
