@@ -1,0 +1,185 @@
+{
+ "format": "traffic-scenario",
+ "version": 1,
+ "name": "Midtown Manhattan (Times Sq to Bryant Park)",
+ "seed": 2026,
+ "duration": 120.0,
+ "warm_up": 90.0,
+ "frame_interval": 0.5,
+ "nodes": [
+  { "id": "a7_40", "x": 0.0, "y": 0.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a7_41", "x": 0.0, "y": 85.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a7_42", "x": 0.0, "y": 170.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a7_43", "x": 0.0, "y": 255.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+
+  { "id": "a6_40", "x": 270.0, "y": 0.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a6_41", "x": 270.0, "y": 85.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a6_42", "x": 270.0, "y": 170.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a6_43", "x": 270.0, "y": 255.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+
+  { "id": "a5_40", "x": 580.0, "y": 0.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a5_42", "x": 580.0, "y": 170.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+  { "id": "a5_43", "x": 580.0, "y": 255.0, "control": "signal", "crossings": "signal", "signal": { "mode": "actuated", "passage_time": 3.0 } },
+
+  { "id": "b_7s", "x": 0.0, "y": -110.0, "control": "priority", "crossings": "none" },
+  { "id": "b_7n", "x": 0.0, "y": 365.0, "control": "priority", "crossings": "none" },
+  { "id": "b_6s", "x": 270.0, "y": -110.0, "control": "priority", "crossings": "none" },
+  { "id": "b_6n", "x": 270.0, "y": 365.0, "control": "priority", "crossings": "none" },
+  { "id": "b_5s", "x": 580.0, "y": -110.0, "control": "priority", "crossings": "none" },
+  { "id": "b_5n", "x": 580.0, "y": 365.0, "control": "priority", "crossings": "none" },
+
+  { "id": "b_40w", "x": -110.0, "y": 0.0, "control": "priority", "crossings": "none" },
+  { "id": "b_40e", "x": 690.0, "y": 0.0, "control": "priority", "crossings": "none" },
+  { "id": "b_41w", "x": -110.0, "y": 85.0, "control": "priority", "crossings": "none" },
+  { "id": "b_42w", "x": -110.0, "y": 170.0, "control": "priority", "crossings": "none" },
+  { "id": "b_42e", "x": 690.0, "y": 170.0, "control": "priority", "crossings": "none" },
+  { "id": "b_43w", "x": -110.0, "y": 255.0, "control": "priority", "crossings": "none" },
+  { "id": "b_43e", "x": 690.0, "y": 255.0, "control": "priority", "crossings": "none" }
+ ],
+ "roads": [
+  { "id": "ave7_in", "from": "b_7n", "to": "a7_43", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave7_43_42", "from": "a7_43", "to": "a7_42", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave7_42_41", "from": "a7_42", "to": "a7_41", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave7_41_40", "from": "a7_41", "to": "a7_40", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave7_out", "from": "a7_40", "to": "b_7s", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+
+  { "id": "ave6_in", "from": "b_6s", "to": "a6_40", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave6_40_41", "from": "a6_40", "to": "a6_41", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave6_41_42", "from": "a6_41", "to": "a6_42", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave6_42_43", "from": "a6_42", "to": "a6_43", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave6_out", "from": "a6_43", "to": "b_6n", "forward": [ { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "bike", "width": 2.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+
+  { "id": "ave5_in", "from": "b_5n", "to": "a5_43", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave5_43_42", "from": "a5_43", "to": "a5_42", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave5_42_40", "from": "a5_42", "to": "a5_40", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+  { "id": "ave5_out", "from": "a5_40", "to": "b_5s", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 1, "sidewalk": 4.5 },
+
+  { "id": "st40_in", "from": "b_40w", "to": "a7_40", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+  { "id": "st40_7_6", "from": "a7_40", "to": "a6_40", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+  { "id": "st40_6_5", "from": "a6_40", "to": "a5_40", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+  { "id": "st40_out", "from": "a5_40", "to": "b_40e", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+
+  { "id": "st41_6_7", "from": "a6_41", "to": "a7_41", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+  { "id": "st41_out", "from": "a7_41", "to": "b_41w", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+
+  { "id": "st42_w", "from": "b_42w", "to": "a7_42", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "priority": 1, "sidewalk": 4.0 },
+  { "id": "st42_7_6", "from": "a7_42", "to": "a6_42", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "priority": 1, "sidewalk": 4.0 },
+  { "id": "st42_6_5", "from": "a6_42", "to": "a5_42", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "priority": 1, "sidewalk": 4.0 },
+  { "id": "st42_e", "from": "a5_42", "to": "b_42e", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "priority": 1, "sidewalk": 4.0 },
+
+  { "id": "st43_in", "from": "b_43w", "to": "a7_43", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+  { "id": "st43_7_6", "from": "a7_43", "to": "a6_43", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+  { "id": "st43_6_5", "from": "a6_43", "to": "a5_43", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 },
+  { "id": "st43_out", "from": "a5_43", "to": "b_43e", "forward": [ { "type": "road", "speed_kmh": 40.0 }, { "type": "motor", "speed_kmh": 40.0 } ], "backward": [], "priority": 0, "sidewalk": 3.5 }
+ ],
+ "flows": [
+  { "class": "car", "from": { "road": "ave7_in" }, "to": { "road": "ave7_out" }, "per_hour": 550.0 },
+  { "class": "car", "from": { "road": "ave7_in" }, "to": { "road": "st42_e" }, "per_hour": 140.0 },
+  { "class": "car", "from": { "road": "ave7_in" }, "to": { "road": "st42_w", "dir": "backward" }, "per_hour": 110.0 },
+  { "class": "car", "from": { "road": "ave7_in" }, "to": { "road": "st41_out" }, "per_hour": 90.0 },
+  { "class": "car", "from": { "road": "ave7_in" }, "to": { "road": "st40_out" }, "per_hour": 90.0 },
+
+  { "class": "car", "from": { "road": "ave6_in" }, "to": { "road": "ave6_out" }, "per_hour": 580.0 },
+  { "class": "car", "from": { "road": "ave6_in" }, "to": { "road": "st42_e" }, "per_hour": 130.0 },
+  { "class": "car", "from": { "road": "ave6_in" }, "to": { "road": "st42_w", "dir": "backward" }, "per_hour": 120.0 },
+  { "class": "car", "from": { "road": "ave6_in" }, "to": { "road": "st41_out" }, "per_hour": 100.0 },
+  { "class": "car", "from": { "road": "ave6_in" }, "to": { "road": "st43_out" }, "per_hour": 90.0 },
+
+  { "class": "car", "from": { "road": "ave5_in" }, "to": { "road": "ave5_out" }, "per_hour": 520.0 },
+  { "class": "car", "from": { "road": "ave5_in" }, "to": { "road": "st42_w", "dir": "backward" }, "per_hour": 140.0 },
+  { "class": "car", "from": { "road": "ave5_in" }, "to": { "road": "st40_out" }, "per_hour": 110.0 },
+
+  { "class": "car", "from": { "road": "st42_w" }, "to": { "road": "st42_e" }, "per_hour": 320.0 },
+  { "class": "car", "from": { "road": "st42_w" }, "to": { "road": "ave6_out" }, "per_hour": 120.0 },
+  { "class": "car", "from": { "road": "st42_w" }, "to": { "road": "ave7_out" }, "per_hour": 100.0 },
+  { "class": "car", "from": { "road": "st42_e", "dir": "backward" }, "to": { "road": "st42_w", "dir": "backward" }, "per_hour": 320.0 },
+  { "class": "car", "from": { "road": "st42_e", "dir": "backward" }, "to": { "road": "ave6_out" }, "per_hour": 110.0 },
+  { "class": "car", "from": { "road": "st42_e", "dir": "backward" }, "to": { "road": "ave5_out" }, "per_hour": 100.0 },
+
+  { "class": "car", "from": { "road": "st40_in" }, "to": { "road": "st40_out" }, "per_hour": 200.0 },
+  { "class": "car", "from": { "road": "st40_in" }, "to": { "road": "ave6_out" }, "per_hour": 120.0 },
+  { "class": "car", "from": { "road": "st43_in" }, "to": { "road": "st43_out" }, "per_hour": 200.0 },
+  { "class": "car", "from": { "road": "st43_in" }, "to": { "road": "ave5_out" }, "per_hour": 110.0 },
+
+  { "class": "bicycle", "from": { "road": "ave6_in" }, "to": { "road": "ave6_out" }, "per_hour": 160.0 },
+  { "class": "bicycle", "from": { "road": "ave7_in" }, "to": { "road": "ave7_out" }, "per_hour": 150.0 },
+  { "class": "bicycle", "from": { "road": "st42_w" }, "to": { "road": "st42_e" }, "per_hour": 80.0 },
+  { "class": "bicycle", "from": { "road": "st42_e", "dir": "backward" }, "to": { "road": "st42_w", "dir": "backward" }, "per_hour": 80.0 },
+  { "class": "escooter", "from": { "road": "ave6_in" }, "to": { "road": "ave6_out" }, "per_hour": 90.0 },
+  { "class": "escooter", "from": { "road": "ave7_in" }, "to": { "road": "ave7_out" }, "per_hour": 80.0 },
+  { "class": "escooter", "from": { "road": "ave5_in" }, "to": { "road": "ave5_out" }, "per_hour": 60.0 }
+ ],
+ "pedestrian_flows": [
+  { "from": [ 0.0, 170.0 ], "to": [ 270.0, 170.0 ], "per_hour": 260.0 },
+  { "from": [ 270.0, 170.0 ], "to": [ 0.0, 170.0 ], "per_hour": 240.0 },
+  { "from": [ 270.0, 170.0 ], "to": [ 580.0, 170.0 ], "per_hour": 240.0 },
+  { "from": [ 580.0, 170.0 ], "to": [ 270.0, 170.0 ], "per_hour": 220.0 },
+  { "from": [ 270.0, 0.0 ], "to": [ 270.0, 255.0 ], "per_hour": 200.0 },
+  { "from": [ 270.0, 255.0 ], "to": [ 270.0, 0.0 ], "per_hour": 180.0 },
+  { "from": [ 0.0, 255.0 ], "to": [ 0.0, 0.0 ], "per_hour": 220.0 },
+  { "from": [ 0.0, 0.0 ], "to": [ 0.0, 255.0 ], "per_hour": 180.0 },
+  { "from": [ 580.0, 255.0 ], "to": [ 580.0, 0.0 ], "per_hour": 200.0 },
+  { "from": [ 270.0, 0.0 ], "to": [ 580.0, 0.0 ], "per_hour": 140.0 }
+ ],
+ "stops": [
+  { "id": "m42_eb_7", "name": "42 St / 7 Ave", "at": { "road": "st42_7_6" }, "lane": 0, "pos": 0.25 },
+  { "id": "m42_eb_6", "name": "42 St / Bryant Pk", "at": { "road": "st42_6_5" }, "lane": 0, "pos": 0.25 },
+  { "id": "m42_eb_5", "name": "42 St / 5 Ave", "at": { "road": "st42_e" }, "lane": 0, "pos": 0.45 },
+
+  { "id": "m42_wb_5", "name": "42 St / 5 Ave", "at": { "road": "st42_6_5", "dir": "backward" }, "lane": 0, "pos": 0.25 },
+  { "id": "m42_wb_6", "name": "42 St / Bryant Pk", "at": { "road": "st42_7_6", "dir": "backward" }, "lane": 0, "pos": 0.25 },
+  { "id": "m42_wb_7", "name": "42 St / Times Sq", "at": { "road": "st42_w", "dir": "backward" }, "lane": 0, "pos": 0.45 },
+
+  { "id": "m55_43", "name": "5 Ave / 43 St", "at": { "road": "ave5_43_42" }, "lane": 0, "pos": 0.45 },
+  { "id": "m55_40", "name": "5 Ave / 40 St", "at": { "road": "ave5_42_40" }, "lane": 0, "pos": 0.65 }
+ ],
+ "lines": [
+  {
+   "name": "M42 Eastbound",
+   "class": "bus",
+   "route": [ { "road": "st42_w" }, { "road": "st42_7_6" }, { "road": "st42_6_5" }, { "road": "st42_e" } ],
+   "stops": [ "m42_eb_7", "m42_eb_6", "m42_eb_5" ],
+   "headway": 120.0,
+   "first_departure": 10.0,
+   "demand_per_hour": 300.0
+  },
+  {
+   "name": "M42 Westbound",
+   "class": "bus",
+   "route": [ { "road": "st42_e", "dir": "backward" }, { "road": "st42_6_5", "dir": "backward" }, { "road": "st42_7_6", "dir": "backward" }, { "road": "st42_w", "dir": "backward" } ],
+   "stops": [ "m42_wb_5", "m42_wb_6", "m42_wb_7" ],
+   "headway": 120.0,
+   "first_departure": 40.0,
+   "demand_per_hour": 300.0
+  },
+  {
+   "name": "M55 Southbound",
+   "class": "bus",
+   "route": [ { "road": "ave5_in" }, { "road": "ave5_43_42" }, { "road": "ave5_42_40" }, { "road": "ave5_out" } ],
+   "stops": [ "m55_43", "m55_40" ],
+   "headway": 150.0,
+   "first_departure": 25.0,
+   "demand_per_hour": 240.0
+  }
+ ],
+ "rail_lines": [
+  {
+   "name": "6 Ave (B/D/F/M)",
+   "points": [ [ 270.0, -100.0 ], [ 270.0, 355.0 ] ],
+   "signalling": { "type": "moving_block" },
+   "speed_kmh": 60.0,
+   "stations": [ { "name": "42 St - Bryant Park", "pos": 0.59, "demand_per_hour": 480.0 } ],
+   "trains": 2,
+   "train_length": 75.0
+  },
+  {
+   "name": "7 Ave (1/2/3)",
+   "points": [ [ 0.0, -100.0 ], [ 0.0, 355.0 ] ],
+   "signalling": { "type": "moving_block" },
+   "speed_kmh": 60.0,
+   "stations": [ { "name": "Times Sq - 42 St", "pos": 0.59, "demand_per_hour": 540.0 } ],
+   "trains": 2,
+   "train_length": 75.0
+  }
+ ]
+}
