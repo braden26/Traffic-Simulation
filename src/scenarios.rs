@@ -221,6 +221,15 @@ impl DemoCity {
 
 /// Build the demonstration city with demand from time 0 to `until` s.
 pub fn demo_city(params: Params, seed: u64, until: f64) -> DemoCity {
+    demo_city_scaled(params, seed, until, 1.0)
+}
+
+/// The demonstration city with all road and pedestrian demand multiplied by
+/// `demand_scale` (1.0 = normal: 300 veh/h into each arterial end, 70 veh/h
+/// into each other street). Transit timetables do not change.
+pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
+    assert!(demand_scale >= 0.0, "demand_scale must not be negative");
+    let k = demand_scale;
     use crate::rail::{RailLine, Signalling, Station};
     use crate::transit::{Fare, Line};
     use crate::vehicle::VehicleClass;
@@ -404,24 +413,24 @@ pub fn demo_city(params: Params, seed: u64, until: f64) -> DemoCity {
     let n = entries.len();
     for (i, &e) in entries.iter().enumerate() {
         let arterial_entry = e == art_w.0 || e == art_e.0;
-        let car_rate = if arterial_entry { 300.0 } else { 70.0 };
-        for (k, off) in [3usize, 5, 7].into_iter().enumerate() {
+        let car_rate = k * if arterial_entry { 300.0 } else { 70.0 };
+        for (j, off) in [3usize, 5, 7].into_iter().enumerate() {
             let x = exits[(i + off) % n];
             if exits.iter().position(|&q| q == x) == Some(i) {
                 continue; // no U-turn trips
             }
             sim.add_flow(VehicleClass::Car, e, x, car_rate / 3.0, 0.0, until);
-            if k == 0 {
-                sim.add_flow(VehicleClass::Bicycle, e, x, 24.0, 0.0, until);
+            if j == 0 {
+                sim.add_flow(VehicleClass::Bicycle, e, x, k * 24.0, 0.0, until);
             }
-            if k == 1 {
-                sim.add_flow(VehicleClass::EScooter, e, x, 10.0, 0.0, until);
+            if j == 1 {
+                sim.add_flow(VehicleClass::EScooter, e, x, k * 10.0, 0.0, until);
             }
         }
     }
     let w = walk_nodes.len();
     for i in 0..w {
-        sim.add_ped_flow(walk_nodes[i], walk_nodes[(i + w / 2) % w], 30.0, 0.0, until);
+        sim.add_ped_flow(walk_nodes[i], walk_nodes[(i + w / 2) % w], k * 30.0, 0.0, until);
     }
     DemoCity { sim, entries, exits, walk_nodes, schedule }
 }

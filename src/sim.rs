@@ -570,7 +570,14 @@ impl Simulation {
             (true, false) => 0.3,
             (false, false) => unreachable!(),
         };
-        (my_lat - o.lat).abs() < (me.driver.width + o.width) / 2.0 + clearance
+        let reach = (me.driver.width + o.width) / 2.0 + clearance;
+        // A motor vehicle that is changing into this lane moves to the lane
+        // centre (lat 0): a micro-vehicle treats it as in its path already,
+        // or it would ride on alongside until the car cuts in close ahead.
+        if me.class.is_micro() && !o.micro && o.main && self.vehicles[o.veh].lc_from.is_some() && my_lat.abs() < reach {
+            return true;
+        }
+        (my_lat - o.lat).abs() < reach
     }
 
     /// Lateral offset of a micro-vehicle riding near the kerb.

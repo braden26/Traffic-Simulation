@@ -2,7 +2,7 @@
 //! arterial with a bus line, residential all-way stops with zebras, a tram
 //! street, a subway loop, cars, bicycles, e-scooters and pedestrians.
 //!
-//! cargo run --release --example demo -- [seconds] [warm_up_s] [frame_interval_s] > demo.jsonl
+//! cargo run --release --example demo -- [seconds] [warm_up_s] [frame_interval_s] [demand_scale] > demo.jsonl
 //!
 //! Open the file in `viewer/index.html`. Statistics and an overlap check
 //! (`traffic_view_api::find_overlaps` on every recorded frame) go to stderr.
@@ -16,8 +16,8 @@ use traffic_view_api::{find_overlaps, RecordingWriter};
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let arg = |i: usize, d: f64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let (seconds, warm_up, interval) = (arg(1, 300.0), arg(2, 180.0), arg(3, 0.5));
-    let mut city = scenarios::demo_city(Params::default(), 2026, warm_up + seconds);
+    let (seconds, warm_up, interval, scale) = (arg(1, 300.0), arg(2, 180.0), arg(3, 0.5), arg(4, 1.0));
+    let mut city = scenarios::demo_city_scaled(Params::default(), 2026, warm_up + seconds, scale);
     while city.sim.time < warm_up {
         city.step();
     }
@@ -36,7 +36,7 @@ fn main() -> io::Result<()> {
         k += 1;
     }
     w.finish()?;
-    eprintln!("frames {frames}, footprint overlaps {faults}");
+    eprintln!("demand scale {scale}: frames {frames}, footprint overlaps {faults}, vehicles at end {}", city.sim.active_vehicles());
     eprintln!("{:?}", city.sim.stats);
     Ok(())
 }

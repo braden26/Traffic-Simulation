@@ -127,23 +127,26 @@ fn multilane_grid_with_trucks_has_no_footprint_overlap() {
 
 #[test]
 fn demo_city_has_no_footprint_overlap_and_moves() {
-    // The demonstration city (all modes, no trucks). No exceptions here:
-    // buses and trams run straight, so every overlap is a fault.
-    let mut c = scenarios::demo_city(Params::default(), 2026, 600.0);
-    let bridge = ViewBridge::new(&c.sim);
-    let mut faults = Vec::new();
-    while c.sim.time < 600.0 {
-        c.step();
-        if c.sim.tick.is_multiple_of(2) {
-            for (a, b) in find_overlaps(&bridge.frame(&c.sim)) {
-                faults.push((c.sim.time, a, b));
+    // The demonstration city (all modes, no trucks) at normal and at rush
+    // hour demand. No exceptions here: buses and trams run straight, so every
+    // overlap is a fault.
+    for (scale, min_arrived) in [(1.0, 0.75), (2.2, 0.5)] {
+        let mut c = scenarios::demo_city_scaled(Params::default(), 2026, 600.0, scale);
+        let bridge = ViewBridge::new(&c.sim);
+        let mut faults = Vec::new();
+        while c.sim.time < 600.0 {
+            c.step();
+            if c.sim.tick.is_multiple_of(2) {
+                for (a, b) in find_overlaps(&bridge.frame(&c.sim)) {
+                    faults.push((c.sim.time, a, b));
+                }
             }
         }
+        let s = &c.sim.stats;
+        eprintln!("demo city x{scale}: {s:?}");
+        assert!(faults.is_empty(), "demo city x{scale}: footprint overlaps {:?}", &faults[..faults.len().min(6)]);
+        assert_eq!((s.overlaps, s.conflict_overlaps, s.ped_conflicts), (0, 0, 0), "x{scale}: {s:?}");
+        assert!(s.arrived as f64 > min_arrived * s.spawned as f64, "x{scale}: {s:?}");
+        assert!(s.boardings > 20 && s.ped_arrived > 10, "x{scale}: {s:?}");
     }
-    let s = &c.sim.stats;
-    eprintln!("demo city: {s:?}");
-    assert!(faults.is_empty(), "demo city: footprint overlaps {:?}", &faults[..faults.len().min(6)]);
-    assert_eq!((s.overlaps, s.conflict_overlaps, s.ped_conflicts), (0, 0, 0), "{s:?}");
-    assert!(s.arrived as f64 > 0.75 * s.spawned as f64, "{s:?}");
-    assert!(s.boardings > 20 && s.ped_arrived > 10, "{s:?}");
 }
