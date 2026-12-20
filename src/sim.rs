@@ -506,9 +506,8 @@ impl Simulation {
         };
         self.occ[v.lane].push(base);
         if let Some(from) = v.lc_from {
-            let scale = self.net.lanes[from].length / self.net.lanes[v.lane].length;
             let spacing = self.net.lane_spacing(from, v.lane);
-            let e = Occ { pos: v.s * scale, lat: v.lat + v.lc_side * spacing, main: false, ..base };
+            let e = Occ { pos: self.net.map_pos(v.lane, v.s, from), lat: v.lat + v.lc_side * spacing, main: false, ..base };
             self.occ[from].push(e);
         }
         // Diverge zone: a body in the shared start zone of two connectors from
@@ -868,7 +867,7 @@ impl Simulation {
             if self.net.lanes[from].link != self.net.lanes[lane0].link {
                 continue;
             }
-            let pos_o = o.s * self.net.lanes[lane0].length / self.net.lanes[from].length;
+            let pos_o = self.net.map_pos(from, o.s, lane0);
             let gap = pos_o - o.driver.length - pos0;
             if gap > 0.0 && gap < 40.0 {
                 let a = acc_model(&p, speed, v0, gap, o.v, o.a);
@@ -950,8 +949,7 @@ impl Simulation {
             let (mut a, _) = self.path_accel(id, v.lane, v.s, v.lat);
             // During a lane change, also respect leaders in the lane being left.
             if let Some(from) = v.lc_from {
-                let scale = self.net.lanes[from].length / self.net.lanes[v.lane].length;
-                let pos = v.s * scale;
+                let pos = self.net.map_pos(v.lane, v.s, from);
                 let lat_from = v.lat + v.lc_side * self.net.lane_spacing(from, v.lane);
                 let p = v.driver.idm();
                 let v0 = v.driver.desired_speed(self.net.lanes[from].speed_limit);

@@ -95,8 +95,7 @@ impl Simulation {
                 if !mandatory && remaining < 20.0 {
                     continue;
                 }
-                let scale = nl.length / l.length;
-                let pos_n = v.s * scale;
+                let pos_n = self.net.map_pos(v.lane, v.s, n);
                 let lat_n = if v.class.is_micro() { self.kerb_lat(n, v.driver.width) } else { 0.0 };
                 // Body must fit: no lateral+longitudinal overlap in the target lane.
                 let blocked = self.occ[n].iter().any(|o| {
@@ -179,8 +178,7 @@ impl Simulation {
                 }
             }
             if let Some((_, n)) = best {
-                let scale = self.net.lanes[n].length / l.length;
-                let pos_n = v.s * scale;
+                let pos_n = self.net.map_pos(v.lane, v.s, n);
                 claims.push((n, pos_n - v.driver.length, pos_n));
                 changes.push((id, n, pos_n));
             }

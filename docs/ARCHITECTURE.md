@@ -190,9 +190,16 @@ front (through tail lanes), heading from the rear point to the front point.
 `view::ViewBridge` maps this to the `traffic-view-api` crate (workspace
 member, from the graphics workstream); `examples/record.rs` writes a JSON
 Lines recording for the browser viewer in `viewer/`; `examples/demo.rs`
-records the demonstration city (`scenarios::demo_city`: signalised arterial
-with a bus line, all-way stops with zebras, a tram street, a subway loop,
-cars, bicycles, e-scooters, pedestrians). A bus in a bay is drawn one lane
+records the demonstration city (`scenarios::demo_city`, 4 x 3 blocks:
+signalised arterial with a bus line, all-way stops with zebras, a tram
+street, a T junction with a stop sign, a street at 30 degrees, a Y junction,
+a single-lane roundabout, a freeway with a deceleration lane, off-ramp,
+on-ramp and acceleration lane (eastbound only: the viewer has no bridges),
+a subway loop, cars, bicycles, e-scooters, pedestrians).
+`NetworkBuilder::set_end_offsets` shifts a link's reference line at its
+end nodes so that the lanes of joining links line up (lane add or drop,
+ramps); `Network::map_pos` maps a position to a neighbouring lane by
+projection. A bus in a bay is drawn one lane
 width to the kerb side (`snapshot::draw_lat`).
 
 ## 9. Tests
@@ -234,6 +241,10 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   detail, rail terminal turnback, curb deliveries (dwell distribution, illegal
   parking share), e-scooter sidewalk riding, region preset files, lane-free
   mixed traffic.
+- Freeway calibration is open: on a single-lane ring the model's maximum
+  flow is about 1,750 veh/h/ln (city time gap T = 1.0 s for all roads),
+  below the HCM 7 basic-segment capacity of 2,250-2,400 pc/h/ln. Motorway
+  car-following values (pass 8 backlog) are not yet applied.
 - Research pass 8 backlog: gateways and an "outside world" model, motorway
   calibration (HCM 7 capacity min(2200 + 10 (FFS - 50), 2400) pc/h/ln), truck
   parking and rest rules, EV charge dwell, rail UIC 406, HSR, airport, ferry.

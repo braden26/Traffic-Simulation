@@ -70,8 +70,7 @@ impl Simulation {
         }
         // Lane-change shadow in the lane being left.
         if v.lc_from == Some(c) {
-            let scale = self.net.lanes[c].length / self.net.lanes[v.lane].length;
-            return Some(-v.s * scale);
+            return Some(-self.net.map_pos(v.lane, v.s, c));
         }
         let from = self.net.lanes[c].from_lane?;
         if v.lane == from && v.plan_next == Some(c) {

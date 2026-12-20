@@ -348,6 +348,7 @@ pub struct NetworkBuilder {
     manual_connections: Vec<(LinkId, usize, LinkId, usize)>,
     walk_nodes: Vec<Vec2>,
     walk_edges: Vec<(WalkNodeId, WalkNodeId, f64)>,
+    end_offsets: Vec<(LinkId, f64, f64)>,
     pub crossing_width: f64,
 }
 
@@ -402,6 +403,16 @@ impl NetworkBuilder {
         self.manual_connections.push((in_link, in_lane, out_link, out_lane));
     }
 
+    /// Lateral offset (m, positive to the left of the driving direction) of
+    /// a link's reference line at its start node and at its end node. Use it
+    /// where lanes of joining links must line up side by side, for example a
+    /// two-lane road that becomes the two median-side lanes of a three-lane
+    /// road (a lane added on the kerb side), or a ramp lane beside them.
+    pub fn set_end_offsets(&mut self, link: LinkId, at_start: f64, at_end: f64) {
+        self.end_offsets.retain(|e| e.0 != link);
+        self.end_offsets.push((link, at_start, at_end));
+    }
+
     pub fn add_walk_node(&mut self, pos: Vec2) -> WalkNodeId {
         self.walk_nodes.push(pos);
         self.walk_nodes.len() - 1
@@ -427,6 +438,9 @@ pub struct Network {
     pub signal_groups: Vec<SignalGroupDef>,
     pub left_hand_traffic: bool,
 }
+
+/// Largest move (m) of a sidewalk corner for the swept body of a design vehicle.
+const MAX_SWEPT_CORNER_PUSH: f64 = 1.0;
 
 /// Extra separation (m) before two diverging paths count as apart.
 const DIVERGE_SWING_MARGIN: f64 = 1.0;
@@ -543,6 +557,13 @@ impl Network {
             let mut pts = vec![net.nodes[s.from].pos];
             pts.extend(s.shape.iter().copied());
             pts.push(net.nodes[s.to].pos);
+            if let Some(&(_, o0, o1)) = b.end_offsets.iter().find(|e| e.0 == i) {
+                let n = pts.len();
+                let d0 = (pts[1] - pts[0]).normalized();
+                let d1 = (pts[n - 1] - pts[n - 2]).normalized();
+                pts[0] = pts[0] + d0.perp_left() * o0;
+                pts[n - 1] = pts[n - 1] + d1.perp_left() * o1;
+            }
             let reference = Polyline::new(pts);
             let speed = s.lanes.iter().map(|l| l.speed_limit).fold(0.0, f64::max);
             net.links.push(Link {
@@ -605,6 +626,18 @@ impl Network {
             .map(|n| {
                 let ends = &road_ends[n];
                 let r = net.nodes[n].radius;
+                // Direction of each road just outside the junction area (not
+                // at the node centre): side-by-side one-way roads that join
+                // there (a ramp and a freeway) count as parallel.
+                let far_dir = |e: &RoadEnd| -> Vec2 {
+                    if let Some(l) = e.outbound {
+                        let g = &net.links[l].reference;
+                        g.tangent_at((r + 1.0).min(g.length()))
+                    } else {
+                        let g = &net.links[e.inbound.unwrap()].reference;
+                        -g.tangent_at((g.length() - r - 1.0).max(0.0))
+                    }
+                };
                 ends.iter()
                     .map(|ei| {
                         if net.nodes[n].boundary {
@@ -617,7 +650,7 @@ impl Network {
                             }
                             let hi = ei.half_left.max(ei.half_right);
                             let hj = ej.half_left.max(ej.half_right);
-                            t = t.max(acute_end_setback(ei.dir.dot(ej.dir), hi, hj));
+                            t = t.max(acute_end_setback(far_dir(ei).dot(far_dir(ej)), hi, hj));
                         }
                         t
                     })
@@ -1152,12 +1185,13 @@ impl Network {
             let l = &self.lanes[*c];
             let d = l.geom.distance_to(p);
             need = need.max(l.width / 2.0 + half_w + 0.2 - d);
-            // Swept body of the longest heavy vehicle that may use the path,
-            // with the pose the view uses (centre on the path half a length
-            // behind the front, axis along the rear-to-front chord): on a
-            // tight turn its ends swing out beyond the lane.
+            // Swept body of a design bus or truck: on a tight turn its ends
+            // swing out beyond the lane. Only a small push is taken here (a
+            // large one would move the corner into the next road); the
+            // crossing conflict zones cover the full swept body.
             if l.allows(modes::TRUCK | modes::BUS) && design.0 > 0.0 {
-                need = need.max(half_w + 0.2 - swept_body_distance(&l.geom, p, design.0, design.1));
+                let swept = half_w + 0.2 - swept_body_distance(&l.geom, p, design.0, design.1);
+                need = need.max(swept.min(MAX_SWEPT_CORNER_PUSH));
             }
         }
         need
@@ -1433,6 +1467,15 @@ impl Network {
         let t = g.tangent_at(s);
         let p = g.point_at(s) + t.perp_left() * (-self.kerb_sign() * lat);
         (p, t.angle())
+    }
+
+    /// Position on lane `b` beside position `s` on the neighbouring lane `a`
+    /// (by projection, so lanes of different length along a bend or a kink
+    /// stay side by side). Beyond either end the excess carries over.
+    pub fn map_pos(&self, a: LaneId, s: f64, b: LaneId) -> f64 {
+        let ga = &self.lanes[a].geom;
+        let sc = s.clamp(0.0, ga.length());
+        self.lanes[b].geom.project(ga.point_at(sc)).0 + (s - sc)
     }
 
     /// Total lateral distance between the centres of two neighbouring lanes.
