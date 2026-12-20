@@ -317,7 +317,9 @@
   }
   // First crossing of polyline a by polyline b: point, distance along a,
   // and the unit direction of b there. Null if they do not cross.
-  function polylineHit(a, b) {
+  // Every point where polyline a crosses polyline b, in order along a.
+  function polylineHits(a, b) {
+    const out = [];
     let sa = 0;
     for (let i = 1; i < a.length; i++) {
       const p = a[i - 1], r = [a[i][0] - p[0], a[i][1] - p[1]], la = Math.hypot(r[0], r[1]);
@@ -329,11 +331,13 @@
         const u = ((q[0] - p[0]) * r[1] - (q[1] - p[1]) * r[0]) / den;
         if (t < 0 || t > 1 || u < 0 || u > 1) continue;
         const ls = Math.hypot(s[0], s[1]) || 1;
-        return { p: [p[0] + r[0] * t, p[1] + r[1] * t], sa: sa + la * t, db: [s[0] / ls, s[1] / ls] };
+        const h = { p: [p[0] + r[0] * t, p[1] + r[1] * t], sa: sa + la * t, db: [s[0] / ls, s[1] / ls] };
+        // A hit on a shared vertex is found twice: keep one.
+        if (!out.some((o) => Math.abs(o.sa - h.sa) < 1e-6)) out.push(h);
       }
       sa += la;
     }
-    return null;
+    return out.sort((x, y) => x.sa - y.sa);
   }
 
   // ------------------------------------------------------------ buildings
@@ -890,13 +894,13 @@
       for (const l of crossedBy) {
         for (const pc of piecesOf(l.id)) {
           if (pc.layer !== "ground") continue;
-          const hit = polylineHit(pc.pts, rw.pts);
-          if (!hit) continue;
-          const sx = pc.s0 + hit.sa;
-          const ld = pointAt(l.points, sx).d;
-          const sin = Math.abs(ld[0] * hit.db[1] - ld[1] * hit.db[0]);
-          if (sin < 0.3) continue; // nearly parallel: not a crossing
-          levelCrossings.push({ lane: l, rail: rw, p: hit.p, s: sx, d: ld, rd: hit.db, sin });
+          for (const hit of polylineHits(pc.pts, rw.pts)) {
+            const sx = pc.s0 + hit.sa;
+            const ld = pointAt(l.points, sx).d;
+            const sin = Math.abs(ld[0] * hit.db[1] - ld[1] * hit.db[0]);
+            if (sin < 0.3) continue; // nearly parallel: not a crossing
+            levelCrossings.push({ lane: l, rail: rw, p: hit.p, s: sx, d: ld, rd: hit.db, sin });
+          }
         }
       }
     }
@@ -909,15 +913,28 @@
     const xings = [];
     const groups = [];
     // One group per approach: lanes in the same direction that cross the
-    // same tracks (several parallel tracks count as one crossing). Each lane
-    // keeps its first crossing.
-    const firstHit = new Map();
+    // same tracks. Along one lane, rail hits less than 15 m apart (parallel
+    // tracks) are one crossing, and the first hit of each crossing is kept.
+    // prevS is where the lane leaves the crossing before it (0 if none): the
+    // approach treatment must lie after it.
+    const hitsByLane = new Map();
     for (const c of levelCrossings) {
       if (!(c.lane.kind === "road" || c.lane.kind === "bus" || c.lane.kind === "shared")) continue;
-      const f = firstHit.get(c.lane.id);
-      if (!f || c.s < f.s) firstHit.set(c.lane.id, c);
+      if (!hitsByLane.has(c.lane.id)) hitsByLane.set(c.lane.id, []);
+      hitsByLane.get(c.lane.id).push(c);
     }
-    for (const c of firstHit.values()) {
+    const approaches = [];
+    for (const hs of hitsByLane.values()) {
+      hs.sort((a, b) => a.s - b.s);
+      let last = null;
+      for (const c of hs) {
+        if (last && c.s - last.s < 15) { last = c; continue; }
+        c.prevS = last ? last.s + 2 : 0;
+        approaches.push(c);
+        last = c;
+      }
+    }
+    for (const c of approaches) {
       const g = groups.find((q) => q.d[0] * c.d[0] + q.d[1] * c.d[1] > 0.9 && Math.hypot(q.p[0] - c.p[0], q.p[1] - c.p[1]) < 15);
       if (g) g.items.push(c);
       else groups.push({ rail: c.rail, d: c.d, p: c.p, items: [c] });
@@ -935,14 +952,14 @@
       const barStops = [];
       for (const c of g.items) {
         const ss = c.s - nearRail - 6.1;
-        if (ss < 1) continue;
+        if (ss < c.prevS + 1) continue;
         const at = pointAt(c.lane.points, ss);
         const nx = -at.d[1], ny = at.d[0], hw = c.lane.width / 2 - 0.05;
         stops.push({ a: [at.p[0] + nx * hw, at.p[1] + ny * hw], b: [at.p[0] - nx * hw, at.p[1] - ny * hw], d: at.d, kind: "bar", depth: 24 * IN, layer: "ground" });
         const sx = ss - 25; // RXR: nearest transverse line 25 m before the stop line
-        if (sx - 15.24 >= 2) barStops.push({ lane: c.lane, s: sx });
+        if (sx - 15.24 >= c.prevS + 2) barStops.push({ lane: c.lane, s: sx });
       }
-      if (sGate < 0.5) continue;
+      if (sGate < kerb.prevS + 0.5) continue;
       const gp = pointAt(kerb.lane.points, sGate);
       const post = [gp.p[0] + n[0] * (kerb.lane.width / 2 + 0.6), gp.p[1] + n[1] * (kerb.lane.width / 2 + 0.6)];
       const farAt = pointAt(far.lane.points, Math.max(0, far.s - nearRail - 3.7)).p;
