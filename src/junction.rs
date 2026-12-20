@@ -188,7 +188,7 @@ impl Simulation {
             }
             let d = lane.length - v.s;
             // Stop-sign bookkeeping.
-            if !v.stopped_at_line && v.v < jp.stop_speed && d < 3.0 {
+            if !v.stopped_at_line && d < 3.0 && v.v < self.stop_line_speed(id, c) {
                 let t = self.time;
                 let vm = &mut self.vehicles[id];
                 vm.stopped_at_line = true;
@@ -255,6 +255,38 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    /// Speed at which a vehicle counts as having "stopped" at its stop line:
+    /// the stop speed, or (at a stop sign with no conflicting road user in
+    /// sight) the driver's rolling speed (research pass 9 Section 4).
+    fn stop_line_speed(&self, id: VehicleId, c: LaneId) -> f64 {
+        let jp = &self.params.junction;
+        let conn = &self.net.lanes[c];
+        let node = conn.node.unwrap();
+        if conn.sign != Sign::Stop || self.net.nodes[node].control == NodeControl::AllWayStop {
+            return jp.stop_speed;
+        }
+        let ss = &jp.stop_sign;
+        let key = self.vehicles[id].agent_key;
+        let u = keyed_u01(self.seed, stream::STOP_SIGN, key, 0);
+        if u < ss.full_stop_share {
+            return jp.stop_speed;
+        }
+        let w = keyed_u01(self.seed, stream::STOP_SIGN, key, 1);
+        let roll = if u < ss.full_stop_share + ss.roll_share { ss.roll_speed } else { ss.fast_speed };
+        // Conflict in sight: any other road user on or approaching a
+        // conflicting path, or a pedestrian on a crossing here.
+        for k in &conn.conflicts {
+            let busy = match k.other {
+                PathRef::Lane(o) => self.users_of_connector(o).iter().any(|&u| u != id),
+                PathRef::Crossing(x) => self.crossing_occ[x].iter().any(|p| p.on || p.committed),
+            };
+            if busy {
+                return jp.stop_speed;
+            }
+        }
+        roll.min + w * (roll.max - roll.min)
     }
 
     /// Signal re-check for a committed vehicle that has not yet entered.

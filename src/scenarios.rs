@@ -372,8 +372,12 @@ pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64
     let tl = sim.net.lanes[track(&sim, tram_mid.0)].length;
     let t_n = sim.add_stop("Tram Square (N)", track(&sim, tram_mid.0), tl * 0.65, false);
     let t_s = sim.add_stop("Tram Square (S)", track(&sim, tram_mid.1), tl * 0.65, false);
-    let north = sim.add_line(tram("T1 north", vec![tram_s.0, tram_mid.0, tram_n.1], vec![t_n]));
-    let south = sim.add_line(tram("T1 south", vec![tram_n.0, tram_mid.1, tram_s.1], vec![t_s]));
+    // A terminus stop at each end: passengers board at the square and
+    // alight there or at the terminus (the last stop of a line only alights).
+    let t_nt = sim.add_stop("Tram North", track(&sim, tram_n.1), sim.net.lanes[track(&sim, tram_n.1)].length * 0.5, false);
+    let t_st = sim.add_stop("Tram South", track(&sim, tram_s.1), sim.net.lanes[track(&sim, tram_s.1)].length * 0.5, false);
+    let north = sim.add_line(tram("T1 north", vec![tram_s.0, tram_mid.0, tram_n.1], vec![t_n, t_nt]));
+    let south = sim.add_line(tram("T1 south", vec![tram_n.0, tram_mid.1, tram_s.1], vec![t_s, t_st]));
     sim.set_stop_demand(t_n, north, 360.0);
     sim.set_stop_demand(t_s, south, 360.0);
     schedule.push((north, 200.0, 20.0));

@@ -195,6 +195,37 @@ pub struct JunctionParams {
     pub stop_speed: f64,
     /// Stuck vehicles are removed after this time (s). 0 = never. [D]
     pub teleport_after: f64,
+    /// Stop-sign behaviour when no conflicting road user is in sight
+    /// (research pass 9 Section 4, SHRP2: 49.7 % full stops). With a
+    /// conflicting road user in sight every driver stops fully.
+    #[serde(default)]
+    pub stop_sign: StopSignCompliance,
+}
+
+/// Shares of drivers who, with no conflict in sight, stop fully, roll
+/// slowly through, or roll faster; the rest of the shares is "faster".
+/// Region or enforcement parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopSignCompliance {
+    /// Share that stops fully.
+    pub full_stop_share: f64,
+    /// Share that rolls through at `roll_speed` (3-6 mph).
+    pub roll_share: f64,
+    /// Rolling speed at the line, m/s.
+    pub roll_speed: Uniform,
+    /// Speed at the line of the remaining drivers, m/s.
+    pub fast_speed: Uniform,
+}
+
+impl Default for StopSignCompliance {
+    fn default() -> Self {
+        StopSignCompliance {
+            full_stop_share: 0.5,
+            roll_share: 0.35,
+            roll_speed: Uniform { min: 3.0 * MPH, max: 6.0 * MPH },
+            fast_speed: Uniform { min: 6.0 * MPH, max: 10.0 * MPH },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -383,6 +414,7 @@ pub struct Params {
 }
 
 const KMH: f64 = 1.0 / 3.6;
+const MPH: f64 = 0.44704;
 
 impl Default for Params {
     fn default() -> Self {
@@ -539,6 +571,7 @@ impl Default for Params {
                 turn_lateral_accel: 2.0,
                 stop_speed: 0.3,
                 teleport_after: 0.0,
+                stop_sign: StopSignCompliance::default(),
             },
             signal: SignalParams {
                 reaction_time: 1.0,
@@ -623,6 +656,10 @@ impl Params {
         let mut e = Vec::new();
         if !(self.sim.dt > 0.0 && self.sim.dt <= 0.5) {
             e.push(format!("sim.dt = {} must be in (0, 0.5] (pass 2 Section 2.4)", self.sim.dt));
+        }
+        let ss = &self.junction.stop_sign;
+        if ss.full_stop_share < 0.0 || ss.roll_share < 0.0 || ss.full_stop_share + ss.roll_share > 1.0 {
+            e.push("junction.stop_sign: shares must be in [0, 1] and sum to at most 1".into());
         }
         for (name, c) in [
             ("car", &self.car),

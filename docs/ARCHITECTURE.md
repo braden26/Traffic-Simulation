@@ -2,7 +2,7 @@
 
 This document describes how the Rust simulation core (`traffic_sim`) is built.
 The model choices and all parameter values come from the research documents in
-`docs/research/` (passes 1-7). A later pass wins over an earlier one. The
+`docs/research/` (passes 1-9). A later pass wins over an earlier one. The
 current parameter registry is `docs/research/06-review-and-gap-research.md`
 Section 3. Values tagged [V] are verified in a source, [K] are literature
 values not re-read, [D] are design choices.
@@ -107,7 +107,10 @@ vehicle of a queue may commit. `may_commit` checks, in order:
 
 1. Signal: green; amber with the yellow dilemma decision (ITE perception time,
    per-driver stopping deceleration); red only for turn on red after a stop.
-2. Stop sign (full stop); all-way stop first-stopped first-served.
+2. Stop sign: a full stop when a conflicting road user is in sight; with no
+   conflict in sight 50 % stop fully, 35 % roll at 3-6 mph, 15 % at 6-10 mph
+   (`junction.stop_sign`, research pass 9, SHRP2). All-way stop:
+   first-stopped first-served.
 3. Do not block the box: room on the exit lane (jam storage of vehicles on it
    and reservations) and no slow last vehicle near its start.
 4. Follow-up headway t_f for yielding movements.

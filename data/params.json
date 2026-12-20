@@ -343,7 +343,19 @@
     "deadlock_wait": 15.0,
     "turn_lateral_accel": 2.0,
     "stop_speed": 0.3,
-    "teleport_after": 0.0
+    "teleport_after": 0.0,
+    "stop_sign": {
+      "full_stop_share": 0.5,
+      "roll_share": 0.35,
+      "roll_speed": {
+        "min": 1.34112,
+        "max": 2.68224
+      },
+      "fast_speed": {
+        "min": 2.68224,
+        "max": 4.4704
+      }
+    }
   },
   "signal": {
     "reaction_time": 1.0,
