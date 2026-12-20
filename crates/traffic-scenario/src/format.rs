@@ -3,7 +3,8 @@
 //! A scenario file is plain data that the editor (`editor/`) writes and the
 //! loader ([`crate::load`]) turns into a [`traffic_sim::Simulation`]. Units are
 //! SI except where a field name says otherwise (`speed_kmh`, `per_hour`).
-//! `x` is east and `y` is north, in metres.
+//! `x` is east and `y` is north, in metres, within 10 000 km (1e7 m) of the
+//! origin.
 //!
 //! Objects refer to each other by string ids (`"n1"`, `"r3"`), not by index,
 //! so that the editor can delete an object without renumbering the others.
@@ -49,7 +50,8 @@ pub struct Scenario {
     pub version: u32,
     #[serde(default)]
     pub name: String,
-    /// Random seed. Same seed and same file give the same result.
+    /// Random seed. Same seed and same file give the same result. Keep it at
+    /// most 2^53 - 1: the editor (JavaScript) cannot keep larger seeds exactly.
     #[serde(default = "default_seed")]
     pub seed: u64,
     /// Simulated time to record after the warm-up (s).
@@ -360,7 +362,9 @@ pub struct PlacedVehicle {
     pub to: Option<RoadRef>,
 }
 
-/// End points snap to the nearest sidewalk end point (within 40 m).
+/// End points snap to the nearest node of the walking network within 40 m:
+/// the ends of sidewalk segments (at junction corners and road ends) and
+/// crossing ends.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PedFlow {
