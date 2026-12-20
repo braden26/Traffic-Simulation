@@ -2,7 +2,7 @@
 
 This document describes how the Rust simulation core (`traffic_sim`) is built.
 The model choices and all parameter values come from the research documents in
-`docs/research/` (passes 1-7). A later pass wins over an earlier one. The
+`docs/research/` (passes 1-9). A later pass wins over an earlier one. The
 current parameter registry is `docs/research/06-review-and-gap-research.md`
 Section 3. Values tagged [V] are verified in a source, [K] are literature
 values not re-read, [D] are design choices.
@@ -107,7 +107,10 @@ vehicle of a queue may commit. `may_commit` checks, in order:
 
 1. Signal: green; amber with the yellow dilemma decision (ITE perception time,
    per-driver stopping deceleration); red only for turn on red after a stop.
-2. Stop sign (full stop); all-way stop first-stopped first-served.
+2. Stop sign: a full stop when a conflicting road user is in sight; with no
+   conflict in sight 50 % stop fully, 35 % roll at 3-6 mph, 15 % at 6-10 mph
+   (`junction.stop_sign`, research pass 9, SHRP2). All-way stop:
+   first-stopped first-served.
 3. Do not block the box: room on the exit lane (jam storage of vehicles on it
    and reservations) and no slow last vehicle near its start.
 4. Follow-up headway t_f for yielding movements.
@@ -187,9 +190,16 @@ front (through tail lanes), heading from the rear point to the front point.
 `view::ViewBridge` maps this to the `traffic-view-api` crate (workspace
 member, from the graphics workstream); `examples/record.rs` writes a JSON
 Lines recording for the browser viewer in `viewer/`; `examples/demo.rs`
-records the demonstration city (`scenarios::demo_city`: signalised arterial
-with a bus line, all-way stops with zebras, a tram street, a subway loop,
-cars, bicycles, e-scooters, pedestrians). A bus in a bay is drawn one lane
+records the demonstration city (`scenarios::demo_city`, 4 x 3 blocks:
+signalised arterial with a bus line, all-way stops with zebras, a tram
+street, a T junction with a stop sign, a street at 30 degrees, a Y junction,
+a single-lane roundabout, a freeway with a deceleration lane, off-ramp,
+on-ramp and acceleration lane (eastbound only: the viewer has no bridges),
+a subway loop, cars, bicycles, e-scooters, pedestrians).
+`NetworkBuilder::set_end_offsets` shifts a link's reference line at its
+end nodes so that the lanes of joining links line up (lane add or drop,
+ramps); `Network::map_pos` maps a position to a neighbouring lane by
+projection. A bus in a bay is drawn one lane
 width to the kerb side (`snapshot::draw_lat`).
 
 ## 9. Tests
@@ -213,6 +223,15 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 - Long rigid vehicles (> 8 m) on tight turns sweep outside their lane in the
   2D view. Junction radii are not yet sized for a design truck; the footprint
   test skips vehicle pairs with such a body (pedestrian pairs still count).
+  Sidewalk corners and crossing conflict zones do allow for the swept body of
+  the longest truck or bus (`swept_body_distance` in network.rs).
+- Road ends that meet at an acute angle are set back (`acute_end_setback`), so
+  a vehicle that waits at one end keeps clear of the other road.
+- Roundabouts (`scenarios::add_roundabout`, single lane): entry capacity is
+  0.8-0.9 of the HCM 7 curve 1380 exp(-1.02e-3 v_c) for v_c up to 300 veh/h and
+  falls to 0.5 at 900 veh/h (`examples/roundabout_capacity.rs`). An entering
+  car needs the whole merge zone free, which is more than the HCM critical
+  headway at heavy circulating flow. Multi-lane roundabouts are not built.
 - Bus bays: the walk network does not narrow the sidewalk at a bay, so a
   bus in a bay is drawn over the sidewalk. The demo city uses kerb stops.
 - Keep-side law: the "no passing on the kerb side above v_crit" part of the
@@ -222,5 +241,15 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   detail, rail terminal turnback, curb deliveries (dwell distribution, illegal
   parking share), e-scooter sidewalk riding, region preset files, lane-free
   mixed traffic.
+- Freeway calibration is open: on a single-lane ring the model's maximum
+  flow is about 1,750 veh/h/ln (city time gap T = 1.0 s for all roads),
+  below the HCM 7 basic-segment capacity of 2,250-2,400 pc/h/ln. Motorway
+  car-following values (pass 8 backlog) are not yet applied.
+- Research pass 8 backlog: gateways and an "outside world" model, motorway
+  calibration (HCM 7 capacity min(2200 + 10 (FFS - 50), 2400) pc/h/ln), truck
+  parking and rest rules, EV charge dwell, rail UIC 406, HSR, airport, ferry.
+- Research pass 9 backlog: traffic devices as data (humps, tables, cushions,
+  bumps), all-way stop headways by case, tolls, ramp meters, RRFB, enforcement
+  level, level crossing closure, work zones.
 - TCQSM 4th edition rail values and HCM 7th edition exhibits were not readable
   (research pass 7 open items).

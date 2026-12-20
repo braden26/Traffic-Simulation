@@ -23,3 +23,7 @@ cargo run --release -p traffic-scenario --bin scenario -- check scenarios/crossr
 ```
 
 Same seed, same result: all random decisions are keyed draws.
+
+## License
+
+MIT. See `LICENSE`.

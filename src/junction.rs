@@ -25,6 +25,13 @@ use crate::signals::Aspect;
 use crate::sim::Simulation;
 use crate::vehicle::VehicleId;
 
+/// Distance (m) up to which a stopped priority vehicle before a merge
+/// counts as queued for the shared lane.
+const QUEUED_FOE_RANGE: f64 = 15.0;
+
+/// Request distance floor (m) of a movement that gives way.
+const YIELD_REQUEST_FLOOR: f64 = 3.0;
+
 /// Time window during which a road user occupies a conflict area (s from now).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Window {
@@ -63,8 +70,7 @@ impl Simulation {
         }
         // Lane-change shadow in the lane being left.
         if v.lc_from == Some(c) {
-            let scale = self.net.lanes[c].length / self.net.lanes[v.lane].length;
-            return Some(-v.s * scale);
+            return Some(-self.net.map_pos(v.lane, v.s, c));
         }
         let from = self.net.lanes[c].from_lane?;
         if v.lane == from && v.plan_next == Some(c) {
@@ -181,14 +187,22 @@ impl Simulation {
             }
             let d = lane.length - v.s;
             // Stop-sign bookkeeping.
-            if !v.stopped_at_line && v.v < jp.stop_speed && d < 3.0 {
+            if !v.stopped_at_line && d < 3.0 && v.v < self.stop_line_speed(id, c) {
                 let t = self.time;
                 let vm = &mut self.vehicles[id];
                 vm.stopped_at_line = true;
                 vm.stop_time = t;
             }
             let v = &self.vehicles[id];
-            let request = self.request_distance(id);
+            let mut request = self.request_distance(id);
+            // A movement that gives way decides at the line (gap acceptance):
+            // a slow vehicle further back in the queue does not commit, or its
+            // long window and exit reservation would hold up the priority
+            // stream (a roundabout ring then locks up).
+            if self.net.lanes[c].gap.is_some() {
+                let jp = &self.params.junction;
+                request = YIELD_REQUEST_FLOOR.max(v.v * jp.request_time + v.v * v.v / (2.0 * v.driver.idm_b));
+            }
             // Only the front vehicle of a queue decides: a vehicle behind an
             // uncommitted leader cannot enter first, and a commit with a free
             // arrival estimate would block foes with a false window.
@@ -240,6 +254,38 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    /// Speed at which a vehicle counts as having "stopped" at its stop line:
+    /// the stop speed, or (at a stop sign with no conflicting road user in
+    /// sight) the driver's rolling speed (research pass 9 Section 4).
+    fn stop_line_speed(&self, id: VehicleId, c: LaneId) -> f64 {
+        let jp = &self.params.junction;
+        let conn = &self.net.lanes[c];
+        let node = conn.node.unwrap();
+        if conn.sign != Sign::Stop || self.net.nodes[node].control == NodeControl::AllWayStop {
+            return jp.stop_speed;
+        }
+        let ss = &jp.stop_sign;
+        let key = self.vehicles[id].agent_key;
+        let u = keyed_u01(self.seed, stream::STOP_SIGN, key, 0);
+        if u < ss.full_stop_share {
+            return jp.stop_speed;
+        }
+        let w = keyed_u01(self.seed, stream::STOP_SIGN, key, 1);
+        let roll = if u < ss.full_stop_share + ss.roll_share { ss.roll_speed } else { ss.fast_speed };
+        // Conflict in sight: any other road user on or approaching a
+        // conflicting path, or a pedestrian on a crossing here.
+        for k in &conn.conflicts {
+            let busy = match k.other {
+                PathRef::Lane(o) => self.users_of_connector(o).iter().any(|&u| u != id),
+                PathRef::Crossing(x) => self.crossing_occ[x].iter().any(|p| p.on || p.committed),
+            };
+            if busy {
+                return jp.stop_speed;
+            }
+        }
+        roll.min + w * (roll.max - roll.min)
     }
 
     /// Signal re-check for a committed vehicle that has not yet entered.
@@ -335,12 +381,33 @@ impl Simulation {
 
         // 3. Do not block the box: the exit lane must have room for me after
         // all vehicles already on it or committed to it (jam storage), and a
-        // slow vehicle at its start must leave room behind it.
+        // slow vehicle at its start must leave room behind it. A moving
+        // vehicle on the exit lane that holds a commit for its own next
+        // connector has space reserved beyond it and is leaving: it does not
+        // count. (Counting it made short links, such as roundabout
+        // segments, take far fewer vehicles than they carry in motion.)
         let exit = conn.to_lane.unwrap();
         let need = v.driver.length + v.driver.idm_s0;
+        let need_space = need;
         let exit_len = self.net.lanes[exit].length;
-        let used: f64 = self.occ[exit].iter().filter(|o| o.main).map(|o| o.len + self.vehicles[o.veh].driver.idm_s0).sum();
-        if exit_len - used - self.reserved[exit] < need {
+        let used: f64 = self.occ[exit]
+            .iter()
+            .filter(|o| o.main)
+            .filter(|o| {
+                let w = &self.vehicles[o.veh];
+                !(w.committed.is_some() && w.v > jp.stop_speed.max(1.0))
+            })
+            .map(|o| o.len + self.vehicles[o.veh].driver.idm_s0)
+            .sum();
+        // Reservations of vehicles that are still moving count the same way:
+        // they flow through. Slow or stopped holders keep their full space.
+        let reserved_slow: f64 = self
+            .vehicles
+            .iter()
+            .filter(|w| w.alive && w.id != id && w.v < jp.stop_speed.max(1.0))
+            .filter_map(|w| w.reservation.filter(|r| r.0 == exit).map(|r| r.1))
+            .sum();
+        if exit_len - used - reserved_slow < need {
             return false;
         }
         if let Some(last) = self.occ[exit].iter().min_by(|a, b| (a.pos - a.len).partial_cmp(&(b.pos - b.len)).unwrap()) {
@@ -350,17 +417,19 @@ impl Simulation {
             }
         }
 
-        // 5. Follow-up headway for yielding movements.
+        // 5. Follow-up headway for yielding movements. t_f is the headway
+        // between successive entries at the line (HCM), so the test is on my
+        // own entry time (now + time to the line), not on the commit time.
         let yields_vehicles = conn.gap.is_some() || yield_all;
         let gap = conn.gap.unwrap_or(jp.minor_near_turn);
-        if yields_vehicles && self.time - self.conn_last_entry[c] < gap.t_f * v.driver.tc_factor {
+        let t_line = time_to_cover(d.max(0.0), v.v, v.driver.idm_a, v.driver.desired_speed(conn.speed_limit).max(v.v));
+        if yields_vehicles && self.time + t_line - self.conn_last_entry[c] < gap.t_f * v.driver.tc_factor {
             return false;
         }
 
         // 4. Conflicts.
         let h = jp.conflict_headway;
         let has_token = self.token[node] == Some(id);
-        let t_line = time_to_cover(d.max(0.0), v.v, v.driver.idm_a, v.driver.desired_speed(conn.speed_limit).max(v.v));
         let mut t_c = gap.t_c * v.driver.tc_factor;
         if v.driver.heavy {
             t_c += if conn.major_lanes >= 2 { jp.heavy_tc_add_multi_lane } else { jp.heavy_tc_add_one_lane };
@@ -375,10 +444,36 @@ impl Simulation {
                             continue;
                         }
                         let w = &self.vehicles[u];
+                        // A priority foe queued for the lane we both merge into
+                        // waits for space there: I must not take that space
+                        // (this is what keeps a roundabout from locking up
+                        // with entering vehicles).
+                        if k.kind == ConflictKind::Merge
+                            && k.i_yield
+                            && !has_token
+                            && w.committed.is_none()
+                            && w.v < jp.stop_speed.max(1.0)
+                            && exit_len - used - reserved_slow < need_space + w.driver.length + w.driver.idm_s0
+                            && !other_group.is_some_and(|g| self.signals.aspect(g).is_red())
+                            && self.dist_to_connector(u, o).is_some_and(|d| d > 0.0 && d < QUEUED_FOE_RANGE)
+                        {
+                            return false;
+                        }
                         let Some(win) = self.vehicle_window(u, o, k.other_begin, k.other_end, true) else { continue };
                         let committed = w.committed == Some(o) || self.dist_to_connector(u, o).is_some_and(|d| d <= 0.0);
                         if committed {
-                            if win.overlaps(&mine, h) {
+                            if k.kind == ConflictKind::Merge {
+                                // Merge: both paths continue into one lane, so the
+                                // test is the order at the merge point, not
+                                // disjoint windows: follow a foe that arrives
+                                // first (h behind it), or, where I yield, leave
+                                // a later foe at least my critical headway.
+                                let after_foe = mine.t_in >= win.t_in + h;
+                                let lag = if k.i_yield { t_line + t_c } else { mine.t_in + h };
+                                if !(after_foe || win.t_in >= lag) {
+                                    return false;
+                                }
+                            } else if win.overlaps(&mine, h) {
                                 return false;
                             }
                             continue;
@@ -408,7 +503,11 @@ impl Simulation {
                         if has_token && w.v < 0.5 {
                             continue;
                         }
-                        let need = if k.kind == ConflictKind::Merge || yield_all || conn.gap.is_some() {
+                        let need = if k.kind == ConflictKind::Merge {
+                            // Merge: the foe follows me into the shared lane; the
+                            // lag at my line must be my critical headway.
+                            t_line + t_c
+                        } else if yield_all || conn.gap.is_some() {
                             (mine.t_out + h).max(t_line + t_c)
                         } else {
                             mine.t_out + h

@@ -377,3 +377,29 @@ fn queue_start_acceleration_matches_field_data() {
     assert!(samples.len() > 20);
     assert!((1.3..=1.7).contains(&mean), "mean acceleration {mean:.2} m/s^2");
 }
+
+#[test]
+fn stop_sign_full_stop_share_without_conflicts_matches_shrp2() {
+    // Research pass 9 Section 4: with no other road user present, about half
+    // of drivers stop fully at a stop sign (SHRP2 49.7 %).
+    let mut t = scenarios::t_junction(Sign::Stop, Params::default(), 5);
+    t.sim.add_flow(VehicleClass::Car, t.south_in, t.east_out, 120.0, 0.0, 3600.0);
+    let stop_speed = t.sim.params.junction.stop_speed;
+    let mut min_speed: std::collections::HashMap<u64, f64> = Default::default();
+    while t.sim.time < 3700.0 {
+        t.sim.step();
+        for v in t.sim.vehicles.iter().filter(|v| v.alive) {
+            let l = &t.sim.net.lanes[v.lane];
+            let near_line = !l.is_connector() && l.link == Some(t.south_in) && l.length - v.s < 3.0;
+            if near_line {
+                let m = min_speed.entry(v.agent_key).or_insert(f64::INFINITY);
+                *m = m.min(v.v);
+            }
+        }
+    }
+    let n = min_speed.len() as f64;
+    let full = min_speed.values().filter(|&&m| m < stop_speed).count() as f64 / n;
+    assert!(n > 80.0, "too few vehicles: {n}");
+    assert!((0.38..=0.62).contains(&full), "full-stop share {full:.2} of {n}");
+    assert_eq!(t.sim.stats.conflict_overlaps, 0);
+}
