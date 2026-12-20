@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Traffic scenario editor</title>
+<meta name="claude:search" content="A browser editor for traffic simulation scenarios. Draw roads and junctions, set traffic signals and crossings, place cars, bicycles, pedestrians, bus and tram lines and metro lines, then run the simulation and watch it play. Dark map canvas with a tool bar and a side panel; like a city-builder road tool or a traffic sandbox.">
 <style>
   :root {
     --bg: #1b1d21; --panel: #24272c; --line: #3a3e45; --text: #e4e6ea;
@@ -103,6 +104,7 @@
     <button id="newBtn" title="Start an empty scenario">New</button>
     <button id="edOpen" title="Open a scenario file (.json)">Open…</button>
     <button id="saveBtn" title="Download the scenario file (Ctrl+S)">Save</button>
+    <button id="copyBtn" title="Copy the scenario file (JSON) to the clipboard">Copy</button>
     <select id="exampleSel" title="Load an example scenario"><option value="">Examples…</option></select>
     <button id="undoBtn" title="Undo (Ctrl+Z)">Undo</button>
     <button id="redoBtn" title="Redo (Ctrl+Y)">Redo</button>

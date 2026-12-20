@@ -1115,7 +1115,8 @@
   }
 
   // ------------------------------------------------------------ check (wasm)
-  let wasm = null; // { exports, bytes }
+  let wasm = null; // { x: exports, bytes }
+  let wasmError = null;
   function wasmBytes() {
     const b64 = window.TRAFFIC_WASM_BASE64;
     if (typeof b64 !== "string") return null;
@@ -1133,6 +1134,7 @@
     } catch (e) {
       console.error(e);
       wasm = null;
+      wasmError = String((e && e.message) || e);
     }
   }
   function wcall(fn, text) {
@@ -1147,9 +1149,10 @@
   async function runCheck() {
     const st = $("checkState");
     if (!wasm) {
+      $("runBtn").disabled = true;
       st.innerHTML = window.TRAFFIC_WASM_MISSING
         ? 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.'
-        : "Loading the core…";
+        : wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
       return;
     }
     const text = snapshot();
@@ -1567,8 +1570,12 @@
   const playing = () => $("play").style.display === "grid";
 
   // ------------------------------------------------------------ wiring
-  $("newBtn").onclick = () => { if (!S.nodes.length || confirmLose()) { edit(() => { S = emptyScenario(); sel = null; draft = null; }); fit(); } };
-  function confirmLose() { return window.confirm("Start a new scenario? The current one stays in Undo."); }
+  // No confirm dialog (sandboxed pages refuse it): Undo brings the old scenario back.
+  $("newBtn").onclick = () => { edit(() => { S = emptyScenario(); sel = null; draft = null; }); fit(); toast("New scenario. Undo brings back the previous one."); };
+  $("copyBtn").onclick = () => {
+    const t = JSON.stringify(S, null, 2) + "\n";
+    Promise.resolve().then(() => navigator.clipboard.writeText(t)).then(() => toast("Scenario JSON copied."), () => toast("Copy was refused by the browser. Use Save."));
+  };
   $("edOpen").onclick = () => $("edFile").click();
   $("edFile").onchange = () => { const f = $("edFile").files[0]; if (f) f.text().then((t) => openText(t, f.name)); $("edFile").value = ""; };
   $("saveBtn").onclick = () => download(fileName() + ".json", JSON.stringify(S, null, 2) + "\n", "application/json");
