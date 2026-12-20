@@ -36,7 +36,7 @@
   };
   const TOOLS = [
     { id: "select", key: "v", icon: "↖", name: "Select", hint: "Click to select. Drag a node, a bend point or an agent to move it. Drag empty space to pan." },
-    { id: "road", key: "r", icon: "═", name: "Road", hint: "Click to start a road, click again for each next junction. Click an existing road to join it. Esc or double-click to finish." },
+    { id: "road", key: "r", icon: "═", name: "Road", hint: "Draw roads. Click an existing road or node to join it. Esc, Enter or double-click finishes. G switches grid snap and free form." },
     { id: "vehicle", key: "c", icon: "🚗", name: "Vehicle", hint: "Click a lane to place a vehicle (front at the click point, facing the lane direction)." },
     { id: "flow", key: "d", icon: "⇢", name: "Flow", hint: "Click the lane side where vehicles enter, then the lane side where they leave." },
     { id: "ped", key: "p", icon: "🚶", name: "Walk", hint: "Click a start point near a sidewalk, then an end point. Pedestrians walk between them." },
@@ -65,7 +65,13 @@
   const opt = {
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
     prate: 120, ptrip: false, lclass: "bus", headway: 300, ldemand: 240,
+    drawMode: "grid", snapCells: 4,
   };
+  const CELL = 5; // grid cell (m)
+  try { Object.assign(opt, JSON.parse(localStorage.getItem(STORE_KEY + "-draw") || "{}")); } catch (e) { /* no storage */ }
+  function saveDrawOpt() {
+    try { localStorage.setItem(STORE_KEY + "-draw", JSON.stringify({ drawMode: opt.drawMode, snapCells: opt.snapCells })); } catch (e) { /* no storage */ }
+  }
 
   function emptyScenario() {
     return {
@@ -269,8 +275,55 @@
   function toScreen(p) { return V((p.x - cam.x) * cam.scale + canvas.clientWidth / 2, canvas.clientHeight / 2 - (p.y - cam.y) * cam.scale); }
   function toWorld(px, py) { return V((px - canvas.clientWidth / 2) / cam.scale + cam.x, (canvas.clientHeight / 2 - py) / cam.scale + cam.y); }
   function snapPt(p) {
-    if (!$("optGrid").checked) return p;
-    return V(Math.round(p.x / 5) * 5, Math.round(p.y / 5) * 5);
+    if (opt.drawMode === "free") return p;
+    return V(Math.round(p.x / CELL) * CELL, Math.round(p.y / CELL) * CELL);
+  }
+  // Minimum distance from a snap point or a new junction to a road end (m):
+  // junction areas need room.
+  const END_CLEAR = 12;
+  // Snap points along a road: every `snapCells` grid cells from its start.
+  function roadSnapPoints(r) {
+    const pts = roadPts(r);
+    if (pts.length < 2) return [];
+    const L = polyLen(pts);
+    const step = Math.max(1, opt.snapCells) * CELL;
+    const out = [];
+    for (let s = step; s <= L - END_CLEAR + 1e-6; s += step) if (s >= END_CLEAR - 1e-6) out.push(pointAt(pts, s).p);
+    return out;
+  }
+  // Nearest road snap point within tolPx: { i, p }.
+  function nearestRoadSnap(w, tolPx = 12, only = -1) {
+    let best = null, bd = PX(tolPx);
+    S.roads.forEach((r, i) => {
+      if (only >= 0 && i !== only) return;
+      for (const p of roadSnapPoints(r)) { const d = dist(w, p); if (d < bd) { bd = d; best = { i, p }; } }
+    });
+    return best;
+  }
+  // What a road click at w joins, without changing anything:
+  // { node } | { split: i, p } | { point }.
+  function roadTarget(w) {
+    const n = hitNode(w);
+    if (n) return { node: n, p: V(n.x, n.y) };
+    if (opt.drawMode === "grid") {
+      const rs = nearestRoadSnap(w);
+      if (rs) return { split: rs.i, p: rs.p };
+    }
+    const h = hitSide(w, 2);
+    if (h) {
+      if (opt.drawMode === "grid") {
+        const rs = nearestRoadSnap(w, 1e6, h.i);
+        if (rs) return { split: h.i, p: rs.p };
+      }
+      return { split: h.i, p: w };
+    }
+    return { point: snapPt(w), p: snapPt(w) };
+  }
+  // Apply a road target: returns the node (existing, made by a split, or new).
+  function targetNode(t) {
+    if (t.node) return t.node;
+    if (t.split != null) { const n = splitRoad(t.split, t.p); if (n) return n; }
+    return addNode(t.p);
   }
   function fit() {
     const xs = [], ys = [];
@@ -400,9 +453,9 @@
     const fwd = lanes(T.forward);
     return { forward: fwd, backward: T.backward === "same" ? lanes(T.forward) : lanes(T.backward), sidewalk: T.sidewalk, priority: T.priority || 0 };
   }
-  function addRoad(a, b) {
+  function addRoad(a, b, curved = false) {
     if (a.id === b.id) return null;
-    if (S.roads.some((r) => (r.from === a.id && r.to === b.id) || (r.from === b.id && r.to === a.id))) {
+    if (!curved && S.roads.some((r) => !(r.shape && r.shape.length) && ((r.from === a.id && r.to === b.id) || (r.from === b.id && r.to === a.id)))) {
       toast("These two nodes already have a road.");
       return null;
     }
@@ -621,9 +674,11 @@
     if (ptr) {
       if (dist(sp, ptr.start) > 4) ptr.moved = true;
       if (!ptr.moved) return;
+      if (ptr.kind === "click" && tool === "road" && opt.drawMode === "free" && !(draft && draft.shape && draft.shape.length)) { ptr.kind = "sketch"; ptr.pts = [ptr.world]; }
       if (ptr.kind === "click" && tool === "select") ptr.kind = "pan";
       if (ptr.kind === "click" && e.pointerType === "touch") ptr.kind = "pan";
       switch (ptr.kind) {
+        case "sketch": if (dist(hover, ptr.pts[ptr.pts.length - 1]) >= Math.max(1, PX(6))) ptr.pts.push(hover); break;
         case "pan": cam.x = ptr.cx - (sp.x - ptr.start.x) / cam.scale; cam.y = ptr.cy + (sp.y - ptr.start.y) / cam.scale; break;
         case "dragNode": { const q = snapPt(hover); ptr.node.x = round(q.x); ptr.node.y = round(q.y); break; }
         case "dragShape": { const q = snapPt(hover); S.roads[sel.i].shape[ptr.k] = [round(q.x), round(q.y)]; break; }
@@ -645,6 +700,7 @@
     const g = ptr;
     ptr = null;
     if (["dragNode", "dragShape", "dragPed", "dragVehicle"].includes(g.kind)) { if (g.moved) commit(g.before); else draw(); return; }
+    if (g.kind === "sketch") { if (e.type !== "pointercancel") { g.pts.push(hover || g.pts[g.pts.length - 1]); sketchRoad(g.pts); } return; }
     if (g.kind === "pan" || g.moved) return;
     if (e.type === "pointercancel") return;
     click(g.world, e);
@@ -691,21 +747,57 @@
   }
   function clickRoad(w) {
     const before = snapshot();
-    let n = hitNode(w);
-    if (!n) {
-      const h = hitSide(w, 2);
-      if (h) n = splitRoad(h.i, w);
-      if (!n) n = addNode(snapPt(w));
+    const t = roadTarget(w);
+    const roading = draft && draft.tool === "road";
+    // Free form: a click on empty ground adds a curve point to the road being drawn.
+    if (roading && opt.drawMode === "free" && t.point) {
+      const last = draft.shape.length ? P(draft.shape[draft.shape.length - 1]) : V(nodeById(draft.from).x, nodeById(draft.from).y);
+      if (dist(last, t.p) >= 1) draft.shape.push([round(t.p.x), round(t.p.y)]);
+      renderSide(); draw();
+      return;
     }
-    if (draft && draft.tool === "road") {
+    if (roading) {
       const a = nodeById(draft.from);
-      if (!a || a.id === n.id) { commit(before); finishDraft(); return; }
-      if (dist(V(a.x, a.y), V(n.x, n.y)) < 12) { toast("Too short: a road must be at least 12 m long. Junction areas need room."); commit(before); return; }
-      const r = addRoad(a, n);
+      if (!a || (t.node && t.node.id === a.id)) { finishDraft(); return; }
+      const shape = draft.shape || [];
+      if (polyLen([V(a.x, a.y), ...shape.map(P), t.p]) < END_CLEAR) { toast("Too short: a road must be at least 12 m long. Junction areas need room."); return; }
+      const n = targetNode(t);
+      const r = makeRoad(a, n, shape);
       if (r) sel = { type: "road", i: S.roads.indexOf(r) };
+      draft = { tool: "road", from: n.id, shape: [] };
+    } else {
+      draft = { tool: "road", from: targetNode(t).id, shape: [] };
     }
-    draft = { tool: "road", from: n.id };
     commit(before);
+    renderSide();
+  }
+  function makeRoad(a, n, shape) {
+    const r = addRoad(a, n, shape.length > 0);
+    if (r && shape.length) r.shape = shape.map((q) => [round(q[0]), round(q[1])]);
+    return r;
+  }
+  // Ramer-Douglas-Peucker simplification (tolerance in m).
+  function simplify(pts, tol) {
+    if (pts.length < 3) return pts.slice();
+    let k = 0, dmax = 0;
+    for (let i = 1; i < pts.length - 1; i++) { const d = project([pts[0], pts[pts.length - 1]], pts[i]).d; if (d > dmax) { dmax = d; k = i; } }
+    if (dmax <= tol) return [pts[0], pts[pts.length - 1]];
+    return [...simplify(pts.slice(0, k + 1), tol).slice(0, -1), ...simplify(pts.slice(k), tol)];
+  }
+  // Free form: a road drawn by dragging. Ends join nodes or roads under them.
+  function sketchRoad(raw) {
+    const pts = simplify(raw, Math.max(0.3, PX(1.5)));
+    if (polyLen(pts) < END_CLEAR) { toast("Too short: a road must be at least 12 m long."); draw(); return; }
+    const t0 = roadTarget(pts[0]), t1 = roadTarget(pts[pts.length - 1]);
+    if (t0.node && t1.node && t0.node.id === t1.node.id) { toast("A road must end at a different point from where it starts."); draw(); return; }
+    edit(() => {
+      const a = targetNode(t0);
+      const b = targetNode(t1);
+      const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
+      const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
+      if (r) sel = { type: "road", i: S.roads.indexOf(r) };
+      draft = { tool: "road", from: b.id, shape: [] };
+    });
   }
   function clickVehicle(w) {
     const h = hitSide(w, 3);
@@ -792,6 +884,15 @@
     if (!draft) return;
     const d = draft;
     draft = null;
+    if (d.tool === "road" && d.shape && d.shape.length) {
+      // Free form: the last curve point becomes the road end.
+      const a = nodeById(d.from);
+      const shape = d.shape.slice();
+      const end = P(shape.pop());
+      if (a && polyLen([V(a.x, a.y), ...shape.map(P), end]) >= END_CLEAR) {
+        edit(() => { const n = addNode(end); const r = makeRoad(a, n, shape); if (r) sel = { type: "road", i: S.roads.indexOf(r) }; });
+      } else toast("Too short: a road must be at least 12 m long.");
+    }
     if (d.tool === "line" && d.route.length) {
       edit(() => {
         const cls = opt.lclass;
@@ -836,6 +937,7 @@
     S.pedestrian_flows.forEach((f, i) => drawPed(f, sel && sel.type === "pedflow" && sel.i === i, bad.has("pedestrian_flows:" + i), `${f.per_hour}/h`));
     S.pedestrian_trips.forEach((f, i) => drawPed(f, sel && sel.type === "pedtrip" && sel.i === i, bad.has("pedestrian_trips:" + i), `t=${f.depart || 0}s`));
     S.vehicles.forEach((v, i) => drawVehicle(v, sel && sel.type === "vehicle" && sel.i === i, bad.has("vehicles:" + i)));
+    if (tool === "road") drawSnapPoints();
     drawDraft();
     drawHover();
   }
@@ -1075,13 +1177,36 @@
       if (t) { const s = toScreen(t.p); ctx.strokeStyle = "#ffffff"; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(s.x, s.y); ctx.stroke(); ctx.setLineDash([]); }
     }
   }
+  function drawSnapPoints() {
+    if (opt.drawMode !== "grid" || cam.scale < 0.4) return;
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "rgba(255,255,255,.75)";
+    ctx.fillStyle = "rgba(30,32,36,.85)";
+    for (const r of S.roads) for (const p of roadSnapPoints(r)) {
+      const s = toScreen(p);
+      ctx.beginPath(); ctx.arc(s.x, s.y, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    if (hover && !(ptr && ptr.moved)) {
+      const t = roadTarget(hover);
+      const s = toScreen(t.p);
+      ctx.beginPath(); ctx.arc(s.x, s.y, 7, 0, Math.PI * 2);
+      ctx.strokeStyle = "#5aa9ff"; ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
   function drawDraft() {
-    if (!draft || !hover) return;
     ctx.strokeStyle = "#5aa9ff"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+    if (ptr && ptr.kind === "sketch") { path(ptr.pts); ctx.setLineDash([]); ctx.lineWidth = 3; ctx.stroke(); }
+    if (!draft || !hover) { ctx.setLineDash([]); return; }
     if (draft.tool === "road") {
       const a = nodeById(draft.from);
-      if (a) { const s = toScreen(V(a.x, a.y)), e = toScreen(hitNode(hover) || snapPt(hover)); ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(e.x, e.y); ctx.stroke();
-        const d = dist(V(a.x, a.y), hitNode(hover) || snapPt(hover)); ctx.fillStyle = "#5aa9ff"; ctx.font = "11px system-ui"; ctx.fillText(d.toFixed(0) + " m", e.x + 8, e.y - 8); }
+      if (a) {
+        const end = roadTarget(hover).p;
+        const line = [V(a.x, a.y), ...(draft.shape || []).map(P), end];
+        path(line); ctx.stroke();
+        const e = toScreen(end);
+        ctx.fillStyle = "#5aa9ff"; ctx.font = "11px system-ui"; ctx.fillText(polyLen(line).toFixed(0) + " m", e.x + 8, e.y - 8);
+        for (const q of draft.shape || []) { const s = toScreen(P(q)); ctx.fillRect(s.x - 3, s.y - 3, 6, 6); }
+      }
     } else if (draft.tool === "flow" || draft.tool === "ped") {
       const a = draft.tool === "flow" ? refPose(draft.from, 0, 0.15).p : P(draft.from);
       const s = toScreen(a), e = toScreen(hover);
@@ -1111,6 +1236,9 @@
       }
     }
     if (tool === "road") { const n = hitNode(hover); if (n) txt = `node ${n.id} (${n.control || "priority"})`; }
+    if (!txt && tool === "road") txt = opt.drawMode === "free"
+      ? "Free form: drag to draw a curved road, or click to add curve points. Click a node or a road, or press Enter, to end it."
+      : "Grid snap: click to place nodes on the grid, on nodes, or on the dots along roads (a dot makes a junction).";
     $("hint").textContent = txt || (TOOLS.find((t) => t.id === tool) || {}).hint || "";
   }
 
@@ -1281,7 +1409,16 @@
       case "road":
         out.push(row("Road type", selectEl(opt.template, Object.entries(TEMPLATES).map(([k, v]) => [k, v.label]), (v) => o("template", v))));
         out.push(row("Speed km/h", h("input", { type: "number", value: opt.speedOverride, placeholder: "preset", onchange: (e) => o("speedOverride", e.target.value) })));
-        if (draft) out.push(h("button", { onclick: finishDraft }, "Finish road (Esc)"));
+        out.push(row("Drawing", selectEl(opt.drawMode, [["grid", "Grid snap"], ["free", "Free form"]], (v) => { setDrawMode(v); })));
+        if (opt.drawMode === "grid") {
+          out.push(row("Road snap every", h("input", { type: "number", min: 1, step: 1, value: opt.snapCells,
+            onchange: (e) => { opt.snapCells = Math.max(1, Math.round(+e.target.value || 4)); saveDrawOpt(); renderSide(); draw(); } }),
+            h("span", { class: "muted" }, `cells (${opt.snapCells * CELL} m)`)));
+          out.push(h("div", { class: "muted" }, `Clicks snap to the ${CELL} m grid, to nodes, and to the dots along roads. A click on a dot makes a junction there.`));
+        } else {
+          out.push(h("div", { class: "muted" }, "Drag to draw a curved road. Or click to start, click empty ground to add curve points, and click a node or a road (or press Enter) to end it. No grid snap."));
+        }
+        if (draft) out.push(h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Esc)"));
         break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
@@ -1582,6 +1719,15 @@
   $("undoBtn").onclick = undo;
   $("redoBtn").onclick = redo;
   $("edFit").onclick = fit;
+  function setDrawMode(v) {
+    opt.drawMode = v === "free" ? "free" : "grid";
+    $("drawMode").value = opt.drawMode;
+    saveDrawOpt();
+    renderSide();
+    draw();
+  }
+  $("drawMode").value = opt.drawMode;
+  $("drawMode").onchange = (e) => setDrawMode(e.target.value);
   $("runBtn").onclick = run;
   $("runCancel").onclick = stopWorker;
   $("backBtn").onclick = () => showPlay(false);
@@ -1614,6 +1760,7 @@
     if (k === "enter") { finishDraft(); return; }
     if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSelection(); return; }
     if (k === "f") { fit(); return; }
+    if (k === "g") { setDrawMode(opt.drawMode === "grid" ? "free" : "grid"); toast(opt.drawMode === "grid" ? "Grid snap" : "Free form"); return; }
     const t = TOOLS.find((x) => x.key === k);
     if (t) setTool(t.id);
   }, true);
@@ -1645,5 +1792,7 @@
     select(type, i) { sel = { type, i }; renderSide(); draw(); },
     get selection() { return sel; },
     set: (k, v) => { opt[k] = v; renderSide(); },
+    setDrawMode: (v) => setDrawMode(v),
+    get draft() { return draft; },
   };
 })();

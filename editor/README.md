@@ -23,7 +23,7 @@ save, but the editor cannot check or run. Rebuild after a change to the core.
 | Tool | Key | Use |
 |---|---|---|
 | Select | V | Select an object to edit it in the side panel. Drag nodes, bend points, vehicles and walking end points. Drag empty space to pan. Del deletes. |
-| Road | R | Click, click, click: each click is a node. Click an existing node to join it, or the middle of a road to make a junction there. Esc, Enter or double-click finishes. Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. |
+| Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. Esc, Enter or double-click finishes. |
 | Vehicle | C | Click a lane to place a vehicle at time 0 (front at the click point). Set its destination in the side panel. |
 | Flow | D | Click the lanes where vehicles enter, then the lanes where they leave. **Add flows between all road ends** makes demand for the whole network in one click. |
 | Walk | P | Click a start and an end point near sidewalks. Points snap to the nearest sidewalk end within 40 m. |
