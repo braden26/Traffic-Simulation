@@ -418,14 +418,19 @@ impl Simulation {
         let Some(g) = self.net.lanes[c].signal_group else { return true };
         let v = &self.vehicles[id];
         let comfortable_stop = d > 0.0 && v.v * v.v / (2.0 * d) <= v.driver.idm_b;
+        let stopped_at_line = v.stopped_at_line;
         match self.signals.aspect(g) {
-            Aspect::Green => true,
+            Aspect::Green => {
+                self.vehicles[id].amber_go = None;
+                true
+            }
             Aspect::Amber => self.yellow_go(id, d),
             Aspect::Red | Aspect::RedAmber => {
+                self.vehicles[id].amber_go = None;
                 if self.turn_on_red_allowed(c) {
                     // Turn on red requires a stop first: drop the commit if the
                     // vehicle has not stopped and can still stop comfortably.
-                    v.stopped_at_line || !comfortable_stop
+                    stopped_at_line || !comfortable_stop
                 } else {
                     !comfortable_stop
                 }
@@ -462,7 +467,9 @@ impl Simulation {
         // 1. Signal.
         if let Some(g) = conn.signal_group {
             match self.signals.aspect(g) {
-                Aspect::Green => {}
+                Aspect::Green => {
+                    self.vehicles[id].amber_go = None;
+                }
                 Aspect::Amber => {
                     // Sneaker: the first vehicle of a permissive turn that
                     // has waited at the line through the green for a gap in
@@ -482,6 +489,7 @@ impl Simulation {
                     }
                 }
                 Aspect::Red | Aspect::RedAmber => {
+                    self.vehicles[id].amber_go = None;
                     if !self.turn_on_red_allowed(c) || !self.vehicles[id].stopped_at_line {
                         return false;
                     }
@@ -553,7 +561,7 @@ impl Simulation {
                         // (this is what keeps a roundabout from locking up
                         // with entering vehicles).
                         if k.kind == ConflictKind::Merge
-                            && k.i_yield
+                            && (k.i_yield || yield_all)
                             && !has_token
                             && w.committed.is_none()
                             && w.v < jp.stop_speed.max(1.0)
@@ -591,7 +599,7 @@ impl Simulation {
                                 // first (h behind it), or, where I yield, leave
                                 // a later foe at least my critical headway.
                                 let after_foe = mine.t_in >= win.t_in + h;
-                                let lag = if k.i_yield { t_line + t_c } else { mine.t_in + h };
+                                let lag = if k.i_yield || yield_all { t_line + t_c } else { mine.t_in + h };
                                 if !(after_foe || win.t_in >= lag) {
                                     return false;
                                 }

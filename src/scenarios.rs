@@ -31,6 +31,7 @@ pub fn grid(
     seed: u64,
 ) -> Grid {
     let mut b = NetworkBuilder::new();
+    assert!(nx > 0 && ny > 0, "grid must have at least one junction");
     let mut nodes = vec![vec![0; ny]; nx];
     for (i, col) in nodes.iter_mut().enumerate() {
         for (j, n) in col.iter_mut().enumerate() {
@@ -192,7 +193,7 @@ pub fn t_junction(sign: Sign, params: Params, seed: u64) -> TJunction {
 /// - A residential street to the north with all-way stops and zebra crossings.
 /// - A north-south tram street in the middle (segregated track beside a
 ///   general lane) with a tram line and stops.
-/// - A subway loop under the arterial (moving block, two stations).
+/// - A subway loop under the arterial (moving block, three stations).
 /// - Cars, bicycles, e-scooters and pedestrians on every street.
 ///
 /// Trucks are left out on purpose: long rigid bodies sweep outside their lane
@@ -234,7 +235,8 @@ pub fn demo_city(params: Params, seed: u64, until: f64) -> DemoCity {
 /// sign, a street that meets the grid at 30 degrees, a Y junction, a
 /// single-lane roundabout, and a freeway in the north with an off-ramp
 /// (deceleration lane) and an on-ramp (acceleration lane) on the eastbound
-/// side. The viewer has no bridges yet, so the westbound side has no ramps.
+/// side. The simulation core has no multi-level road elevation yet, so the
+/// westbound side has no ramps.
 pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
     use crate::rail::{RailLine, Signalling, Station};
     use crate::transit::{Fare, Line};
@@ -589,7 +591,7 @@ pub struct RoundaboutLegs {
 /// direction (counter-clockwise in right-hand traffic), with a speed limit of
 /// sqrt(a_lat R). Each leg (directions `leg_angles`, radians from +x) has a
 /// splitter island: a one-way exit link that leaves the ring and a one-way
-/// entry link that joins it a little further on, both at about 30 degrees to
+/// entry link that joins it a little further on, both at about 45 degrees to
 /// the ring, so entry and exit paths are not tight right-angle turns. Entries
 /// yield (roundabout gaps). The legs meet at a split node at `radius + 30` m;
 /// join it to the network with a two-way road.
@@ -603,6 +605,7 @@ pub fn add_roundabout(
     params: &Params,
 ) -> RoundaboutLegs {
     use std::f64::consts::TAU;
+    assert!(radius > 0.0 && radius.is_finite(), "roundabout radius must be positive");
     assert!(leg_angles.len() >= 3, "a roundabout needs at least 3 legs");
     let lht = params.sim.left_hand_traffic;
     let rot = if lht { -1.0 } else { 1.0 }; // circulation sense (+1 = counter-clockwise)

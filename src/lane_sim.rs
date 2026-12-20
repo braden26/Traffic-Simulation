@@ -157,13 +157,11 @@ impl Simulation {
                     (true, false) => MobilRule::ToCentre { a_bias: mp.a_bias },
                 };
                 let b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
-                let dec = MobilDecision {
-                    politeness: v.driver.politeness,
-                    b_safe: b_safe * self.params.weather.decel_factor,
-                    a_thr: mp.a_thr,
-                    bias,
-                    rule,
-                };
+                let mut eff_b_safe = b_safe * self.params.weather.decel_factor;
+                if let Some(o) = nf {
+                    eff_b_safe = eff_b_safe.min(0.9 * self.vehicles[o.veh].driver.max_decel);
+                }
+                let dec = MobilDecision { politeness: v.driver.politeness, b_safe: eff_b_safe, a_thr: mp.a_thr, bias, rule };
                 if !mobil_safe(&input, &dec) {
                     if mandatory {
                         courtesy.push((n, id));

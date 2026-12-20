@@ -3,7 +3,7 @@
 //! desired speed (Weidmann / Kladek fundamental diagram).
 //!
 //! See baseline Section 5 and pass 2 Section 3. The crossing logic (who may
-//! step onto a crossing) lives in `sim.rs` because it needs vehicle state.
+//! step onto a crossing) lives in `ped_sim.rs` because it needs vehicle state.
 
 use crate::geom::Vec2;
 use crate::network::{CrossingId, WalkEdgeId, WalkNodeId};

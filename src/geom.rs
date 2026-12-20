@@ -107,22 +107,30 @@ pub struct Polyline {
 
 impl Polyline {
     /// Build a polyline. Consecutive duplicate points are removed.
-    /// Panics if fewer than two distinct points remain.
-    pub fn new(points: Vec<Vec2>) -> Self {
+    /// Returns `None` if fewer than two distinct points remain.
+    pub fn try_new(points: Vec<Vec2>) -> Option<Self> {
         let mut pts: Vec<Vec2> = Vec::with_capacity(points.len());
         for p in points {
             if pts.last().is_none_or(|q: &Vec2| q.distance(p) > 1e-6) {
                 pts.push(p);
             }
         }
-        assert!(pts.len() >= 2, "polyline needs at least two distinct points");
+        if pts.len() < 2 {
+            return None;
+        }
         let mut cum = Vec::with_capacity(pts.len());
         cum.push(0.0);
         for i in 1..pts.len() {
             let d = pts[i].distance(pts[i - 1]);
             cum.push(cum[i - 1] + d);
         }
-        Self { pts, cum }
+        Some(Self { pts, cum })
+    }
+
+    /// Build a polyline. Consecutive duplicate points are removed.
+    /// Panics if fewer than two distinct points remain.
+    pub fn new(points: Vec<Vec2>) -> Self {
+        Self::try_new(points).expect("polyline needs at least two distinct points")
     }
 
     pub fn points(&self) -> &[Vec2] {
@@ -136,16 +144,16 @@ impl Polyline {
     /// Index i of the segment [i, i+1] that contains arc length s.
     fn segment_at(&self, s: f64) -> usize {
         let n = self.pts.len();
-        if s <= 0.0 {
+        if !s.is_finite() || s <= 0.0 {
             return 0;
         }
         if s >= self.length() {
             return n - 2;
         }
         // Largest i with cum[i] <= s.
-        let i = match self.cum.binary_search_by(|c| c.partial_cmp(&s).unwrap()) {
+        let i = match self.cum.binary_search_by(|c| c.total_cmp(&s)) {
             Ok(i) => i,
-            Err(i) => i - 1,
+            Err(i) => i.saturating_sub(1),
         };
         i.min(n - 2)
     }
@@ -183,11 +191,10 @@ impl Polyline {
     }
 
     /// Parallel polyline at signed lateral distance `d` (positive = left).
-    /// Uses mitred joins; the miter factor is limited to avoid spikes at
-    /// sharp corners.
-    pub fn offset(&self, d: f64) -> Polyline {
+    /// Returns `None` if offsetting collapses the polyline to a single point.
+    pub fn try_offset(&self, d: f64) -> Option<Polyline> {
         if d == 0.0 {
-            return self.clone();
+            return Some(self.clone());
         }
         let n = self.pts.len();
         let seg_normal = |i: usize| (self.pts[i + 1] - self.pts[i]).normalized().perp_left();
@@ -200,13 +207,25 @@ impl Polyline {
             } else {
                 let n0 = seg_normal(i - 1);
                 let n1 = seg_normal(i);
-                let m = (n0 + n1).normalized();
-                let cos_half = m.dot(n1).max(0.25);
-                self.pts[i] + m * (d / cos_half)
+                let sum = n0 + n1;
+                if sum.length() <= 1e-12 {
+                    self.pts[i] + n1 * d
+                } else {
+                    let m = sum.normalized();
+                    let cos_half = m.dot(n1).max(0.25);
+                    self.pts[i] + m * (d / cos_half)
+                }
             };
             out.push(p);
         }
-        Polyline::new(out)
+        Polyline::try_new(out)
+    }
+
+    /// Parallel polyline at signed lateral distance `d` (positive = left).
+    /// Uses mitred joins; the miter factor is limited to avoid spikes at
+    /// sharp corners.
+    pub fn offset(&self, d: f64) -> Polyline {
+        self.try_offset(d).expect("offset polyline collapsed to a point")
     }
 
     /// Sub-polyline between arc lengths s0 < s1.
@@ -214,7 +233,7 @@ impl Polyline {
         let l = self.length();
         let s0 = s0.clamp(0.0, l);
         let s1 = s1.clamp(0.0, l);
-        assert!(s1 > s0, "trim range is empty");
+        assert!(s1 - s0 > 1e-6, "trim range is empty");
         let mut pts = vec![self.point_at(s0)];
         for i in 0..self.pts.len() {
             if self.cum[i] > s0 && self.cum[i] < s1 {

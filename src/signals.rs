@@ -271,6 +271,16 @@ impl Controller {
                 }
             };
         }
+        if self.stage == Stage::AllRed && self.red_amber > 0.0 && self.next != self.current {
+            let dur = self.all_red.max(self.red_amber);
+            if dur - self.stage_time <= self.red_amber + 1e-9 {
+                for &g in &self.phases[self.next].groups {
+                    if !cur.contains(&g) && !self.is_ped_group(g) {
+                        aspects[g] = Aspect::RedAmber;
+                    }
+                }
+            }
+        }
     }
 
     /// Run the controller for `seconds` with no detected demand and without
@@ -308,8 +318,7 @@ impl Controller {
         }
     }
 
-    /// Time (s) until the current phase can end at the earliest. Used by
-    /// drivers for nothing yet; exposed for the UI.
+    /// Elapsed time (s) spent in the current green stage.
     pub fn time_in_green(&self) -> f64 {
         self.green_time
     }
@@ -329,14 +338,17 @@ pub fn ite_all_red(speed: f64, width: f64) -> f64 {
 /// Webster optimum cycle C0 = (1.5 L + 5) / (1 - Y) (baseline Section 4.3).
 /// `lost_time` = total lost time per cycle L (s); `flow_ratios` = critical
 /// flow ratio y of each phase. Returns (cycle, green per phase). Returns
-/// None if Y >= 0.95 (oversaturated).
+/// None if Y >= 0.95 (oversaturated) or no effective green remains.
 pub fn webster(lost_time: f64, flow_ratios: &[f64]) -> Option<(f64, Vec<f64>)> {
     let y: f64 = flow_ratios.iter().sum();
-    if y >= 0.95 || flow_ratios.is_empty() {
+    if flow_ratios.is_empty() || !y.is_finite() || y < 0.0 || y >= 0.95 || !lost_time.is_finite() || lost_time < 0.0 {
         return None;
     }
     let c = ((1.5 * lost_time + 5.0) / (1.0 - y)).clamp(30.0, 180.0);
     let effective = c - lost_time;
+    if effective <= 0.0 {
+        return None;
+    }
     let greens = flow_ratios.iter().map(|&r| if y > 0.0 { effective * r / y } else { effective / flow_ratios.len() as f64 }).collect();
     Some((c, greens))
 }
@@ -405,7 +417,7 @@ pub fn auto_plan(net: &mut Network, node: NodeId, mode: ControlMode, p: &Params)
         max_width = max_width.max(net.crossings[x].length);
         // A crossing spans a road; it is parallel to traffic on the other axis.
         let road = net.crossings[x].road_links[0];
-        let road_dir = net.links[road].reference.end_dir();
+        let road_dir = if net.links[road].to == node { net.links[road].reference.end_dir() } else { net.links[road].reference.start_dir() };
         let g = net.add_signal_group(node, vec![], vec![x]);
         ped.push((g, net.crossings[x].length / p.signal.ped_clearance_speed));
         if road_dir.dot(axis_dir).abs() > 0.7 {
@@ -422,9 +434,15 @@ pub fn auto_plan(net: &mut Network, node: NodeId, mode: ControlMode, p: &Params)
             5.0
         }
     };
-    let mut phases = vec![Phase { min_green: ped_min(&groups_a), groups: groups_a, green: 30.0, max_green: 50.0 }];
+    let mut phases = Vec::new();
+    if !groups_a.is_empty() {
+        phases.push(Phase { min_green: ped_min(&groups_a), groups: groups_a, green: 30.0, max_green: 50.0 });
+    }
     if !groups_b.is_empty() {
         phases.push(Phase { min_green: ped_min(&groups_b), groups: groups_b, green: 30.0, max_green: 50.0 });
+    }
+    if phases.is_empty() {
+        phases.push(Phase { min_green: 5.0, groups: vec![], green: 30.0, max_green: 50.0 });
     }
     let yellow = ite_yellow(max_speed, 0.0, p);
     let all_red = ite_all_red(max_speed, (2.0 * net.nodes[node].radius).max(max_width));
@@ -556,5 +574,35 @@ mod tests {
         // 50 km/h: 1 + 13.89 / 6.1 = 3.28 s (typical 3.2 s for 25-35 mph).
         let y = ite_yellow(50.0 / 3.6, 0.0, &p);
         assert!((y - 3.277).abs() < 0.01, "{y}");
+    }
+
+    #[test]
+    fn red_amber_emitted_before_green_for_vehicle_groups_only() {
+        let mut c = ctl(ControlMode::FixedTime);
+        c.all_red = 2.0;
+        c.red_amber = 1.0;
+        // Phase 0 has vehicle group 0 + ped group 2; phase 1 has vehicle group 1.
+        let mut asp = vec![Aspect::Red; 3];
+        let d = vec![GroupDemand::default(); 3];
+        let mut saw_red_amber_for_1 = false;
+        let mut saw_red_amber_for_0 = false;
+        let mut ped_ever_red_amber = false;
+        for _ in 0..400 {
+            c.step(0.25, &d, &mut asp);
+            if c.stage == Stage::AllRed {
+                if asp[1] == Aspect::RedAmber {
+                    saw_red_amber_for_1 = true;
+                }
+                if asp[0] == Aspect::RedAmber {
+                    saw_red_amber_for_0 = true;
+                }
+                if asp[2] == Aspect::RedAmber {
+                    ped_ever_red_amber = true;
+                }
+            }
+        }
+        assert!(saw_red_amber_for_1, "starting vehicle group 1 should show RedAmber");
+        assert!(saw_red_amber_for_0, "starting vehicle group 0 should show RedAmber");
+        assert!(!ped_ever_red_amber, "pedestrian group should never show RedAmber");
     }
 }

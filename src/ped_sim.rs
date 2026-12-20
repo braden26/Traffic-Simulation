@@ -138,7 +138,7 @@ impl Simulation {
     }
 
     /// Can pedestrian `pid` step onto crossing `x` now?
-    fn ped_may_commit(&self, pid: usize, x: CrossingId, wait: f64) -> (bool, bool) {
+    fn ped_may_commit(&self, pid: usize, x: CrossingId, wait: f64, dt: f64) -> (bool, bool) {
         let p = &self.peds[pid];
         let cr = &self.net.crossings[x];
         let pp = &self.params.pedestrian;
@@ -163,7 +163,7 @@ impl Simulation {
                 Aspect::Green => {}
                 Aspect::Amber => return (false, false),
                 Aspect::Red | Aspect::RedAmber => {
-                    if !self.ped_red_violator(pid, wait) {
+                    if !self.ped_red_violator(pid, wait, dt) {
                         return (false, false);
                     }
                     gap_rule = true;
@@ -218,20 +218,21 @@ impl Simulation {
 
     /// Red-light crossing decision (pass 4 Section 3): early impatience in the
     /// first 10 s, then a hazard rate after 20 s of waiting.
-    fn ped_red_violator(&self, pid: usize, wait: f64) -> bool {
+    fn ped_red_violator(&self, pid: usize, wait: f64, dt: f64) -> bool {
         let p = &self.peds[pid];
         if p.violator {
             return true;
         }
         let pp = &self.params.pedestrian;
         let u_early = keyed_u01(self.seed, stream::PED_VIOLATION, p.key, 0);
-        if wait < 10.0 && u_early < pp.red_violation_early {
-            // Tolerance spread over the first 10 s.
+        if u_early < pp.red_violation_early {
+            // Tolerance spread over the first 10 s; once past it, the
+            // pedestrian stays willing to cross on a gap.
             return wait >= 10.0 * u_early / pp.red_violation_early;
         }
         if wait > 20.0 {
             let u = keyed_u01(self.seed, stream::PED_VIOLATION, p.key, self.tick);
-            return u < pp.red_violation_late_rate * self.params.sim.dt;
+            return u < pp.red_violation_late_rate * dt;
         }
         false
     }
@@ -284,7 +285,7 @@ impl Simulation {
                 }
             };
             let wait = self.time - since;
-            let (ok, violation) = self.ped_may_commit(pid, x, wait);
+            let (ok, violation) = self.ped_may_commit(pid, x, wait, dt);
             if ok {
                 if violation && !self.peds[pid].violator {
                     self.stats.ped_red_violations += 1;
@@ -547,7 +548,9 @@ impl Simulation {
                         d[g].in_passage_zone = true;
                     }
                     if let Some(t) = &w.transit {
-                        if self.lines[t.line].signal_priority && time_to_cover(dist, w.v, 0.0, w.v.max(1.0)) < 20.0 {
+                        let vmax = w.driver.desired_speed(self.net.lanes[from].speed_limit);
+                        if t.dwell.is_none() && self.lines[t.line].signal_priority && time_to_cover(dist, w.v, w.driver.idm_a, vmax) < 20.0
+                        {
                             d[g].transit = true;
                         }
                     }

@@ -253,7 +253,7 @@ impl ViewBridge {
                 flags: a.flags,
                 lane,
                 s: lane.map(|_| a.s),
-                offset: lane.map(|_| a.lateral),
+                offset: lane.map(|_| if self.network.left_hand_traffic { -a.lateral } else { a.lateral }),
                 load: a.load,
                 capacity: a.capacity,
                 accel: Some(a.accel),
@@ -381,6 +381,33 @@ mod tests {
                 checked += 1;
             }
             assert!(checked > 10, "checked {checked} turning connectors");
+        }
+    }
+
+    #[test]
+    fn lht_lateral_offset_is_positive_to_the_left() {
+        for lht in [false, true] {
+            let mut p = crate::Params::default();
+            p.sim.left_hand_traffic = lht;
+            let mut b = crate::network::NetworkBuilder::new();
+            let a = b.add_node(crate::geom::Vec2::new(0.0, 0.0), crate::network::NodeControl::Priority);
+            let c = b.add_node(crate::geom::Vec2::new(100.0, 0.0), crate::network::NodeControl::Priority);
+            let link = b.add_link(crate::network::LinkSpec::new(a, c, vec![crate::network::LaneSpec::road()]));
+            let net = b.build(&p).expect("road builds");
+            let lane = net.links[link].lanes[0];
+            let mut sim = crate::sim::Simulation::new(net, p, 1);
+            let id = sim.spawn_vehicle_at(crate::vehicle::VehicleClass::Bicycle, vec![link], lane, 20.0, 0.0);
+            // Move bicycle toward kerb side (negative internal lat = toward kerb).
+            sim.vehicles[id].lat = -0.5;
+            let bridge = ViewBridge::new(&sim);
+            let mut fv = v::FrameView::default();
+            bridge.fill_frame(&sim, &mut fv);
+            let off = fv.agents[0].offset.expect("bicycle has lane offset");
+            if lht {
+                assert!(off > 0.0, "LHT kerb offset should be positive (left), got {off}");
+            } else {
+                assert!(off < 0.0, "RHT kerb offset should be negative (right), got {off}");
+            }
         }
     }
 }

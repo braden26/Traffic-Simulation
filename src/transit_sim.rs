@@ -29,6 +29,10 @@ impl Simulation {
                 let sid = self.lines[line_id].stops[next_stop];
                 let st = &self.stops[sid];
                 let v = &self.vehicles[id];
+                if v.lane == st.lane && v.s > st.pos + 2.5 {
+                    self.vehicles[id].transit.as_mut().unwrap().next_stop += 1;
+                    continue;
+                }
                 if v.lane == st.lane && v.v < stop_speed && (st.pos - v.s).abs() < 2.5 {
                     let load = v.transit.as_ref().unwrap().load;
                     let last = next_stop + 1 == nstops;
@@ -130,7 +134,7 @@ impl Simulation {
 
     fn bay_exit_safe(&self, id: VehicleId) -> bool {
         let v = &self.vehicles[id];
-        let mp = &self.params.mobil;
+        let b_safe = self.params.mobil.b_safe * self.params.weather.decel_factor;
         for o in &self.occ[v.lane] {
             if o.veh == id {
                 continue;
@@ -140,12 +144,18 @@ impl Simulation {
                 return false;
             }
             if o.pos <= v.s - v.driver.length {
-                // Nearest follower: must not need to brake harder than b_safe.
+                // Following vehicles must not need to brake harder than b_safe.
                 let f = &self.vehicles[o.veh];
                 let p = f.driver.idm();
                 let v0 = f.driver.desired_speed(self.net.lanes[v.lane].speed_limit);
                 let a = acc_model(&p, f.v, v0, v.s - v.driver.length - o.pos, 0.0, 0.0);
-                return a > -mp.b_safe;
+                let eff_b_safe = b_safe.min(0.9 * f.driver.max_decel);
+                if a <= -eff_b_safe {
+                    return false;
+                }
+                if !o.micro {
+                    break;
+                }
             }
         }
         true

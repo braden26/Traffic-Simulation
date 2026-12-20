@@ -5,7 +5,7 @@
 //! segregated rail.
 //!
 //! Model choices follow the research documents in `docs/research/` (passes
-//! 1-9; a later pass wins). See `docs/ARCHITECTURE.md` for how the pieces fit together.
+//! 1-10; a later pass wins). See `docs/ARCHITECTURE.md` for how the pieces fit together.
 
 // Ids are indices into arrays (lanes, nodes, vehicles), so index loops are
 // the clearest form; the builder and router take plain parameters.

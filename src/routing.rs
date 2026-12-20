@@ -73,7 +73,15 @@ pub fn route(
     let n = net.links.len();
     let max_speed = net.links.iter().map(|l| l.speed_limit).fold(1.0, f64::max);
     let goal = net.links[to].reference.first();
-    let h = |l: LinkId| net.links[l].reference.last().distance(goal) / max_speed * (1.0 - p.cost_noise);
+    // TravelTimes::observe floors EMA at 0.5 * free_flow, so divide by 2 * max_speed
+    // to keep the heuristic admissible.
+    let h = |l: LinkId| {
+        if l == to {
+            0.0
+        } else {
+            net.links[l].reference.last().distance(goal) / (2.0 * max_speed) * (1.0 - p.cost_noise)
+        }
+    };
     let mut g = vec![f64::INFINITY; n];
     let mut prev = vec![usize::MAX; n];
     let mut heap = BinaryHeap::new();

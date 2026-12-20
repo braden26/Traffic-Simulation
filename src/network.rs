@@ -571,7 +571,7 @@ impl Network {
                 pts[0] = pts[0] + d0.perp_left() * o0;
                 pts[n - 1] = pts[n - 1] + d1.perp_left() * o1;
             }
-            let reference = Polyline::new(pts);
+            let reference = Polyline::try_new(pts).ok_or_else(|| BuildError(format!("link {i}: degenerate geometry")))?;
             let speed = s.lanes.iter().map(|l| l.speed_limit).fold(0.0, f64::max);
             net.links.push(Link {
                 id: i,
@@ -732,6 +732,11 @@ impl Network {
 
         // 4. Connectors.
         let mut pairs: Vec<(LaneId, LaneId, ModeMask)> = Vec::new();
+        for &(il, _, ol, _) in &b.manual_connections {
+            if il >= net.links.len() || ol >= net.links.len() {
+                return Err(BuildError(format!("manual connection {il}->{ol}: link out of range")));
+            }
+        }
         let manual_nodes: Vec<NodeId> = b.manual_connections.iter().map(|&(il, _, _, _)| net.links[il].to).collect();
         for &(il, ia, ol, oa) in &b.manual_connections {
             if net.links[il].to != net.links[ol].from {
@@ -764,7 +769,8 @@ impl Network {
             if a >= net.walk_nodes.len() || c >= net.walk_nodes.len() {
                 return Err(BuildError("walk edge with bad node".into()));
             }
-            let g = Polyline::new(vec![net.walk_nodes[a].pos, net.walk_nodes[c].pos]);
+            let g = Polyline::try_new(vec![net.walk_nodes[a].pos, net.walk_nodes[c].pos])
+                .ok_or_else(|| BuildError("walk edge with coincident nodes".into()))?;
             net.add_walk_edge(a, c, g, w, None);
         }
         let crossing_ctl: Vec<Option<CrossingControl>> =
@@ -1134,11 +1140,9 @@ impl Network {
                             // Remember the sidewalk on the kerb side of each link.
                             for l in [e.outbound, e.inbound].into_iter().flatten() {
                                 if self.links[l].sidewalk_edge.is_none() {
-                                    let mid = self.links[l].reference.point_at(self.links[l].reference.length() / 2.0);
                                     let (_, lat) = self.links[l]
                                         .reference
                                         .project(self.walk_edges[eid].geom.point_at(self.walk_edges[eid].geom.length() / 2.0));
-                                    let _ = mid;
                                     if lat * self.kerb_sign() > 0.0 {
                                         self.links[l].sidewalk_edge = Some(eid);
                                     }
@@ -1213,6 +1217,9 @@ impl Network {
                 let pb = corner_pts[n][k].0.map(|w| self.walk_nodes[w].pos).unwrap_or(centre + e.dir * d + left_n * (e.half_left + 1.0));
                 let a = self.walk_node_at(pa);
                 let bnode = self.walk_node_at(pb);
+                if a == bnode {
+                    continue;
+                }
                 let geom = Polyline::new(vec![self.walk_nodes[a].pos, self.walk_nodes[bnode].pos]);
                 let cid = self.crossings.len();
                 let edge = self.add_walk_edge(a, bnode, geom.clone(), cw, Some(cid));
@@ -1318,6 +1325,7 @@ impl Network {
                     continue;
                 }
                 let a_yields = self.connector_yields(a, b);
+                let b_yields = self.connector_yields(b, a);
                 if la.to_lane == lb.to_lane {
                     let za = merge_zone(&la.geom, &lb.geom, (la.width + lb.width) / 2.0);
                     let zb = merge_zone(&lb.geom, &la.geom, (la.width + lb.width) / 2.0);
@@ -1341,7 +1349,7 @@ impl Network {
                             my_end: lb.length,
                             other_begin: za,
                             other_end: la.length,
-                            i_yield: !a_yields,
+                            i_yield: b_yields,
                             kind: ConflictKind::Merge,
                         },
                     ));
@@ -1368,7 +1376,7 @@ impl Network {
                             my_end: zb.1,
                             other_begin: za.0,
                             other_end: za.1,
-                            i_yield: !a_yields,
+                            i_yield: b_yields,
                             kind: ConflictKind::Cross,
                         },
                     ));
@@ -1558,8 +1566,8 @@ fn diverge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
     len
 }
 
-/// Start of the merge zone on `a` (arc length) where `a` comes within
-/// distance `d` of `b` until its end.
+const NEAR_MARGIN: f64 = 0.5;
+
 /// Part [s0, s1] of path `a` where a body of width `wa` on `a` overlaps the
 /// strip of width `wb` along path `b`: the distance to `b` is less than
 /// wb/2 + (wa/2)|cos(theta)| - NEAR_MARGIN, where theta is the angle between
@@ -1567,8 +1575,6 @@ fn diverge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
 /// same half length as the formula in `crossing_zone`.) Lane widths are
 /// wider than the bodies (3.25 m lane, 1.8 m car), so the margin keeps two
 /// parallel adjacent paths (distance = exactly the half-width sum) apart.
-const NEAR_MARGIN: f64 = 0.5;
-
 fn near_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<(f64, f64)> {
     let len = a.length();
     let n = (len / 0.25).ceil().max(1.0) as usize;
@@ -1586,6 +1592,8 @@ fn near_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<(f64, f64)>
     (z.0 <= z.1).then_some(z)
 }
 
+/// Start of the merge zone on `a` (arc length) where `a` comes within
+/// distance `d` of `b` until its end.
 fn merge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
     let len = a.length();
     let step = 0.5;

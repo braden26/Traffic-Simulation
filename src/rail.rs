@@ -70,6 +70,10 @@ pub struct Train {
     pub door_streams: u32,
     pub state: TrainState,
     pub next_station: usize,
+    /// True just after departing a station when the same station is next again
+    /// (a one-station loop), until the train has cleared the stop zone.
+    #[serde(default)]
+    pub clearing_station: bool,
     /// Count of authority clamps (should stay 0).
     pub clamps: u64,
 }
@@ -91,7 +95,8 @@ pub fn braking_curve_speed(d: f64, b: f64, t_r: f64) -> f64 {
 
 impl RailSystem {
     pub fn add_line(&mut self, mut line: RailLine) -> usize {
-        line.stations.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap());
+        assert!(line.length > 0.0 && line.length.is_finite(), "rail line length must be positive");
+        line.stations.sort_by(|a, b| a.pos.total_cmp(&b.pos));
         self.lines.push(line);
         self.lines.len() - 1
     }
@@ -114,6 +119,7 @@ impl RailSystem {
             door_streams,
             state: TrainState::Running,
             next_station,
+            clearing_station: false,
             clamps: 0,
         });
         id
@@ -160,10 +166,10 @@ impl RailSystem {
         }
     }
 
-    pub fn step(&mut self, dt: f64, _time: f64, p: &Params, seed: u64) {
+    pub fn step(&mut self, dt: f64, time: f64, p: &Params, seed: u64) {
         let rp = &p.rail;
         // Passenger arrivals.
-        let tick = (_time / dt).round() as u64;
+        let tick = (time / dt).round() as u64;
         for (li, line) in self.lines.iter_mut().enumerate() {
             for (si, st) in line.stations.iter_mut().enumerate() {
                 if st.arrival_rate > 0.0 {
@@ -186,6 +192,7 @@ impl RailSystem {
                         t.state = TrainState::Running;
                         let ns = self.lines[line_idx].stations.len();
                         t.next_station = (station + 1) % ns.max(1);
+                        t.clearing_station = ns > 0 && t.next_station == station;
                     } else {
                         t.state = TrainState::Dwelling { station, remaining: r };
                     }
@@ -196,7 +203,11 @@ impl RailSystem {
                 TrainState::Running => {}
             }
             let stations = &self.lines[line_idx].stations;
-            let d_station = if stations.is_empty() { f64::INFINITY } else { Self::ahead(len, t.pos, stations[t.next_station].pos) };
+            let d_station = if stations.is_empty() || t.clearing_station {
+                f64::INFINITY
+            } else {
+                Self::ahead(len, t.pos, stations[t.next_station].pos)
+            };
             let d_auth = auth[i].max(0.0);
             let v_auth = braking_curve_speed(d_auth, rp.service_brake, rp.reaction_time);
             let v_st = braking_curve_speed(d_station, rp.service_brake, 0.0);
@@ -217,9 +228,16 @@ impl RailSystem {
             }
             t.a = a;
             t.pos = (t.pos + ds).rem_euclid(len);
+            if t.clearing_station && !stations.is_empty() {
+                let past = Self::ahead(len, stations[t.next_station].pos, t.pos);
+                let clear = 1.0_f64.min(len * 0.25);
+                if past >= clear && past < len * 0.5 {
+                    t.clearing_station = false;
+                }
+            }
             // Station arrival.
             let d_after = d_station - ds;
-            if d_after < 0.5 && t.v < 0.1 && !stations.is_empty() {
+            if !t.clearing_station && d_after < 0.5 && t.v < 0.1 && !stations.is_empty() {
                 let si = t.next_station;
                 let line = &mut self.lines[line_idx];
                 let stn = &mut line.stations[si];
@@ -351,5 +369,34 @@ mod tests {
         let h = rs.min_headway(l, 120.0, 45.0 / 3.6, 30.0, &p);
         // Expected: (43.75 + 71.0 + 50 + 120) / 12.5 = 22.8 s + 30 + 20 = 72.8 s.
         assert!((h - 72.8).abs() < 0.2, "{h}");
+    }
+
+    #[test]
+    fn single_station_loop_departs_and_completes_laps() {
+        let p = Params::default();
+        let mut rs = RailSystem::default();
+        let l = rs.add_line(RailLine {
+            name: "Single".into(),
+            length: 1000.0,
+            signalling: Signalling::MovingBlock,
+            speed_limit: 20.0,
+            stations: vec![Station { name: "S0".into(), pos: 200.0, waiting: 5, arrival_rate: 0.0, alight_share: 0.5 }],
+            shape: vec![],
+        });
+        rs.add_train(l, 100.0, 60.0, 400, 12);
+        let mut dwells = 0u32;
+        let mut was_dwelling = false;
+        let mut t = 0.0;
+        for _ in 0..800 {
+            rs.step(0.25, t, &p, 7);
+            t += 0.25;
+            let is_dwelling = matches!(rs.trains[0].state, TrainState::Dwelling { .. });
+            if is_dwelling && !was_dwelling {
+                dwells += 1;
+            }
+            was_dwelling = is_dwelling;
+        }
+        // Train must arrive, depart cleanly, complete a lap and stop again (not re-dwell at 200 m forever).
+        assert!((2..=4).contains(&dwells), "expected 2-4 normal stops, got {dwells}");
     }
 }

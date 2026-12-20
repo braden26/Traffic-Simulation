@@ -212,8 +212,9 @@ impl Simulation {
 
     /// Schedule one vehicle trip.
     pub fn add_trip(&mut self, class: VehicleClass, origin: LinkId, dest: LinkId, depart: f64) {
+        assert!(depart.is_finite(), "trip depart time must be finite");
         self.pending.push(PendingTrip { time: depart, class, origin, dest });
-        self.pending.sort_by(|a, b| b.time.partial_cmp(&a.time).unwrap());
+        self.pending.sort_by(|a, b| b.time.total_cmp(&a.time));
     }
 
     /// Poisson flow of vehicles (veh/h) between start and end time.
@@ -230,6 +231,7 @@ impl Simulation {
     }
 
     pub fn add_line(&mut self, mut line: Line) -> LineId {
+        assert!(!line.route.is_empty(), "transit line route must not be empty");
         line.id = self.lines.len();
         for &s in &line.stops {
             let link = self.net.lanes[self.stops[s].lane].link.unwrap();
@@ -275,6 +277,7 @@ impl Simulation {
         }
         self.lateral_update(dt);
         self.integrate(dt);
+        self.rebuild_occupancy();
         self.transit_update(dt);
         self.spawn();
         let t = self.time;
@@ -973,6 +976,7 @@ impl Simulation {
         if !d.enabled || d.sd <= 0.0 {
             return;
         }
+        let wf = self.params.weather.time_gap_factor;
         let rho = (-dt / d.tau).exp();
         let noise = d.sd * (1.0 - rho * rho).sqrt();
         for v in self.vehicles.iter_mut() {
@@ -981,7 +985,9 @@ impl Simulation {
             }
             let z = crate::rng::keyed_normal(self.seed, stream::TIME_GAP_DRIFT, v.agent_key, self.tick);
             let dr = &mut v.driver;
-            dr.idm_t = (dr.idm_t_mean + (dr.idm_t - dr.idm_t_mean) * rho + noise * z).clamp(d.min, d.max);
+            let lo = (d.min * wf).min(dr.idm_t_mean);
+            let hi = (d.max * wf).max(dr.idm_t_mean);
+            dr.idm_t = (dr.idm_t_mean + (dr.idm_t - dr.idm_t_mean) * rho + noise * z).clamp(lo, hi);
         }
     }
 
@@ -1102,6 +1108,14 @@ impl Simulation {
                     v.route_idx += 1;
                     v.committed = None;
                     v.enter_link_time = self.time + dt;
+                    if let Some(t) = v.transit.as_mut() {
+                        if t.dwell.is_none() && !v.route[v.route_idx..].contains(&old_link) {
+                            let stops = &self.lines[t.line].stops;
+                            while t.next_stop < stops.len() && self.net.lanes[self.stops[stops[t.next_stop]].lane].link == Some(old_link) {
+                                t.next_stop += 1;
+                            }
+                        }
+                    }
                     self.maybe_reroute(id);
                 }
                 let k = self.vehicles[id].route_idx;
@@ -1205,6 +1219,7 @@ impl Simulation {
     /// Insert a vehicle directly (tests and tools). `route` must start with the
     /// link of `lane`. Returns the vehicle id.
     pub fn spawn_vehicle_at(&mut self, class: VehicleClass, route: Vec<LinkId>, lane: LaneId, s: f64, v: f64) -> VehicleId {
+        assert!(!route.is_empty(), "route must not be empty");
         assert_eq!(self.net.lanes[lane].link, Some(route[0]), "route must start on the lane's link");
         let key = self.next_key;
         self.next_key += 1;

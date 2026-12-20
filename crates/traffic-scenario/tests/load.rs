@@ -377,3 +377,38 @@ fn opposite_sidewalks_need_a_crossing() {
     });
     assert_error(&s, "pedestrian_flows[0]", "no walking path");
 }
+
+#[test]
+fn degenerate_geometry_and_non_finite_coords_return_errors() {
+    // Coincident road nodes should return a build error, not panic.
+    let mut s = base();
+    s.nodes[1].x = s.nodes[0].x;
+    s.nodes[1].y = s.nodes[0].y;
+    assert!(!errors(&s).is_empty());
+
+    // Duplicate rail line points should return an error, not panic.
+    let mut s = base();
+    s.rail_lines.push(RailLine {
+        name: "M".into(),
+        points: vec![[10.0, 10.0], [10.0, 10.0]],
+        signalling: Signalling::MovingBlock,
+        speed_kmh: 60.0,
+        stations: vec![],
+        trains: 1,
+        train_length: 75.0,
+        train_capacity: 600,
+        door_streams: 12,
+    });
+    assert!(!errors(&s).is_empty());
+
+    // Non-finite pedestrian flow coordinates should return an error.
+    let mut s = base();
+    s.pedestrian_flows.push(PedFlow {
+        from: [f64::NAN, 4.0],
+        to: [200.0, 4.0],
+        per_hour: 60.0,
+        start: 0.0,
+        end: None,
+    });
+    assert_error(&s, "pedestrian_flows[0].from", "finite");
+}

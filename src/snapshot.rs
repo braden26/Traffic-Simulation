@@ -345,16 +345,11 @@ fn point_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) 
     }
 }
 
-/// Centre and heading of a vehicle body. Front and rear are points on the
-/// path one body length apart; the body lies along the chord between them
-/// (centre at the chord midpoint, heading from rear to front). On a turn the
-/// middle of a long vehicle so cuts the inside of the curve a little, as the
-/// rear axle of a real one does, and the ends stay on the path: no outward
-/// swing into the next lane. (The real rear end tracks further inside.)
 /// Lateral offset to draw a vehicle at. A bus in a bay has left the travel
-/// lane (it is not in the lane's occupancy index): draw it one lane width
-/// further to the kerb side, so it does not seem to block the lane. (The walk
-/// network does not yet narrow the sidewalk at a bay.)
+/// lane (it is not in the lane's occupancy index): draw it half a lane width
+/// plus half the vehicle width further to the kerb side, so it does not seem
+/// to block the lane. (The walk network does not yet narrow the sidewalk at a
+/// bay.)
 pub fn draw_lat(sim: &Simulation, v: &crate::vehicle::Vehicle) -> f64 {
     if v.transit.as_ref().is_some_and(|t| t.in_bay) {
         let w = sim.net.lanes[v.lane].width;
@@ -363,6 +358,12 @@ pub fn draw_lat(sim: &Simulation, v: &crate::vehicle::Vehicle) -> f64 {
     v.lat
 }
 
+/// Centre and heading of a vehicle body. Front and rear are points on the
+/// path one body length apart; the body lies along the chord between them
+/// (centre at the chord midpoint, heading from rear to front). On a turn the
+/// middle of a long vehicle so cuts the inside of the curve a little, as the
+/// rear axle of a real one does, and the ends stay on the path: no outward
+/// swing into the next lane. (The real rear end tracks further inside.)
 pub fn vehicle_pose(sim: &Simulation, v: &crate::vehicle::Vehicle) -> (crate::geom::Vec2, f64) {
     let lat = draw_lat(sim, v);
     let (front, h_front) = sim.net.lane_pose(v.lane, v.s, lat);
@@ -460,11 +461,14 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
     }
     for t in &sim.rail.trains {
         let line = &sim.rail.lines[t.line];
-        let (x, y, heading) = if line.shape.len() >= 2 {
-            let poly = crate::geom::Polyline::new(line.shape.clone());
-            let s = (t.pos - t.length / 2.0).rem_euclid(line.length) / line.length * poly.length();
-            let q = poly.point_at(s);
-            (q.x, q.y, poly.tangent_at(s).angle())
+        let (x, y, heading) = if line.length > 0.0 {
+            if let Some(poly) = crate::geom::Polyline::try_new(line.shape.clone()) {
+                let s = (t.pos - t.length / 2.0).rem_euclid(line.length) / line.length * poly.length();
+                let q = poly.point_at(s);
+                (q.x, q.y, poly.tangent_at(s).angle())
+            } else {
+                (0.0, 0.0, 0.0)
+            }
         } else {
             (0.0, 0.0, 0.0)
         };

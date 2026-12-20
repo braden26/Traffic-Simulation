@@ -356,7 +356,7 @@ pub struct RailParams {
     pub door_open_close: f64,
     /// Passenger flow time per door stream (s) [V] 1.1-1.5.
     pub door_flow: f64,
-    /// Operating margin added to the dwell (s) [V] 15-25 -> 20.
+    /// Timetable operating margin used in `RailSystem::min_headway` (s); not added to station dwell [V] 15-25 -> 20.
     pub operating_margin: f64,
 }
 
@@ -654,13 +654,33 @@ impl Params {
     /// Check value ranges that the models need. Returns a list of problems.
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
+        let check_normal = |e: &mut Vec<String>, name: &str, n: &Normal, positive: bool| {
+            let lo_ok = if positive { n.min > 0.0 } else { n.min.is_finite() };
+            if !(n.mean.is_finite() && n.sd.is_finite() && n.sd >= 0.0 && lo_ok && n.max.is_finite() && n.min <= n.max) {
+                e.push(format!("{name}: invalid Normal distribution bounds"));
+            }
+        };
+        let check_uniform = |e: &mut Vec<String>, name: &str, u: &Uniform, nonneg: bool| {
+            let lo_ok = if nonneg { u.min >= 0.0 } else { u.min.is_finite() };
+            if !(lo_ok && u.max.is_finite() && u.min <= u.max) {
+                e.push(format!("{name}: invalid Uniform distribution bounds"));
+            }
+        };
         if !(self.sim.dt > 0.0 && self.sim.dt <= 0.5) {
             e.push(format!("sim.dt = {} must be in (0, 0.5] (pass 2 Section 2.4)", self.sim.dt));
         }
         let ss = &self.junction.stop_sign;
-        if ss.full_stop_share < 0.0 || ss.roll_share < 0.0 || ss.full_stop_share + ss.roll_share > 1.0 {
+        if !(ss.full_stop_share >= 0.0
+            && ss.roll_share >= 0.0
+            && ss.full_stop_share.is_finite()
+            && ss.roll_share.is_finite()
+            && ss.full_stop_share + ss.roll_share <= 1.0)
+        {
             e.push("junction.stop_sign: shares must be in [0, 1] and sum to at most 1".into());
         }
+        check_uniform(&mut e, "junction.stop_sign.roll_speed", &ss.roll_speed, true);
+        check_uniform(&mut e, "junction.stop_sign.fast_speed", &ss.fast_speed, true);
+        check_normal(&mut e, "junction.tc_driver_factor", &self.junction.tc_driver_factor, true);
         for (name, c) in [
             ("car", &self.car),
             ("truck", &self.truck),
@@ -669,26 +689,113 @@ impl Params {
             ("bicycle", &self.bicycle),
             ("escooter", &self.escooter),
         ] {
-            if c.accel.min <= self.mobil.a_thr && name != "tram" {
+            check_normal(&mut e, &format!("{name}.time_gap"), &c.time_gap, true);
+            check_normal(&mut e, &format!("{name}.accel"), &c.accel, true);
+            check_normal(&mut e, &format!("{name}.v0_factor"), &c.v0_factor, true);
+            check_normal(&mut e, &format!("{name}.v_max"), &c.v_max, true);
+            check_normal(&mut e, &format!("{name}.length"), &c.length, true);
+            check_uniform(&mut e, &format!("{name}.politeness"), &c.politeness, false);
+            if !(c.accel.min.is_finite() && self.mobil.a_thr.is_finite() && c.accel.min > self.mobil.a_thr) && name != "tram" {
                 e.push(format!("{name}.accel.min must be above mobil.a_thr (baseline 3.2)"));
             }
-            if c.max_decel <= c.decel {
-                e.push(format!("{name}.max_decel must exceed decel"));
+            if !(c.decel > 0.0 && c.decel.is_finite() && c.max_decel.is_finite() && c.max_decel > c.decel) {
+                e.push(format!("{name}.max_decel must exceed positive decel"));
             }
-            if c.time_gap.min <= 0.0 || c.min_gap < 0.0 || c.length.min <= 0.0 {
+            if !(c.time_gap.min > 0.0 && c.min_gap >= 0.0 && c.min_gap.is_finite() && c.length.min > 0.0) {
                 e.push(format!("{name}: time_gap, min_gap and length must be positive"));
+            }
+            if !(c.width > 0.0 && c.width.is_finite() && c.delta > 0.0 && c.delta.is_finite()) {
+                e.push(format!("{name}: width and delta must be positive"));
+            }
+            if name == "tram" {
+                if !(c.lane_change_duration >= 0.0 && c.lane_change_duration.is_finite()) {
+                    e.push(format!("{name}: lane_change_duration must be non-negative"));
+                }
+            } else if !(c.lane_change_duration > 0.0 && c.lane_change_duration.is_finite()) {
+                e.push(format!("{name}: lane_change_duration must be positive"));
             }
         }
         let dt = &self.driver_types;
-        if dt.share_timid < 0.0 || dt.share_aggressive < 0.0 || dt.share_timid + dt.share_aggressive > 1.0 {
+        if !(dt.share_timid >= 0.0
+            && dt.share_aggressive >= 0.0
+            && dt.share_timid.is_finite()
+            && dt.share_aggressive.is_finite()
+            && dt.share_timid + dt.share_aggressive <= 1.0)
+        {
             e.push("driver_types shares must be in [0, 1] and sum to at most 1".into());
         }
         let d = &self.time_gap_drift;
-        if d.enabled && (d.tau <= 0.0 || d.sd < 0.0 || d.min <= 0.0 || d.max < d.min) {
+        if d.enabled
+            && !(d.tau > 0.0 && d.tau.is_finite() && d.sd >= 0.0 && d.sd.is_finite() && d.min > 0.0 && d.max.is_finite() && d.max >= d.min)
+        {
             e.push("time_gap_drift: tau > 0, sd >= 0, 0 < min <= max".into());
         }
-        if self.mobil.b_safe_aggressive >= self.car.max_decel {
-            e.push("mobil.b_safe must be below the maximum deceleration (baseline 3.2)".into());
+        if !(self.mobil.b_safe > 0.0
+            && self.mobil.b_safe.is_finite()
+            && self.mobil.b_safe_aggressive > 0.0
+            && self.mobil.b_safe_aggressive < self.car.max_decel)
+        {
+            e.push("mobil.b_safe must be positive and below the maximum deceleration (baseline 3.2)".into());
+        }
+        if !(self.weather.free_speed_factor > 0.0
+            && self.weather.free_speed_factor.is_finite()
+            && self.weather.time_gap_factor > 0.0
+            && self.weather.time_gap_factor.is_finite()
+            && self.weather.decel_factor > 0.0
+            && self.weather.decel_factor.is_finite())
+        {
+            e.push("weather factors must be positive and finite".into());
+        }
+        let sig = &self.signal;
+        check_uniform(&mut e, "signal.yellow_stop_decel", &sig.yellow_stop_decel, true);
+        if !(sig.yellow_stop_decel.min > 0.0 && sig.yellow_stop_decel.min.is_finite()) {
+            e.push("signal.yellow_stop_decel.min must be positive".into());
+        }
+        if !(sig.ite_decel > 0.0
+            && sig.ite_decel.is_finite()
+            && sig.ped_clearance_speed > 0.0
+            && sig.ped_clearance_speed.is_finite()
+            && sig.saturation_flow > 0.0
+            && sig.saturation_flow.is_finite())
+        {
+            e.push("signal.ite_decel, ped_clearance_speed and saturation_flow must be positive".into());
+        }
+        let ped = &self.pedestrian;
+        check_normal(&mut e, "pedestrian.speed", &ped.speed, true);
+        if !(ped.relaxation_time > 0.0
+            && ped.relaxation_time.is_finite()
+            && ped.ttc_tau0 > 0.0
+            && ped.ttc_tau0.is_finite()
+            && ped.jam_density > 0.0
+            && ped.jam_density.is_finite()
+            && ped.group_row_width > 0.0
+            && ped.group_row_width.is_finite()
+            && ped.radius > 0.0
+            && ped.radius.is_finite()
+            && ped.max_accel > 0.0
+            && ped.max_accel.is_finite())
+        {
+            e.push("pedestrian physical parameters must be positive and finite".into());
+        }
+        let tr = &self.transit;
+        if !(tr.board_smart_card > 0.0
+            && tr.board_smart_card.is_finite()
+            && tr.board_cash > 0.0
+            && tr.board_cash.is_finite()
+            && tr.board_free > 0.0
+            && tr.board_free.is_finite()
+            && tr.alight > 0.0
+            && tr.alight.is_finite())
+        {
+            e.push("transit boarding and alighting times must be positive and finite".into());
+        }
+        let rl = &self.rail;
+        if !(rl.accel > 0.0 && rl.accel.is_finite() && rl.service_brake > 0.0 && rl.service_brake.is_finite()) {
+            e.push("rail.accel and service_brake must be positive and finite".into());
+        }
+        let rt = &self.routing;
+        if !(rt.ema_alpha > 0.0 && rt.ema_alpha <= 1.0 && rt.cost_noise >= 0.0 && rt.cost_noise < 1.0) {
+            e.push("routing: ema_alpha must be in (0, 1] and cost_noise in [0, 1)".into());
         }
         e
     }
@@ -713,5 +820,25 @@ mod tests {
             Params::default(),
             "data/params.json differs from Params::default(); regenerate it with `cargo run --bin dump_params`"
         );
+    }
+
+    #[test]
+    fn validate_rejects_nan_and_inverted_bounds() {
+        let mut p = Params::default();
+        p.car.decel = f64::NAN;
+        assert!(!p.validate().is_empty());
+
+        let mut p = Params::default();
+        p.car.time_gap.min = 3.0;
+        p.car.time_gap.max = 1.0;
+        assert!(!p.validate().is_empty());
+
+        let mut p = Params::default();
+        p.weather.decel_factor = f64::NAN;
+        assert!(!p.validate().is_empty());
+
+        let mut p = Params::default();
+        p.routing.cost_noise = 1.0;
+        assert!(!p.validate().is_empty());
     }
 }

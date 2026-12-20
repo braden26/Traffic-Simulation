@@ -16,17 +16,17 @@
 //! points along the streets to the East River.
 //!
 //! Simplifications (see docs/ARCHITECTURE.md, Manhattan demo):
-//! - The viewer has no bridges or levels, so roads at other levels are left
-//!   out: the Park Avenue Viaduct (Park Avenue stops at 41st St and starts
-//!   again at 46th St), the First Avenue tunnel (its lanes are added to the
-//!   surface road), FDR Drive and the Lincoln Tunnel helix. Each tunnel is a
-//!   gateway at its grade-level portal road.
+//! - The simulation core does not yet model multi-level road elevation, so
+//!   roads at other levels are left out: the Park Avenue Viaduct (Park Avenue
+//!   stops at 41st St and starts again at 46th St), the First Avenue tunnel
+//!   (its lanes are added to the surface road), FDR Drive and the Lincoln
+//!   Tunnel helix. Each tunnel is a gateway at its grade-level portal road.
 //! - No trucks (long rigid bodies sweep outside their lane on tight turns),
 //!   no parking, no curb deliveries, no bus lanes (the core does not yet let
 //!   cars enter a bus lane to turn).
 //! - Subway lines are drawn under four avenues only: lines that cross each
 //!   other at other depths (the 7 and the E/M) are left out because the
-//!   viewer has one underground level.
+//!   simulation core uses a single subway depth.
 
 use crate::geom::Vec2;
 use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId};

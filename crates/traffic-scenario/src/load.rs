@@ -477,16 +477,24 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
     }
     for (i, f) in s.pedestrian_flows.iter().enumerate() {
-        check_window(
-            &mut pr,
-            &format!("pedestrian_flows[{i}]"),
-            f.per_hour,
-            f.start,
-            f.end,
-        );
+        let path = format!("pedestrian_flows[{i}]");
+        if !(finite(f.from[0]) && finite(f.from[1])) {
+            pr.error(format!("{path}.from"), "position must be a finite number");
+        }
+        if !(finite(f.to[0]) && finite(f.to[1])) {
+            pr.error(format!("{path}.to"), "position must be a finite number");
+        }
+        check_window(&mut pr, &path, f.per_hour, f.start, f.end);
     }
     for (i, t) in s.pedestrian_trips.iter().enumerate() {
-        check_depart(&mut pr, &format!("pedestrian_trips[{i}]"), t.depart);
+        let path = format!("pedestrian_trips[{i}]");
+        if !(finite(t.from[0]) && finite(t.from[1])) {
+            pr.error(format!("{path}.from"), "position must be a finite number");
+        }
+        if !(finite(t.to[0]) && finite(t.to[1])) {
+            pr.error(format!("{path}.to"), "position must be a finite number");
+        }
+        check_depart(&mut pr, &path, t.depart);
     }
 
     // Stops and lines (references only; route checks need the network).
@@ -961,8 +969,7 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         placed.push((sim.vehicles[id].agent_key, i));
     }
 
-    // Pedestrians: snap end points to sidewalk ends (nodes with one edge) or
-    // any walk node when there are none.
+    // Pedestrians: snap end points to any connected walk node.
     let ends_w: Vec<usize> = sim
         .net
         .walk_nodes
@@ -1041,7 +1048,13 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
     // Rail lines.
     for (i, r) in s.rail_lines.iter().enumerate() {
         let path = format!("rail_lines[{i}]");
-        let centre = Polyline::new(r.points.iter().map(|&p| v2(p)).collect());
+        let Some(centre) = Polyline::try_new(r.points.iter().map(|&p| v2(p)).collect()) else {
+            pr.error(
+                format!("{path}.points"),
+                "a rail line needs at least two distinct points",
+            );
+            continue;
+        };
         let l = centre.length();
         if l < 2.0 * r.train_length {
             pr.error(
@@ -1051,8 +1064,17 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             continue;
         }
         // Outbound on the right of the drawn line, return on the left.
-        let out = centre.offset(-TRACK_SPACING / 2.0);
-        let back = centre.offset(TRACK_SPACING / 2.0).reversed();
+        let (Some(out), Some(back_fwd)) = (
+            centre.try_offset(-TRACK_SPACING / 2.0),
+            centre.try_offset(TRACK_SPACING / 2.0),
+        ) else {
+            pr.error(
+                format!("{path}.points"),
+                "rail line geometry collapses when offsetting tracks",
+            );
+            continue;
+        };
+        let back = back_fwd.reversed();
         let (lo, lb) = (out.length(), back.length());
         let turn = TRACK_SPACING; // turnback joins at each end
         let length = lo + turn + lb + turn;
@@ -1069,9 +1091,10 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
                 st.name.clone()
             };
             // Stop the train centre at the station: front is half a train ahead.
-            let so = (out.project(p).0 + r.train_length / 2.0).clamp(r.train_length, lo);
-            let sb =
-                lo + turn + (back.project(p).0 + r.train_length / 2.0).clamp(r.train_length, lb);
+            let so = (out.project(p).0 + r.train_length / 2.0).clamp(r.train_length.min(lo), lo);
+            let sb = lo
+                + turn
+                + (back.project(p).0 + r.train_length / 2.0).clamp(r.train_length.min(lb), lb);
             for pos in [so, sb] {
                 stations.push(Station {
                     name: name.clone(),
