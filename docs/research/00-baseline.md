@@ -11,7 +11,8 @@ This document uses short sentences in the style of Simplified Technical English.
 > `03-pass4-signals-weather-consistency.md`, `04-regional-comparison.md` and
 > `05-flow-theory-and-primary-sources.md` (Section 8 there is the correction log) and
 > `06-review-and-gap-research.md` (full review; current parameter registry in Section 3) and
-> `07-long-distance-travel.md` (gateways, motorways, rail, HSR, air, ferries).
+> `07-long-distance-travel.md` (gateways, motorways, rail, HSR, air, ferries) and
+> `08-traffic-devices-enforcement-construction.md` (devices, speed limits, enforcement, work zones).
 
 ## 0. How to read this document
 
