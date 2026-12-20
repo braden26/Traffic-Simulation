@@ -3,6 +3,8 @@
 # Needs the Rust target once: rustup target add wasm32-unknown-unknown
 set -eu
 cd "$(dirname "$0")/.."
+# Measured 2026-12: lto + codegen-units=1 is 3 % smaller but checks 6 % slower;
+# opt-level "s" is 14 % smaller but runs 20 % slower. So the defaults stay.
 cargo build --release --target wasm32-unknown-unknown -p traffic-wasm \
   --config 'profile.release.debug=0' --config 'profile.release.strip=true'
 wasm=target/wasm32-unknown-unknown/release/traffic_wasm.wasm

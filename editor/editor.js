@@ -117,6 +117,7 @@
   }
   let checkTimer = null;
   function changed() {
+    geoGen++;
     try { localStorage.setItem(STORE_KEY, snapshot()); } catch (e) { /* private mode */ }
     $("undoBtn").disabled = !undoStack.length;
     $("redoBtn").disabled = !redoStack.length;
@@ -142,14 +143,31 @@
     while (used.has(prefix + n)) n++;
     return prefix + n;
   }
-  const nodeById = (id) => S.nodes.find((n) => n.id === id);
-  const roadIndex = (id) => S.roads.findIndex((r) => r.id === id);
-  const roadById = (id) => S.roads.find((r) => r.id === id);
+  // Id -> index maps. An entry is used only if the list still holds that id
+  // at that index; otherwise the map is made again (edits change lists in place).
+  function indexer(list) {
+    let arr = null, map = null;
+    const make = () => { arr = list(); map = new Map(); arr.forEach((o, i) => { if (!map.has(o.id)) map.set(o.id, i); }); };
+    return (id) => {
+      if (!map || arr !== list()) make();
+      let i = map.get(id);
+      if (i !== undefined && arr[i] && arr[i].id === id) return i;
+      make(); // a miss or a moved entry: the list changed
+      i = map.get(id);
+      return i === undefined ? -1 : i;
+    };
+  }
+  const nodeIndex = indexer(() => S.nodes);
+  const roadIndex = indexer(() => S.roads);
+  const nodeById = (id) => S.nodes[nodeIndex(id)];
+  const roadById = (id) => S.roads[roadIndex(id)];
+  // Selection type -> scenario list.
+  const LIST_OF = { node: "nodes", road: "roads", vehicle: "vehicles", flow: "flows", trip: "trips", pedflow: "pedestrian_flows",
+    pedtrip: "pedestrian_trips", stop: "stops", line: "lines", rail: "rail_lines" };
+  const listOf = (type) => (LIST_OF[type] ? S[LIST_OF[type]] : null);
   function objectOf(s) {
-    if (!s) return null;
-    const lists = { node: S.nodes, road: S.roads, vehicle: S.vehicles, flow: S.flows, trip: S.trips, pedflow: S.pedestrian_flows,
-      pedtrip: S.pedestrian_trips, stop: S.stops, line: S.lines, rail: S.rail_lines };
-    return lists[s.type] ? lists[s.type][s.i] : null;
+    const list = s && listOf(s.type);
+    return list ? list[s.i] : null;
   }
   const refEq = (a, b) => a.road === b.road && (a.dir || "forward") === (b.dir || "forward");
   const dirOf = (ref) => ref.dir || "forward";
@@ -183,11 +201,35 @@
   const dist = (a, b) => len(sub(a, b));
   const P = (arr) => V(arr[0], arr[1]);
 
-  function roadPts(r) {
+  // Road geometry cache. An entry is used again only while the road's end
+  // nodes, shape and the edit generation are the same (changed() and drags
+  // start a new generation, so lane edits also clear it).
+  let geoGen = 0;
+  const geoCache = new WeakMap();
+  function geo(r) {
     const a = nodeById(r.from), b = nodeById(r.to);
-    if (!a || !b) return [];
-    return [V(a.x, a.y), ...(r.shape || []).map(P), V(b.x, b.y)];
+    if (!a || !b) return null;
+    const key = `${geoGen}|${r.from}|${r.to}|${a.x},${a.y}|${b.x},${b.y}|${r.shape ? JSON.stringify(r.shape) : ""}`;
+    let g = geoCache.get(r);
+    if (g && g.key === key) return g;
+    const pts = [V(a.x, a.y), ...(r.shape || []).map(P), V(b.x, b.y)];
+    const bands = computeBands(r);
+    let right = 0, left = 0;
+    for (const x of bands) { right = Math.max(right, x.off + x.w / 2); left = Math.max(left, -(x.off - x.w / 2)); }
+    const m = Math.max(right, left) + (r.sidewalk || 0);
+    const box = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const p of pts) { box.x0 = Math.min(box.x0, p.x - m); box.y0 = Math.min(box.y0, p.y - m); box.x1 = Math.max(box.x1, p.x + m); box.y1 = Math.max(box.y1, p.y + m); }
+    g = { key, pts, L: polyLen(pts), bands, ext: { right, left }, box, snaps: null, snapStep: 0, lanePts: null, walks: null, mid: null };
+    geoCache.set(r, g);
+    return g;
   }
+  // Distance from p to a box (0 inside).
+  const boxDist = (b, p) => Math.hypot(Math.max(b.x0 - p.x, 0, p.x - b.x1), Math.max(b.y0 - p.y, 0, p.y - b.y1));
+  const boxesMeet = (a, b) => a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+  // Callers must not change the returned arrays.
+  function roadPts(r) { const g = geo(r); return g ? g.pts : []; }
+  // Centre line of each lane band (same order as bands).
+  function lanePts(g) { return g.lanePts || (g.lanePts = g.bands.map((b) => offsetPts(g.pts, -b.off))); }
   function polyLen(pts) { let s = 0; for (let i = 1; i < pts.length; i++) s += dist(pts[i - 1], pts[i]); return s; }
   function pointAt(pts, s) {
     for (let i = 1; i < pts.length; i++) {
@@ -235,7 +277,8 @@
     return out;
   }
   // Lane bands of a road, as offsets to the RIGHT of the from -> to line.
-  function laneBands(r) {
+  function laneBands(r) { const g = geo(r); return g ? g.bands : computeBands(r); }
+  function computeBands(r) {
     const out = [];
     const two = r.backward && r.backward.length > 0;
     const band = (lanes, sign, dir, shift) => {
@@ -250,18 +293,14 @@
     else { const tot = r.forward.reduce((a, l) => a + laneWidth(l), 0); band(r.forward, 1, "forward", -tot / 2); }
     return out;
   }
-  function roadExtent(r) {
-    const b = laneBands(r);
-    let right = 0, left = 0;
-    for (const x of b) { right = Math.max(right, x.off + x.w / 2); left = Math.max(left, -(x.off - x.w / 2)); }
-    return { right, left };
-  }
+  function roadExtent(r) { const g = geo(r); return g ? g.ext : { right: 0, left: 0 }; }
   // Point and heading for a fraction `pos` of a road direction (in travel direction) on lane k.
   function refPose(ref, k, pos) {
     const r = roadById(ref.road);
     if (!r) return null;
-    const pts = roadPts(r);
-    const L = polyLen(pts);
+    const g = geo(r);
+    if (!g) return null;
+    const pts = g.pts, L = g.L;
     const fwd = dirOf(ref) === "forward";
     const s = (fwd ? pos : 1 - pos) * L;
     const { p, dir } = pointAt(pts, s);
@@ -283,12 +322,13 @@
   const END_CLEAR = 12;
   // Snap points along a road: every `snapCells` grid cells from its start.
   function roadSnapPoints(r) {
-    const pts = roadPts(r);
-    if (pts.length < 2) return [];
-    const L = polyLen(pts);
+    const g = geo(r);
+    if (!g) return [];
     const step = Math.max(1, opt.snapCells) * CELL;
+    if (g.snaps && g.snapStep === step) return g.snaps;
     const out = [];
-    for (let s = step; s <= L - END_CLEAR + 1e-6; s += step) if (s >= END_CLEAR - 1e-6) out.push(pointAt(pts, s).p);
+    for (let s = step; s <= g.L - END_CLEAR + 1e-6; s += step) if (s >= END_CLEAR - 1e-6) out.push(pointAt(g.pts, s).p);
+    g.snaps = out; g.snapStep = step;
     return out;
   }
   // Nearest road snap point within tolPx: { i, p }.
@@ -296,6 +336,8 @@
     let best = null, bd = PX(tolPx);
     S.roads.forEach((r, i) => {
       if (only >= 0 && i !== only) return;
+      const g = geo(r);
+      if (!g || boxDist(g.box, w) > bd) return;
       for (const p of roadSnapPoints(r)) { const d = dist(w, p); if (d < bd) { bd = d; best = { i, p }; } }
     });
     return best;
@@ -353,22 +395,23 @@
   // The road side (direction and lane) under a point.
   function hitSide(p, tolPx = 6) {
     let best = null;
+    const tol = PX(tolPx);
     S.roads.forEach((r, i) => {
-      const pts = roadPts(r);
-      if (pts.length < 2) return;
+      const g = geo(r);
+      if (!g || boxDist(g.box, p) > tol) return;
+      const pts = g.pts, ext = g.ext;
       const pr = project(pts, p);
-      const ext = roadExtent(r);
       const right = -pr.lat;
       const out = Math.max(0, right - ext.right, -right - ext.left);
-      if (out > PX(tolPx)) return;
+      if (out > tol) return;
       const score = out * 1000 + pr.d;
       if (best && best.score <= score) return;
       let band = null, bd = Infinity;
-      for (const b of laneBands(r)) {
+      for (const b of g.bands) {
         const d = Math.abs(right - b.off) - b.w / 2;
         if (d < bd) { bd = d; band = b; }
       }
-      const L = polyLen(pts);
+      const L = g.L;
       const f = L > 0 ? pr.s / L : 0;
       best = { score, i, road: r, ref: { road: r.id, dir: band.dir }, lane: band.k, pos: band.dir === "forward" ? f : 1 - f, s: pr.s, L };
     });
@@ -546,10 +589,7 @@
           S.stops.splice(sel.i, 1);
           for (const l of S.lines) l.stops = l.stops.filter((s) => s !== o.id);
           break;
-        default: {
-          const lists = { vehicle: S.vehicles, flow: S.flows, trip: S.trips, pedflow: S.pedestrian_flows, pedtrip: S.pedestrian_trips, line: S.lines, rail: S.rail_lines };
-          lists[sel.type].splice(sel.i, 1);
-        }
+        default: listOf(sel.type).splice(sel.i, 1);
       }
       sel = null;
     });
@@ -927,7 +967,12 @@
     const bad = badObjects();
     if (built && $("optBuilt").checked) drawBuilt();
     for (const r of S.rail_lines) drawRail(r, false);
-    S.roads.forEach((r, i) => drawRoad(r, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i)));
+    const a = toWorld(0, H), b = toWorld(W, 0);
+    const view = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
+    S.roads.forEach((r, i) => {
+      const g = geo(r);
+      if (g && boxesMeet(g.box, view)) drawRoad(r, g, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i));
+    });
     S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i));
     S.rail_lines.forEach((r, i) => drawRail(r, sel && sel.type === "rail" && sel.i === i, bad.has("rail_lines:" + i)));
     S.nodes.forEach((n, i) => drawNode(n, sel && sel.type === "node" && sel.i === i, bad.has("nodes:" + i)));
@@ -937,7 +982,7 @@
     S.pedestrian_flows.forEach((f, i) => drawPed(f, sel && sel.type === "pedflow" && sel.i === i, bad.has("pedestrian_flows:" + i), `${f.per_hour}/h`));
     S.pedestrian_trips.forEach((f, i) => drawPed(f, sel && sel.type === "pedtrip" && sel.i === i, bad.has("pedestrian_trips:" + i), `t=${f.depart || 0}s`));
     S.vehicles.forEach((v, i) => drawVehicle(v, sel && sel.type === "vehicle" && sel.i === i, bad.has("vehicles:" + i)));
-    if (tool === "road") drawSnapPoints();
+    if (tool === "road") drawSnapPoints(view);
     drawDraft();
     drawHover();
   }
@@ -978,22 +1023,55 @@
     }
     ctx.restore();
   }
-  function drawRoad(r, selected, bad) {
-    const pts = roadPts(r);
-    if (pts.length < 2) return;
-    const ext = roadExtent(r);
+  function drawRoad(r, g, selected, bad) {
+    const pts = g.pts, ext = g.ext;
     const sw = r.sidewalk || 0;
     ctx.lineCap = "butt"; ctx.lineJoin = "round";
-    if (sw > 0) {
-      for (const off of [ext.right + sw / 2, -(ext.left + sw / 2)]) {
+    if (cam.scale < 0.5) {
+      // Far away: lanes are under 2 px, so draw the road as one band.
+      const c = (ext.right - ext.left) / 2;
+      path(Math.abs(c) < 0.5 ? pts : (g.mid || (g.mid = offsetPts(pts, -c))));
+      if (sw > 0) { ctx.lineWidth = Math.max(1, (ext.right + ext.left + 2 * sw) * cam.scale); ctx.strokeStyle = "#5c6068"; ctx.stroke(); }
+      ctx.lineWidth = Math.max(1.5, (ext.right + ext.left) * cam.scale - 0.5);
+      ctx.strokeStyle = LANE_TYPES.road.fill;
+      ctx.stroke();
+    } else drawLanes(r, g, sw);
+    if (selected || bad) {
+      for (const off of [ext.right + sw, -(ext.left + sw)]) {
         path(offsetPts(pts, -off));
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = bad ? "#ff5a5a" : "#5aa9ff";
+        ctx.stroke();
+      }
+    }
+    if (selected) {
+      for (const q of r.shape || []) { const s = toScreen(P(q)); ctx.fillStyle = "#5aa9ff"; ctx.fillRect(s.x - 4, s.y - 4, 8, 8); }
+    }
+    if (cam.scale > 0.8) {
+      const { p } = pointAt(pts, g.L / 2);
+      const s = toScreen(p);
+      ctx.fillStyle = "rgba(20,22,26,.8)";
+      ctx.font = "11px system-ui";
+      const tw = ctx.measureText(r.id).width;
+      ctx.fillRect(s.x - tw / 2 - 3, s.y - 7, tw + 6, 14);
+      ctx.fillStyle = "#c9ced6";
+      ctx.fillText(r.id, s.x - tw / 2, s.y + 4);
+    }
+  }
+  function drawLanes(r, g, sw) {
+    const pts = g.pts, ext = g.ext;
+    if (sw > 0) {
+      g.walks = g.walks || [ext.right + sw / 2, -(ext.left + sw / 2)].map((off) => offsetPts(pts, -off));
+      for (const wp of g.walks) {
+        path(wp);
         ctx.lineWidth = Math.max(1, sw * cam.scale);
         ctx.strokeStyle = "#5c6068";
         ctx.stroke();
       }
     }
-    for (const b of laneBands(r)) {
-      const lp = offsetPts(pts, -b.off);
+    const lanes = lanePts(g);
+    g.bands.forEach((b, bi) => {
+      const lp = lanes[bi];
       path(lp);
       ctx.lineWidth = Math.max(1.5, b.w * cam.scale - 0.5);
       ctx.strokeStyle = laneType(b.lane).fill;
@@ -1007,7 +1085,7 @@
         }
       }
       if (cam.scale > 1.2) drawArrows(b.dir === "forward" ? lp : lp.slice().reverse());
-    }
+    });
     // Centre line of two-way roads.
     if (r.backward && r.backward.length && cam.scale > 0.6) {
       path(pts);
@@ -1016,28 +1094,6 @@
       ctx.strokeStyle = "#d9d9d9";
       ctx.stroke();
       ctx.setLineDash([]);
-    }
-    if (selected || bad) {
-      for (const off of [ext.right + sw, -(ext.left + sw)]) {
-        path(offsetPts(pts, -off));
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = bad ? "#ff5a5a" : "#5aa9ff";
-        ctx.stroke();
-      }
-    }
-    if (selected) {
-      for (const q of r.shape || []) { const s = toScreen(P(q)); ctx.fillStyle = "#5aa9ff"; ctx.fillRect(s.x - 4, s.y - 4, 8, 8); }
-    }
-    if (cam.scale > 0.8) {
-      const L = polyLen(pts);
-      const { p } = pointAt(pts, L / 2);
-      const s = toScreen(p);
-      ctx.fillStyle = "rgba(20,22,26,.8)";
-      ctx.font = "11px system-ui";
-      const tw = ctx.measureText(r.id).width;
-      ctx.fillRect(s.x - tw / 2 - 3, s.y - 7, tw + 6, 14);
-      ctx.fillStyle = "#c9ced6";
-      ctx.fillText(r.id, s.x - tw / 2, s.y + 4);
     }
   }
   function drawArrows(pts) {
@@ -1177,14 +1233,18 @@
       if (t) { const s = toScreen(t.p); ctx.strokeStyle = "#ffffff"; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(s.x, s.y); ctx.stroke(); ctx.setLineDash([]); }
     }
   }
-  function drawSnapPoints() {
+  function drawSnapPoints(view) {
     if (opt.drawMode !== "grid" || cam.scale < 0.4) return;
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = "rgba(255,255,255,.75)";
     ctx.fillStyle = "rgba(30,32,36,.85)";
-    for (const r of S.roads) for (const p of roadSnapPoints(r)) {
-      const s = toScreen(p);
-      ctx.beginPath(); ctx.arc(s.x, s.y, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    for (const r of S.roads) {
+      const g = geo(r);
+      if (!g || !boxesMeet(g.box, view)) continue;
+      for (const p of roadSnapPoints(r)) {
+        const s = toScreen(p);
+        ctx.beginPath(); ctx.arc(s.x, s.y, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
     }
     if (hover && !(ptr && ptr.moved)) {
       const t = roadTarget(hover);
@@ -1243,7 +1303,9 @@
   }
 
   // ------------------------------------------------------------ check (wasm)
-  let wasm = null; // { x: exports, bytes }
+  // The core runs in Web Workers made from a Blob (so they work from file://).
+  // Checks use one long-lived worker, so a slow check does not stop drawing.
+  let wasm = null; // { module } compiled once, shared with the workers
   let wasmError = null;
   function wasmBytes() {
     const b64 = window.TRAFFIC_WASM_BASE64;
@@ -1257,47 +1319,97 @@
     const bytes = wasmBytes();
     if (!bytes) return;
     try {
-      const { instance } = await WebAssembly.instantiate(bytes, {});
-      wasm = { x: instance.exports, bytes };
+      wasm = { module: await WebAssembly.compile(bytes) };
     } catch (e) {
       console.error(e);
       wasm = null;
       wasmError = String((e && e.message) || e);
     }
   }
-  function wcall(fn, text) {
-    const x = wasm.x;
-    const b = new TextEncoder().encode(text);
-    const p = x.tw_alloc(b.length);
-    new Uint8Array(x.memory.buffer, p, b.length).set(b);
-    const code = x[fn](p, b.length);
-    const out = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len()));
-    return { code, out };
+  // Shared by both workers: call an exported function on a UTF-8 string.
+  const WORKER_LIB = `
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const out = (x) => dec.decode(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len()));
+    function call(x, fn, text) {
+      const b = enc.encode(text);
+      const p = x.tw_alloc(b.length);
+      new Uint8Array(x.memory.buffer, p, b.length).set(b);
+      const code = x[fn](p, b.length);
+      return { code, out: out(x) };
+    }`;
+  function makeWorker(body) {
+    const url = URL.createObjectURL(new Blob([WORKER_LIB + body], { type: "text/javascript" }));
+    try { return new Worker(url); } finally { URL.revokeObjectURL(url); }
   }
-  async function runCheck() {
+  function checkWorkerSource() {
+    return `
+    let x = null;
+    onmessage = async (ev) => {
+      const { seq, module, text, network } = ev.data;
+      try {
+        // A trap leaves an instance unusable, so make a new one after an error.
+        if (!x) x = (await WebAssembly.instantiate(module, {})).exports;
+        const report = JSON.parse(call(x, "tw_check", text).out);
+        let net = null;
+        if (network && report.ok) { const n = call(x, "tw_network", text); if (n.code === 0) net = JSON.parse(n.out); }
+        postMessage({ seq, report, network: net });
+      } catch (e) { x = null; postMessage({ seq, error: String(e && e.message || e) }); }
+    };`;
+  }
+  // One check at a time; while one runs, only the newest request waits.
+  const chk = { worker: null, busy: false, seq: 0, waiting: null, lastKey: null, resolvers: [] };
+  function runCheck() {
     const st = $("checkState");
     if (!wasm) {
       $("runBtn").disabled = true;
       st.innerHTML = window.TRAFFIC_WASM_MISSING
         ? 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.'
         : wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
-      return;
+      return Promise.resolve();
     }
-    const text = snapshot();
-    try {
-      const r = JSON.parse(wcall("tw_check", text).out);
-      problems = r.problems;
-      if ($("optBuilt").checked && r.ok) {
-        const n = wcall("tw_network", text);
-        built = n.code === 0 ? JSON.parse(n.out) : null;
-      } else built = null;
-    } catch (e) {
-      // A trap leaves the instance unusable: make a new one.
-      problems = [{ severity: "error", path: "", message: "The core stopped with an internal error: " + e.message + ". This is a core fault; please report the scenario file." }];
-      await initWasm();
+    const network = $("optBuilt").checked;
+    const req = { text: snapshot(), network };
+    req.key = (network ? "n" : "c") + req.text;
+    // Same scenario as the last finished check: nothing to do.
+    if (req.key === chk.lastKey && !chk.busy) return Promise.resolve();
+    const done = new Promise((res) => chk.resolvers.push(res));
+    // The check that runs now is for this scenario: wait for it.
+    if (chk.busy && req.key === chk.current.key) { chk.waiting = null; return done; }
+    chk.waiting = req;
+    if (!chk.busy) sendCheck();
+    else st.innerHTML = '<span class="muted">Checking…</span>';
+    return done;
+  }
+  function sendCheck() {
+    const req = chk.waiting;
+    chk.waiting = null;
+    if (!chk.worker) {
+      chk.worker = makeWorker(checkWorkerSource());
+      chk.worker.onmessage = (ev) => checkDone(ev.data);
+      chk.worker.onerror = (e) => { e.preventDefault(); chk.worker.terminate(); chk.worker = null; checkDone({ seq: chk.seq, error: e.message || "worker error" }); };
+    }
+    chk.busy = true;
+    chk.seq++;
+    chk.current = req;
+    chk.worker.postMessage({ seq: chk.seq, module: wasm.module, text: req.text, network: req.network });
+  }
+  function checkDone(m) {
+    if (m.seq !== chk.seq) return;
+    chk.busy = false;
+    const req = chk.current;
+    if (chk.waiting) { sendCheck(); return; } // the scenario changed: this result is old
+    if (m.error) {
+      problems = [{ severity: "error", path: "", message: "The core stopped with an internal error: " + m.error + ". This is a core fault; please report the scenario file." }];
+      chk.lastKey = null;
+    } else {
+      problems = m.report.problems;
+      built = m.network;
+      chk.lastKey = req.key;
     }
     renderProblems();
     draw();
+    const rs = chk.resolvers.splice(0);
+    for (const r of rs) r();
   }
   function renderProblems() {
     const st = $("checkState");
@@ -1644,35 +1756,28 @@
   // ------------------------------------------------------------ run and play
   let worker = null;
   let lastRecording = null;
-  function workerSource() {
-    // Runs in a Web Worker (made from a Blob, so it works from file://).
-    return `onmessage = async (ev) => {
-      const { bytes, text } = ev.data;
+  function runWorkerSource() {
+    return `
+    onmessage = async (ev) => {
+      const { module, text } = ev.data;
       try {
-        const { instance } = await WebAssembly.instantiate(bytes, {});
-        const x = instance.exports;
-        const enc = new TextEncoder(), dec = new TextDecoder();
-        const out = () => dec.decode(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len()));
-        const b = enc.encode(text);
-        const p = x.tw_alloc(b.length);
-        new Uint8Array(x.memory.buffer, p, b.length).set(b);
-        if (x.tw_start(p, b.length) !== 0) { postMessage({ kind: "problems", report: JSON.parse(out()) }); return; }
+        const x = (await WebAssembly.instantiate(module, {})).exports;
+        const start = call(x, "tw_start", text);
+        if (start.code !== 0) { postMessage({ kind: "problems", report: JSON.parse(start.out) }); return; }
         const end = x.tw_end_time();
         let t = 0;
         while (t < end - 1e-9) { t = x.tw_advance(5); postMessage({ kind: "progress", t, end }); }
         x.tw_finish();
-        const rec = out();
+        const rec = out(x);
         x.tw_summary();
-        postMessage({ kind: "done", recording: rec, summary: JSON.parse(out()) });
+        postMessage({ kind: "done", recording: rec, summary: JSON.parse(out(x)) });
       } catch (e) { postMessage({ kind: "error", message: String(e && e.message || e) }); }
     };`;
   }
   function run() {
     if (!wasm) return toast("The core is not built: run editor/build.sh.", 5000);
     if (worker) worker.terminate();
-    const url = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" }));
-    worker = new Worker(url);
-    URL.revokeObjectURL(url);
+    worker = makeWorker(runWorkerSource());
     $("runBox").style.display = "flex";
     $("runText").textContent = "Starting…";
     $("runProg").value = 0;
@@ -1691,7 +1796,7 @@
       window.trafficViewer.load(lastRecording, fileName() + ".jsonl");
     };
     worker.onerror = (e) => { stopWorker(); toast("Run failed: " + e.message, 8000); };
-    worker.postMessage({ bytes: wasm.bytes, text: snapshot() });
+    worker.postMessage({ module: wasm.module, text: snapshot() });
   }
   function stopWorker() {
     if (worker) worker.terminate();
