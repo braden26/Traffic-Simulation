@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic viewer assets</title>
+<style>
+  body { margin: 0; background: #16181b; color: #e6e6e6; font: 14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 16px 20px 60px; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  h2 { font-size: 17px; margin: 28px 0 6px; border-bottom: 1px solid #333; padding-bottom: 4px; }
+  p.note { color: #aab; margin: 4px 0 10px; max-width: 900px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 12px; }
+  figure { margin: 0; background: #222428; border-radius: 6px; padding: 8px; }
+  figcaption { font-size: 12px; color: #bbc; margin-top: 4px; max-width: 100%; }
+  canvas { display: block; border-radius: 4px; }
+  label { margin-right: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Traffic viewer assets</h1>
+  <p class="note">Every asset that <code>detailed.js</code> draws, at true scale (the scale bar in each picture is 1 m or 5 m).
+    The street scene comes from <code>assets-scene.js</code>: a two-way street with a stop sign and a yield sign, and a one-way street with signals.
+    US style follows the MUTCD 11th edition (2023). Decoration (trees, lights, shelters, varied people) is not part of the simulation.</p>
+  <p><label><input type="checkbox" id="decor" checked> Decoration</label>
+     <label><input type="checkbox" id="animate" checked> Animate (walk, pedal, flash)</label></p>
+
+  <h2>Street scene</h2>
+  <div class="grid" id="scene"></div>
+  <h2>Markings, close up</h2>
+  <div class="grid" id="marks"></div>
+  <h2>Signs</h2>
+  <p class="note">Faces at true size (MUTCD Table 2B-1, single-lane roads). In the viewer a face is never drawn smaller than 18 pixels, so it can be read when zoomed out.</p>
+  <div class="grid" id="signs"></div>
+  <h2>Signal heads</h2>
+  <p class="note">Seen from above. Vehicle head: red lamp downstream, green lamp nearest the driver. Pedestrian head: walking person, raised hand, flashing hand.</p>
+  <div class="grid" id="heads"></div>
+  <h2>Vehicles</h2>
+  <div class="grid" id="vehicles"></div>
+  <h2>People</h2>
+  <div class="grid" id="people"></div>
+</main>
+<script src="detailed.js"></script>
+<script src="assets-scene.js"></script>
+<script>
+"use strict";
+(function () {
+  const D = window.TrafficDetailed;
+  const { network: net } = window.TrafficAssetScene.build();
+  const prep = D.prepare(net);
+  const panels = [];
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+
+  // A picture of world area centred on (cx, cy) at `scale` pixels per metre.
+  function panel(where, caption, w, h, cx, cy, scale, draw, bar) {
+    const fig = document.createElement("figure");
+    const c = document.createElement("canvas");
+    c.width = w * dpr; c.height = h * dpr; c.style.width = w + "px"; c.style.height = h + "px";
+    const cap = document.createElement("figcaption");
+    cap.textContent = caption;
+    cap.style.width = w + "px";
+    fig.append(c, cap);
+    document.getElementById(where).append(fig);
+    panels.push({ c, w, h, cx, cy, scale, draw, bar: bar || (scale > 30 ? 1 : 5) });
+  }
+  function render(now) {
+    const decor = document.getElementById("decor").checked;
+    for (const p of panels) {
+      const ctx = p.c.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = D.PAL.ground;
+      ctx.fillRect(0, 0, p.w, p.h);
+      ctx.setTransform(dpr * p.scale, 0, 0, -dpr * p.scale, dpr * (p.w / 2 - p.cx * p.scale), dpr * (p.h / 2 + p.cy * p.scale));
+      p.draw(ctx, { px: 1 / p.scale, scale: p.scale, now, decor, t: now / 1000 });
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillRect(6, p.h - 22, p.bar * p.scale + 44, 16);
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(10, p.h - 12, p.bar * p.scale, 2);
+      ctx.font = "11px system-ui"; ctx.textBaseline = "middle";
+      ctx.fillText(p.bar + " m", 14 + p.bar * p.scale, p.h - 13);
+    }
+  }
+
+  // Street scene.
+  const states = new Map([[0, "green"], [1, "green"], [2, "dont_walk"], [3, "dont_walk"]]);
+  const scene = (region) => (ctx, o) => {
+    const opt = Object.assign({}, o, { region, showUnder: true, showGuides: false });
+    D.drawNetwork(ctx, net, prep, opt);
+    D.drawSignals(ctx, net, states, opt);
+    D.drawSigns(ctx, net, opt);
+    for (const a of sceneAgents(o.t)) D.drawAgent(ctx, a, { leftHand: false, t: o.t, now: o.now, decor: o.decor, turnOf: (id) => prep.connTurn.get(id) });
+  };
+  // A few agents in the scene so sizes can be compared with the markings.
+  function sceneAgents(t) {
+    const L = 80, loop = (s0, v, len) => ((s0 + v * t) % len + len) % len;
+    const out = [];
+    const ebx = -L + loop(0, 8, 60);
+    out.push({ id: 11, kind: "car", x: ebx, y: -1.6, heading: 0, length: 4.6, width: 1.85, speed: 8, flags: 0 });
+    out.push({ id: 12, kind: "bus", x: -45 + 3.5, y: -4.8, heading: 0, length: 12, width: 2.55, speed: 0, flags: 8 | 64 });
+    out.push({ id: 13, kind: "car", x: -14.7, y: -1.6, heading: 0, length: 4.0, width: 1.75, speed: 0, flags: 2 | 1 });
+    out.push({ id: 14, kind: "bike", x: -L + loop(10, 5, 60), y: -7.2, heading: 0, length: 1.8, width: 0.6, speed: 5, flags: 0 });
+    out.push({ id: 15, kind: "truck", x: 16 + loop(0, 6, 50), y: 1.6, heading: Math.PI, length: 9, width: 2.5, speed: 6, flags: 0 });
+    out.push({ id: 16, kind: "car", x: 1.6, y: -16, heading: Math.PI / 2, length: 5.1, width: 2.0, speed: 0, flags: 2, lane: 0 });
+    for (let i = 0; i < 6; i++) {
+      const s = loop(i * 11, 1.3, 66);
+      out.push({ id: 2 ** 40 + 100 + i, kind: "pedestrian", x: -L + 2 + s, y: (i % 2 ? 1 : -1) * 9.5 + (i % 3 - 1) * 0.6, heading: 0, length: 0.5, width: 0.5, speed: 1.3, flags: 0 });
+    }
+    return out;
+  }
+  panel("scene", "US (MUTCD): double yellow centre line, yellow left edge on the one-way street, stop bars, yield line, BUS ONLY, bike symbols, 3-lamp signals, STOP, YIELD, SPEED LIMIT 25.", 1180, 640, -22, -2, 9.5, scene("us"));
+  panel("scene", "International: white centre line, km/h speed limit, Vienna-convention signs.", 1180, 640, -22, -2, 9.5, scene("intl"));
+
+  // Close-ups.
+  const close = (region) => (ctx, o) => D.drawNetwork(ctx, net, prep, Object.assign({}, o, { region, showUnder: true, showGuides: false }));
+  panel("marks", "Yield line (US): triangles 18 in base, 27 in high, pointing at the driver.", 380, 300, 13, 3.2, 40, close("us"), 1);
+  panel("marks", "Stop bar 18 in, zebra (continental) bars 24 in with 24 in gaps.", 380, 300, -11, -3.2, 40, close("us"), 1);
+  panel("marks", "Signalised crossing (US): two 12 in transverse lines.", 380, 300, 0, -10.5, 40, close("us"), 1);
+  panel("marks", "BUS ONLY: letters 6 ft high. Words read near to far.", 380, 300, -66, -4.8, 22, close("us"));
+  panel("marks", "Lane-use arrows: straight and left; straight and right.", 380, 300, -20, -3.2, 30, close("us"), 1);
+  panel("marks", "Bike lane symbol and direction arrow; wide line at the bike lane.", 380, 300, -72, -6.4, 40, close("us"), 1);
+
+  // Signs at true size.
+  const signKinds = [
+    ["stop", "R1-1 STOP, 30 x 30 in"], ["all_way_stop", "STOP + R1-3P ALL WAY plaque, 18 x 6 in"], ["yield", "R1-2 YIELD, 36 in"],
+    ["speed_limit", "R2-1 SPEED LIMIT, 24 x 30 in (mph)"], ["no_entry", "R5-1 DO NOT ENTER, 30 x 30 in"], ["pedestrian_crossing", "W11-2 pedestrian crossing, 30 x 30 in"],
+  ];
+  for (const us of [true, false]) {
+    for (const [kind, cap] of signKinds) {
+      const [w, h] = D.signSize(kind, us);
+      panel("signs", (us ? "US: " : "Intl: ") + (us ? cap : kind.replace(/_/g, " ")) + ` (${(w * 1000).toFixed(0)} x ${(h * 1000).toFixed(0)} mm)`, 180, 180, 0, -0.08, 120, (ctx) => {
+        D.drawSignFace(ctx, kind, 11.176, us, w, h);
+      }, 1);
+    }
+  }
+
+  // Signal heads.
+  const heads = [["red", "Red"], ["amber", "Amber (yellow)"], ["green", "Green"], ["red_amber", "Red + amber (some countries)"], ["off", "Off"]];
+  for (const [st, cap] of heads) {
+    panel("heads", "Vehicle head: " + cap + " (traffic moves to the right)", 180, 110, 0, 0, 110, (ctx) => {
+      D.drawSignalHead(ctx, { position: [0, 0], heading: 0, controls: "vehicle" }, st, false, 1);
+    }, 1);
+  }
+  for (const [st, cap, blink] of [["walk", "Walk", false], ["flashing", "Flashing hand (clearance), lit phase", false], ["dont_walk", "Don't walk", false]]) {
+    panel("heads", "Pedestrian head: " + cap, 180, 110, 0, 0, 160, (ctx) => {
+      D.drawSignalHead(ctx, { position: [0, 0], heading: Math.PI / 2, controls: "pedestrian" }, st, blink, 1);
+    }, 1);
+  }
+
+  // Vehicles. Find ids that give each body type.
+  function idFor(test) { for (let i = 1; i < 100000; i++) if (test(i)) return i; return 1; }
+  const vehicles = [
+    ["Compact car, 3.8 m", { kind: "car", length: 3.8, width: 1.7 }],
+    ["Sedan, 4.6 m", { kind: "car", length: 4.6, width: 1.82, type: "sedan" }],
+    ["Wagon, 4.7 m", { kind: "car", length: 4.7, width: 1.82, type: "wagon" }],
+    ["SUV, 5.0 m", { kind: "car", length: 5.0, width: 1.95, type: "suv" }],
+    ["Pickup, 5.6 m", { kind: "car", length: 5.6, width: 2.0, type: "pickup" }],
+    ["Car braking (brake lights)", { kind: "car", length: 4.5, width: 1.8, flags: 1 }],
+    ["Car, left turn signal", { kind: "car", length: 4.5, width: 1.8, turn: "left" }],
+    ["Car, lane change to the right", { kind: "car", length: 4.5, width: 1.8, flags: 4, offset: 1.2 }],
+    ["Rigid truck, 9 m", { kind: "truck", length: 9, width: 2.5 }],
+    ["Tractor and semi-trailer, 16.5 m", { kind: "truck", length: 16.5, width: 2.55 }],
+    ["Bus, 12 m, doors open (kerb side)", { kind: "bus", length: 12, width: 2.55, flags: 8 }],
+    ["Articulated bus, 18 m", { kind: "bus", length: 18, width: 2.55 }],
+    ["Tram, 30 m, three sections", { kind: "tram", length: 30, width: 2.65 }],
+    ["Train, 40 m shown (two cars)", { kind: "train", length: 40, width: 3.0 }],
+    ["Bicycle and rider", { kind: "bike", length: 1.8, width: 0.6, speed: 5 }],
+    ["E-scooter and rider", { kind: "e_scooter", length: 1.2, width: 0.6, speed: 5 }],
+  ];
+  for (const [cap, v] of vehicles) {
+    const id = v.type ? idFor((i) => D.carType({ id: i, length: v.length }) === v.type) : 7;
+    const a = Object.assign({ id, x: 0, y: 0, heading: 0, speed: v.speed || 0, flags: 0, lane: v.turn ? 1 : null }, v);
+    const scale = v.length > 25 ? 18 : v.length > 10 ? 32 : 60;
+    const w = Math.max(220, Math.min(1160, v.length * scale + 60));
+    panel("vehicles", cap, w, Math.max(110, a.width * scale + 50), 0, 0, scale, (ctx, o) => {
+      // Turn signals flash; show them lit in the still picture.
+      const now = document.getElementById("animate").checked ? o.now : -(D.hash(a.id) % 400);
+      D.drawAgent(ctx, a, { leftHand: false, t: o.t, now, decor: o.decor, turnOf: () => a.turn });
+    }, scale > 30 ? 1 : 5);
+  }
+
+  // People.
+  for (const kind of ["adult", "bag", "child", "pram", "wheelchair"]) {
+    const id = idFor((i) => D.personKind({ id: 2 ** 40 + i }) === kind) + 2 ** 40;
+    for (const speed of [1.3, 0]) {
+      panel("people", `${kind}, ${speed ? "walking" : "standing"} (shoulders 0.5 m)`, 180, 140, 0.25, 0, 110, (ctx, o) => {
+        const t = document.getElementById("animate").checked ? o.t : 0.3;
+        D.drawAgent(ctx, { id, kind: "pedestrian", x: 0, y: 0, heading: 0, length: 0.5, width: 0.5, speed, flags: 0 }, { t, now: o.now, decor: true });
+      }, 1);
+    }
+  }
+
+  function loop(now) {
+    render(now);
+    if (document.getElementById("animate").checked) requestAnimationFrame(loop);
+  }
+  document.getElementById("decor").onchange = () => render(performance.now());
+  document.getElementById("animate").onchange = () => requestAnimationFrame(loop);
+  requestAnimationFrame(loop);
+  window.assetPage = { render, panels: panels.length };
+})();
+</script>
+</body>
+</html>

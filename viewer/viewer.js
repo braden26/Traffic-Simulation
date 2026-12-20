@@ -36,8 +36,8 @@
   // hidden, detached stand-in that holds its default value, so the viewer
   // never fails on a missing element.
   const CONTROL_DEFAULTS = {
-    styleMode: "detailed", markStyle: "intl", colourMode: "kind", rate: "1",
-    optInterp: true, optUnder: true, optIds: false, optConflicts: false,
+    styleMode: "detailed", markStyle: "us", colourMode: "kind", rate: "1",
+    optInterp: true, optUnder: true, optIds: false, optConflicts: false, optDecor: true,
   };
   const standIns = new Map();
   function $(id) {
@@ -413,7 +413,10 @@
     // Draw order: underground first, then people, cycles, cars, large vehicles.
     const sorted = agents.slice().sort((a, b) => drawRank(a) - drawRank(b));
     const detailed = useDetailed() && cam.scale >= 1.2;
-    const dopt = { leftHand: !!(rec.network.left_hand_traffic), t: cur };
+    const dopt = {
+      leftHand: !!(rec.network.left_hand_traffic), t: cur, now: performance.now(), decor: $("optDecor").checked,
+      turnOf: rec.detail ? (id) => rec.detail.connTurn.get(id) : null,
+    };
     for (const a of sorted) {
       const fl = a.flags | 0;
       const under = fl & FLAG.UNDERGROUND;
@@ -555,7 +558,9 @@
       if (!rec.detail) rec.detail = window.TrafficDetailed.prepare(rec.network);
       const o = {
         px: 1 / cam.scale, scale: cam.scale, showUnder: $("optUnder").checked,
-        showGuides: $("optConflicts").checked, yellowCentre: $("markStyle").value === "na", now: performance.now(),
+        showGuides: $("optConflicts").checked, now: performance.now(), decor: $("optDecor").checked,
+        // "na" is the old name of the US option; anything but "intl" is US.
+        region: $("markStyle").value === "intl" ? "intl" : "us",
       };
       window.TrafficDetailed.drawNetwork(ctx, rec.network, rec.detail, o);
       if ($("optConflicts").checked) {
@@ -563,6 +568,7 @@
         for (const c of rec.network.conflicts) { ctx.beginPath(); ctx.arc(c.position[0], c.position[1], 3 / cam.scale, 0, 7); ctx.fill(); }
       }
       window.TrafficDetailed.drawSignals(ctx, rec.network, frame.signalState, o);
+      if (window.TrafficDetailed.drawSigns) window.TrafficDetailed.drawSigns(ctx, rec.network, o);
     } else {
       drawNetwork();
       drawSignals(frame);
@@ -715,7 +721,7 @@
   $("fitBtn").onclick = () => { follow = null; fit(); draw(); };
   $("scanBtn").onclick = scanAll;
   $("colourMode").onchange = () => { buildLegend(); draw(); };
-  for (const id of ["optInterp", "optIds", "optUnder", "optConflicts", "styleMode", "markStyle"]) $(id).onchange = draw;
+  for (const id of ["optInterp", "optIds", "optUnder", "optConflicts", "optDecor", "styleMode", "markStyle"]) $(id).onchange = draw;
 
   const stage = $("stage");
   stage.addEventListener("dragover", (e) => { e.preventDefault(); $("drop").classList.add("over"); });

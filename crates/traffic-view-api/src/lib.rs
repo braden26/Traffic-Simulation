@@ -50,6 +50,9 @@ pub struct NetworkView {
     /// Junction conflict points (debug only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<ConflictView>,
+    /// Traffic signs (stop, yield, speed limit, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signs: Vec<SignView>,
 }
 
 impl Default for NetworkView {
@@ -62,6 +65,7 @@ impl Default for NetworkView {
             stops: Vec::new(),
             signals: Vec::new(),
             conflicts: Vec::new(),
+            signs: Vec::new(),
         }
     }
 }
@@ -85,6 +89,53 @@ pub struct LaneView {
     /// Speed limit, m/s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit: Option<f64>,
+    /// For a connector: the movement it makes through the junction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnKind>,
+}
+
+/// Movement of a junction connector, as seen by the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnKind {
+    Straight,
+    Left,
+    Right,
+    UTurn,
+}
+
+/// A traffic sign on a post.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignView {
+    pub id: u32,
+    pub kind: SignKind,
+    /// Post position, metres.
+    pub position: Point,
+    /// Travel direction of the traffic that the sign is for, radians from
+    /// +x. The sign face looks the other way, towards that traffic.
+    pub heading: f64,
+    /// Lane the sign is for, if it is for one approach lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<u32>,
+    /// For [`SignKind::SpeedLimit`]: the limit in m/s. Viewers convert to
+    /// km/h or mph for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignKind {
+    Stop,
+    /// Stop sign with an "ALL WAY" plaque (all approaches stop).
+    AllWayStop,
+    Yield,
+    SpeedLimit,
+    NoEntry,
+    PedestrianCrossing,
+    /// A sign kind that this version of the schema does not know.
+    #[serde(other)]
+    Other,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -657,6 +708,7 @@ mod tests {
                 crossing: None,
                 connector: false,
                 speed_limit: Some(13.9),
+                turn: None,
             }],
             signals: vec![SignalView {
                 id: 7,
@@ -708,6 +760,31 @@ mod tests {
         assert!((b.heading - a.heading).abs() <= 0.00005 + 1e-9);
         assert!((b.accel.unwrap() - -1.235).abs() < 1e-9);
         assert_eq!(f.t, 0.25);
+    }
+
+    #[test]
+    fn signs_round_trip_and_unknown_kind_reads_as_other() {
+        let net = NetworkView {
+            signs: vec![SignView {
+                id: 3,
+                kind: SignKind::SpeedLimit,
+                position: [1.0, 2.0],
+                heading: 0.5,
+                lane: Some(4),
+                value: Some(13.4112),
+            }],
+            ..Default::default()
+        };
+        let w = RecordingWriter::new(Vec::new(), &net).unwrap();
+        let bytes = w.finish().unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains(r#""kind":"speed_limit""#), "{text}");
+        let mut f = bytes.clone();
+        f.extend_from_slice(b"{\"type\":\"frame\",\"t\":0.0}\n");
+        assert_eq!(read_recording(&f[..]).unwrap().network, net);
+        let newer = text.replace("speed_limit", "school_zone");
+        let rec = read_recording(newer.as_bytes()).unwrap();
+        assert_eq!(rec.network.signs[0].kind, SignKind::Other);
     }
 
     #[test]
