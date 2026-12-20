@@ -535,6 +535,17 @@ impl Simulation {
             offset += tl;
             let e = Occ { pos: v.s + offset, main: false, ..base };
             self.occ[*t].push(e);
+            // A rear end still in the start zone of a diverging connector also
+            // occupies the sibling connector (measured from that lane's end).
+            for &(other, z) in &self.net.lanes[*t].diverge {
+                if back + tl < z {
+                    let (end, _) = self.net.lane_pose(*t, tl, v.lat);
+                    let (s_o, left) = self.net.lanes[other].geom.project(end);
+                    let lat_o = -self.net.kerb_sign() * left;
+                    let pos = s_o + (v.s + offset - tl);
+                    self.occ[other].push(Occ { pos, lat: lat_o, main: false, diverge: true, ..base });
+                }
+            }
             back += tl;
         }
     }

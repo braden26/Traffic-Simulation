@@ -434,3 +434,136 @@ pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64
     }
     DemoCity { sim, entries, exits, walk_nodes, schedule }
 }
+
+/// A roundabout added by [`add_roundabout`]: per leg, the entry link (into
+/// the ring) and the exit link (out of it), both one-way, and the split node
+/// where the two-way leg road begins.
+pub struct RoundaboutLegs {
+    pub split_nodes: Vec<NodeId>,
+    pub entry_links: Vec<LinkId>,
+    pub exit_links: Vec<LinkId>,
+}
+
+/// Add a roundabout to a builder. The ring (radius `radius` around `centre`)
+/// is a loop of one-way circulating links of priority 1 in the driving
+/// direction (counter-clockwise in right-hand traffic), with a speed limit of
+/// sqrt(a_lat R). Each leg (directions `leg_angles`, radians from +x) has a
+/// splitter island: a one-way exit link that leaves the ring and a one-way
+/// entry link that joins it a little further on, both at about 30 degrees to
+/// the ring, so entry and exit paths are not tight right-angle turns. Entries
+/// yield (roundabout gaps). The legs meet at a split node at `radius + 30` m;
+/// join it to the network with a two-way road.
+pub fn add_roundabout(
+    b: &mut NetworkBuilder,
+    centre: Vec2,
+    radius: f64,
+    leg_angles: &[f64],
+    ring_lanes: Vec<LaneSpec>,
+    leg_lanes: Vec<LaneSpec>,
+    params: &Params,
+) -> RoundaboutLegs {
+    use std::f64::consts::TAU;
+    assert!(leg_angles.len() >= 3, "a roundabout needs at least 3 legs");
+    let lht = params.sim.left_hand_traffic;
+    let rot = if lht { -1.0 } else { 1.0 }; // circulation sense (+1 = counter-clockwise)
+    let at = |a: f64| centre + Vec2::new(a.cos(), a.sin()) * radius;
+    let unit = |a: f64| Vec2::new(a.cos(), a.sin());
+    let v_ring = (params.junction.turn_lateral_accel * radius).sqrt();
+    let ring_lanes: Vec<LaneSpec> = ring_lanes
+        .into_iter()
+        .map(|l| {
+            let v = l.speed_limit.min(v_ring);
+            l.with_speed(v)
+        })
+        .collect();
+    // Exit before entry along the circulation, separated by 2 delta. Every
+    // ring link must store at least two cars (14 m) beyond the junction
+    // areas of its end nodes (about w/2 + 1.5 m each), or the "do not block
+    // the box" rule would never let a vehicle onto it. The ring segment from
+    // an exit to the next entry meets both legs at the acute angle phi and
+    // is set back further at both ends.
+    let phi = 45f64.to_radians();
+    let w_ring = ring_lanes.iter().map(|l| l.width).sum::<f64>();
+    let w_leg = leg_lanes.iter().map(|l| l.width).sum::<f64>();
+    let r_node = w_ring / 2.0 + 1.5;
+    let min_arc = 2.0 * r_node + 14.0;
+    let leg_arc = 2.0 * crate::network::acute_end_setback(phi.cos(), w_ring / 2.0, w_leg / 2.0).max(r_node) + 14.0;
+    let delta = leg_arc / 2.0 / radius;
+    let mut sorted = leg_angles.to_vec();
+    sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    for i in 0..sorted.len() {
+        let gap = (sorted[(i + 1) % sorted.len()] - sorted[i]).rem_euclid(TAU);
+        assert!(gap * radius - 2.0 * delta * radius >= min_arc - 1e-6, "roundabout radius {radius} m is too small for these legs");
+    }
+    let mut ring: Vec<(f64, NodeId, bool, usize)> = Vec::new(); // (angle, node, is_entry, leg)
+    for (k, &a) in leg_angles.iter().enumerate() {
+        let (ax, ae) = (a - rot * delta, a + rot * delta);
+        ring.push((ax.rem_euclid(TAU), b.add_node(at(ax), NodeControl::Roundabout), false, k));
+        ring.push((ae.rem_euclid(TAU), b.add_node(at(ae), NodeControl::Roundabout), true, k));
+    }
+    ring.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+    let n = ring.len();
+    for i in 0..n {
+        // Counter-clockwise: i -> i+1; clockwise: i+1 -> i.
+        let (from, to) = if lht { ((i + 1) % n, i) } else { (i, (i + 1) % n) };
+        let (a0, mut a1) = (ring[from].0, ring[to].0);
+        if rot > 0.0 && a1 <= a0 {
+            a1 += TAU;
+        }
+        if rot < 0.0 && a1 >= a0 {
+            a1 -= TAU;
+        }
+        let steps = (((a1 - a0).abs() * radius) / 3.0).ceil().max(2.0) as usize;
+        let mut spec = LinkSpec::new(ring[from].1, ring[to].1, ring_lanes.clone());
+        spec.shape = (1..steps).map(|k| at(a0 + (a1 - a0) * k as f64 / steps as f64)).collect();
+        spec.priority = 1;
+        b.add_link(spec);
+    }
+    let mut legs = RoundaboutLegs { split_nodes: vec![], entry_links: vec![], exit_links: vec![] };
+    for (k, &a) in leg_angles.iter().enumerate() {
+        let node_of = |entry: bool| ring.iter().find(|r| r.3 == k && r.2 == entry).unwrap();
+        let (ae, en) = (node_of(true).0, node_of(true).1);
+        let (ax, xn) = (node_of(false).0, node_of(false).1);
+        let split = b.add_node(centre + unit(a) * (radius + 30.0), NodeControl::Priority);
+        // Tangent in the circulation direction and outward normal.
+        let tan = |q: f64| Vec2::new(-q.sin(), q.cos()) * rot;
+        let d_in = tan(ae) * phi.cos() - unit(ae) * phi.sin();
+        let d_out = tan(ax) * phi.cos() + unit(ax) * phi.sin();
+        let side = tan(a); // from the exit side towards the entry side
+        let half = leg_lanes.iter().map(|l| l.width).sum::<f64>() / 2.0 + 1.0;
+        let mid = centre + unit(a) * (radius + 16.0);
+        // At the split node the two one-way links must sit side by side like
+        // the two directions of the leg road (lane centres w/2 either side of
+        // its axis), or their bodies would overlap where they leave the node.
+        let near_split = centre + unit(a) * (radius + 29.5);
+        let mut entry = LinkSpec::new(split, en, leg_lanes.clone());
+        entry.shape = vec![near_split + side * (w_leg / 2.0), mid + side * half, at(ae) - d_in * 7.0];
+        entry.sidewalk = 2.0;
+        let mut exit = LinkSpec::new(xn, split, leg_lanes.clone());
+        exit.shape = vec![at(ax) + d_out * 7.0, mid - side * half, near_split - side * (w_leg / 2.0)];
+        exit.sidewalk = 2.0;
+        legs.entry_links.push(b.add_link(entry));
+        legs.exit_links.push(b.add_link(exit));
+        legs.split_nodes.push(split);
+    }
+    legs
+}
+
+/// A single-lane four-leg roundabout (radius `radius`) with 200 m legs.
+/// Returns (sim, entry links, exit links), legs in the order E, N, W, S.
+pub fn roundabout(radius: f64, params: Params, seed: u64) -> (Simulation, Vec<LinkId>, Vec<LinkId>) {
+    use std::f64::consts::FRAC_PI_2;
+    let mut b = NetworkBuilder::new();
+    let angles = [0.0, FRAC_PI_2, 2.0 * FRAC_PI_2, 3.0 * FRAC_PI_2];
+    let lane = vec![LaneSpec::road().with_speed(30.0 / 3.6)];
+    let legs = add_roundabout(&mut b, Vec2::new(0.0, 0.0), radius, &angles, lane.clone(), lane, &params);
+    let (mut entries, mut exits) = (Vec::new(), Vec::new());
+    for (k, &a) in angles.iter().enumerate() {
+        let far = b.add_node(Vec2::new(a.cos(), a.sin()) * (radius + 230.0), NodeControl::Priority);
+        let (into, out) = b.add_road(far, legs.split_nodes[k], vec![LaneSpec::road()], 0, 2.0);
+        entries.push(into);
+        exits.push(out);
+    }
+    let net = b.build(&params).expect("roundabout builds");
+    (Simulation::new(net, params, seed), entries, exits)
+}

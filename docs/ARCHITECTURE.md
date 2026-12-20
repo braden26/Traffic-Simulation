@@ -213,6 +213,15 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 - Long rigid vehicles (> 8 m) on tight turns sweep outside their lane in the
   2D view. Junction radii are not yet sized for a design truck; the footprint
   test skips vehicle pairs with such a body (pedestrian pairs still count).
+  Sidewalk corners and crossing conflict zones do allow for the swept body of
+  the longest truck or bus (`swept_body_distance` in network.rs).
+- Road ends that meet at an acute angle are set back (`acute_end_setback`), so
+  a vehicle that waits at one end keeps clear of the other road.
+- Roundabouts (`scenarios::add_roundabout`, single lane): entry capacity is
+  0.8-0.9 of the HCM 7 curve 1380 exp(-1.02e-3 v_c) for v_c up to 300 veh/h and
+  falls to 0.5 at 900 veh/h (`examples/roundabout_capacity.rs`). An entering
+  car needs the whole merge zone free, which is more than the HCM critical
+  headway at heavy circulating flow. Multi-lane roundabouts are not built.
 - Bus bays: the walk network does not narrow the sidewalk at a bay, so a
   bus in a bay is drawn over the sidewalk. The demo city uses kerb stops.
 - Keep-side law: the "no passing on the kerb side above v_crit" part of the
@@ -222,5 +231,11 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   detail, rail terminal turnback, curb deliveries (dwell distribution, illegal
   parking share), e-scooter sidewalk riding, region preset files, lane-free
   mixed traffic.
+- Research pass 8 backlog: gateways and an "outside world" model, motorway
+  calibration (HCM 7 capacity min(2200 + 10 (FFS - 50), 2400) pc/h/ln), truck
+  parking and rest rules, EV charge dwell, rail UIC 406, HSR, airport, ferry.
+- Research pass 9 backlog: traffic devices as data (humps, tables, cushions,
+  bumps), all-way stop headways by case, tolls, ramp meters, RRFB, enforcement
+  level, level crossing closure, work zones.
 - TCQSM 4th edition rail values and HCM 7th edition exhibits were not readable
   (research pass 7 open items).

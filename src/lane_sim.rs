@@ -313,6 +313,26 @@ impl Simulation {
                 return false;
             }
         }
+        // Bodies on a sibling connector that leaves the same lane: in the
+        // shared start zone they are still beside me (a car that turns the
+        // other way across my path).
+        let l = &self.net.lanes[v.lane];
+        for &(other, _) in &l.diverge {
+            for o in self.occ[other].iter().filter(|o| o.main && o.veh != id) {
+                let (p, _) = self.net.lane_pose(other, o.pos, o.lat);
+                let (s_o, left) = l.geom.project(p);
+                let lat_o = -self.net.kerb_sign() * left;
+                if !(s_o > v.s - v.driver.length - 1.0 && s_o - o.len < v.s + 1.0) {
+                    continue;
+                }
+                let half = (o.width + v.driver.width) / 2.0 + 0.2;
+                let touches = lat_o + half > lo && lat_o - half < hi;
+                let away = (lat - lat_o).abs() > (v.lat - lat_o).abs() && (lat - lat_o).signum() == (v.lat - lat_o).signum();
+                if touches && !away {
+                    return false;
+                }
+            }
+        }
         true
     }
 }

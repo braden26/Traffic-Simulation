@@ -428,6 +428,54 @@ pub struct Network {
     pub left_hand_traffic: bool,
 }
 
+/// Extra separation (m) before two diverging paths count as apart.
+const DIVERGE_SWING_MARGIN: f64 = 1.0;
+
+/// Extra set-back of a road end that meets another road at an acute angle.
+const ACUTE_END_MARGIN: f64 = 0.5;
+
+/// Set-back from the node centre of a road end of half width `h_self` so
+/// that it keeps clear of a road end of half width `h_other`, the two end
+/// directions having cosine `cos`. 0 for a right or obtuse angle (the node
+/// radius is enough there) and for nearly parallel ends.
+pub fn acute_end_setback(cos: f64, h_self: f64, h_other: f64) -> f64 {
+    let cos = cos.clamp(-1.0, 1.0);
+    let sin = (1.0 - cos * cos).sqrt();
+    if cos <= 0.0 || sin < 10f64.to_radians().sin() {
+        return 0.0;
+    }
+    h_other / sin + h_self * cos / sin + ACUTE_END_MARGIN
+}
+
+/// Smallest distance from `p` to the body (length `len`, width `width`) of a
+/// vehicle that drives along `path` (extended straight at both ends), with
+/// its centre on the path half a length behind the front and its axis along
+/// the rear-to-front chord. Negative if `p` is inside the body.
+fn swept_body_distance(path: &Polyline, p: Vec2, len: f64, width: f64) -> f64 {
+    let total = path.length();
+    let at = |s: f64| -> Vec2 {
+        if s < 0.0 {
+            path.point_at(0.0) + path.start_dir() * s
+        } else if s > total {
+            path.point_at(total) + path.end_dir() * (s - total)
+        } else {
+            path.point_at(s)
+        }
+    };
+    let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
+    let mut best = f64::INFINITY;
+    for k in 0..=steps {
+        let s = (total + len) * k as f64 / steps as f64;
+        let (front, rear, mid) = (at(s), at(s - len), at(s - len / 2.0));
+        let axis = (front - rear).normalized();
+        let q = p - mid;
+        let (a, b) = (q.dot(axis).abs() - len / 2.0, q.dot(axis.perp_left()).abs() - width / 2.0);
+        let d = if a <= 0.0 && b <= 0.0 { a.max(b) } else { Vec2::new(a.max(0.0), b.max(0.0)).length() };
+        best = best.min(d);
+    }
+    best
+}
+
 /// One road end at a node (a road = link plus its reverse link).
 #[derive(Clone, Debug)]
 struct RoadEnd {
@@ -547,14 +595,46 @@ impl Network {
                 half + extra
             };
         }
+        // Per road end trim: at least the node radius. Two road ends that
+        // meet at an acute angle are both set back until their bodies are
+        // clear of each other (acute_end_setback), so a vehicle waiting at an
+        // end keeps clear of the other road's lanes and the paths that merge
+        // or diverge there are connectors (with conflict areas) for their
+        // whole shared length (a roundabout entry, a skewed junction).
+        let trims: Vec<Vec<f64>> = (0..net.nodes.len())
+            .map(|n| {
+                let ends = &road_ends[n];
+                let r = net.nodes[n].radius;
+                ends.iter()
+                    .map(|ei| {
+                        if net.nodes[n].boundary {
+                            return r;
+                        }
+                        let mut t = r;
+                        for ej in ends {
+                            if std::ptr::eq(ei, ej) {
+                                continue;
+                            }
+                            let hi = ei.half_left.max(ei.half_right);
+                            let hj = ej.half_left.max(ej.half_right);
+                            t = t.max(acute_end_setback(ei.dir.dot(ej.dir), hi, hj));
+                        }
+                        t
+                    })
+                    .collect()
+            })
+            .collect();
+        let end_trim = |n: NodeId, l: LinkId| -> f64 {
+            road_ends[n].iter().position(|e| e.inbound == Some(l) || e.outbound == Some(l)).map_or(net.nodes[n].radius, |k| trims[n][k])
+        };
 
         // 3. Lanes of each link.
         for li in 0..net.links.len() {
             let spec = &b.links[li];
             let two_way = net.links[li].reverse.is_some();
             let total: f64 = spec.lanes.iter().map(|l| l.width).sum();
-            let r_from = net.nodes[spec.from].radius;
-            let r_to = net.nodes[spec.to].radius;
+            let r_from = end_trim(spec.from, li);
+            let r_to = end_trim(spec.to, li);
             let reference = net.links[li].reference.clone();
             let mut ids = Vec::new();
             for (idx, ls) in spec.lanes.iter().enumerate() {
@@ -646,11 +726,14 @@ impl Network {
         }
         let crossing_ctl: Vec<Option<CrossingControl>> =
             (0..net.nodes.len()).map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c)).collect();
-        net.build_sidewalks_and_crossings(&road_ends, &crossing_ctl, b.crossing_width);
+        // Design vehicle for corner clearance: the longest truck or bus.
+        let (tp, bp) = (&params.truck, &params.bus);
+        let design = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
+        net.build_sidewalks_and_crossings(&road_ends, &trims, &crossing_ctl, b.crossing_width, design);
 
         // 6. Conflicts.
         for n in 0..net.nodes.len() {
-            net.compute_conflicts(n);
+            net.compute_conflicts(n, design);
         }
         net.assign_gaps(params);
         Ok(net)
@@ -870,32 +953,39 @@ impl Network {
 
     /// Sidewalks along roads with `sidewalk > 0`, corners around junctions,
     /// and crossings where requested.
-    fn build_sidewalks_and_crossings(&mut self, road_ends: &[Vec<RoadEnd>], ctl: &[Option<CrossingControl>], cw: f64) {
+    fn build_sidewalks_and_crossings(
+        &mut self,
+        road_ends: &[Vec<RoadEnd>],
+        trims: &[Vec<f64>],
+        ctl: &[Option<CrossingControl>],
+        cw: f64,
+        design: (f64, f64),
+    ) {
         // Distance from node centre of the crossing centre line / sidewalk end.
-        let end_dist = |net: &Network, n: NodeId| -> f64 {
+        let end_dist = |net: &Network, n: NodeId, k: usize| -> f64 {
             let node = &net.nodes[n];
             if node.boundary {
                 0.0
             } else if ctl[n].is_some() {
-                (node.radius - cw / 2.0 - 1.0).max(0.5)
+                (trims[n][k] - cw / 2.0 - 1.0).max(0.5)
             } else {
-                node.radius
+                trims[n][k]
             }
         };
         // Sidewalk corner points at node n for each road end: (left point, right point).
         let mut corner_pts: Vec<Vec<(Option<WalkNodeId>, Option<WalkNodeId>)>> = Vec::new();
         for n in 0..self.nodes.len() {
-            let d = end_dist(self, n);
             let centre = self.nodes[n].pos;
             let mut v = Vec::new();
-            for e in &road_ends[n] {
+            for (k, e) in road_ends[n].iter().enumerate() {
+                let d = end_dist(self, n, k);
                 let left_n = e.dir.perp_left();
                 // Inside the junction area the turning paths sweep the corners:
                 // move the sidewalk end (and so the crossing end) outwards until
                 // it keeps clear of every connector lane.
                 let clear = |net: &Network, mut p: Vec2, out: Vec2, half_w: f64| -> Vec2 {
                     for _ in 0..8 {
-                        let need = net.connector_clearance_deficit(n, p, half_w);
+                        let need = net.connector_clearance_deficit(n, p, half_w, design);
                         if need <= 0.0 {
                             break;
                         }
@@ -1003,7 +1093,7 @@ impl Network {
                                 let mut corner = pa - di * t;
                                 // Keep clear of every connector at this node.
                                 for _ in 0..8 {
-                                    let need = self.connector_clearance_deficit(n, corner, width / 2.0);
+                                    let need = self.connector_clearance_deficit(n, corner, width / 2.0, design);
                                     if need <= 0.0 {
                                         break;
                                     }
@@ -1025,7 +1115,7 @@ impl Network {
             let Some(control) = ctl[n] else { continue };
             for (k, e) in road_ends[n].iter().enumerate() {
                 let centre = self.nodes[n].pos;
-                let d = end_dist(self, n);
+                let d = end_dist(self, n, k);
                 let left_n = e.dir.perp_left();
                 let pa = corner_pts[n][k].1.map(|w| self.walk_nodes[w].pos).unwrap_or(centre + e.dir * d - left_n * (e.half_right + 1.0));
                 let pb = corner_pts[n][k].0.map(|w| self.walk_nodes[w].pos).unwrap_or(centre + e.dir * d + left_n * (e.half_left + 1.0));
@@ -1056,12 +1146,19 @@ impl Network {
     /// How far a walkway point with half width `half_w` must move to keep
     /// clear of the lanes of every connector at node `n` (0 if clear).
     /// Required clearance: lane half width + walkway half width + 0.2 m.
-    fn connector_clearance_deficit(&self, n: NodeId, p: Vec2, half_w: f64) -> f64 {
+    fn connector_clearance_deficit(&self, n: NodeId, p: Vec2, half_w: f64, design: (f64, f64)) -> f64 {
         let mut need: f64 = 0.0;
         for c in &self.nodes[n].connectors {
             let l = &self.lanes[*c];
             let d = l.geom.distance_to(p);
             need = need.max(l.width / 2.0 + half_w + 0.2 - d);
+            // Swept body of the longest heavy vehicle that may use the path,
+            // with the pose the view uses (centre on the path half a length
+            // behind the front, axis along the rear-to-front chord): on a
+            // tight turn its ends swing out beyond the lane.
+            if l.allows(modes::TRUCK | modes::BUS) && design.0 > 0.0 {
+                need = need.max(half_w + 0.2 - swept_body_distance(&l.geom, p, design.0, design.1));
+            }
         }
         need
     }
@@ -1107,7 +1204,7 @@ impl Network {
         c1 > c2
     }
 
-    fn compute_conflicts(&mut self, n: NodeId) {
+    fn compute_conflicts(&mut self, n: NodeId, design: (f64, f64)) {
         let conns = self.nodes[n].connectors.clone();
         let mut new: Vec<(PathRef, Conflict)> = Vec::new();
         let mut diverges: Vec<(LaneId, LaneId, f64)> = Vec::new();
@@ -1118,7 +1215,9 @@ impl Network {
                 if la.from_lane == lb.from_lane {
                     // Diverge: one queue on the approach lane; the shared start
                     // zone is handled by the occupancy index (Lane::diverge).
-                    let w = (la.width + lb.width) / 2.0;
+                    // (Plus a margin: on a tight turn the ends of a body swing
+                    // out beyond its lane, see swept_body_distance.)
+                    let w = (la.width + lb.width) / 2.0 + DIVERGE_SWING_MARGIN;
                     let za = diverge_zone(&la.geom, &lb.geom, w);
                     let zb = diverge_zone(&lb.geom, &la.geom, w);
                     diverges.push((a, b, za));
@@ -1188,7 +1287,18 @@ impl Network {
             let cr = &self.crossings[cid];
             for &c in &conns {
                 let l = &self.lanes[c];
-                if let Some((zl, zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
+                if let Some((zl, mut zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
+                    // A long heavy vehicle swings out beyond its lane on a
+                    // turn: the zone on the crossing covers its swept body.
+                    if l.allows(modes::TRUCK | modes::BUS) && design.0 > 0.0 {
+                        let steps = (cr.length / 0.25).ceil().max(1.0) as usize;
+                        for k in 0..=steps {
+                            let t = cr.length * k as f64 / steps as f64;
+                            if swept_body_distance(&l.geom, cr.geom.point_at(t), design.0, design.1) < cr.width / 2.0 {
+                                zc = (zc.0.min(t), zc.1.max(t));
+                            }
+                        }
+                    }
                     let veh_yields = matches!(cr.control, CrossingControl::Zebra | CrossingControl::Signal);
                     new.push((
                         PathRef::Lane(c),
