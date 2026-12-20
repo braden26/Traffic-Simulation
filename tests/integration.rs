@@ -1,0 +1,379 @@
+//! Integration tests: emergent behaviour against the validation targets in
+//! `docs/research/00-baseline.md` Section 9.
+
+use traffic_sim::network::{LaneSpec, NodeControl, Sign};
+use traffic_sim::params::Params;
+use traffic_sim::scenarios;
+use traffic_sim::signals::ControlMode;
+use traffic_sim::vehicle::VehicleClass;
+
+fn ring_sim(n: usize, length: f64, seed: u64) -> traffic_sim::Simulation {
+    let mut p = Params::default();
+    p.routing.reroute_probability = 0.0; // the looping test route must not be re-planned
+    let (mut sim, links) = scenarios::ring(length, p, seed);
+    let route: Vec<usize> = (0..4000).map(|k| links[k % 2]).collect();
+    let lane0 = sim.net.links[links[0]].lanes[0];
+    let len0 = sim.net.lanes[lane0].length;
+    for k in 0..n {
+        // Place vehicles evenly on the first half; the rest of the route covers the loop.
+        let s = len0 - k as f64 * (len0 / n as f64);
+        sim.spawn_vehicle_at(VehicleClass::Car, route.clone(), lane0, s, 5.0);
+    }
+    sim
+}
+
+#[test]
+fn ring_road_no_collisions_and_deterministic() {
+    let mut a = ring_sim(25, 1500.0, 11);
+    let mut b = ring_sim(25, 1500.0, 11);
+    for _ in 0..(600.0 / 0.25) as usize {
+        a.step();
+        b.step();
+    }
+    assert_eq!(a.state_hash(), b.state_hash(), "same seed must give the same state");
+    assert_eq!(a.stats.overlaps, 0);
+    assert_eq!(a.active_vehicles(), 25);
+    // Vehicles move.
+    let mean_v: f64 = a.vehicles.iter().filter(|v| v.alive).map(|v| v.v).sum::<f64>() / 25.0;
+    assert!(mean_v > 5.0, "mean speed {mean_v}");
+}
+
+#[test]
+fn different_seed_gives_different_state() {
+    let mut a = ring_sim(20, 1500.0, 1);
+    let mut b = ring_sim(20, 1500.0, 2);
+    a.run_for(60.0);
+    b.run_for(60.0);
+    assert_ne!(a.state_hash(), b.state_hash());
+}
+
+/// Queue discharge at a signal: the saturation flow must be near the HCM
+/// base value (baseline Section 9: 1,800-2,000 veh/h/ln, about 1.9 s headway).
+#[test]
+fn signal_saturation_flow() {
+    let (sat, h) = measure_saturation(5);
+    eprintln!("saturation {sat:.0} veh/h, headway {h:.2} s");
+    assert!((1700.0..=2100.0).contains(&sat), "saturation flow {sat:.0} veh/h");
+}
+
+pub fn measure_saturation(seed: u64) -> (f64, f64) {
+    let green = 40.0;
+    let red = 40.0;
+    let (mut sim, l1, l2) = scenarios::signal_approach(400.0, 1, green, red, Params::default(), seed);
+    sim.add_flow(VehicleClass::Car, l1, l2, 1500.0, 0.0, 3600.0);
+    let conn = sim.net.nodes[sim.net.links[l1].to].connectors[0];
+    let mut entries: Vec<f64> = Vec::new();
+    let mut prev_on: Vec<usize> = Vec::new();
+    for _ in 0..(1800.0 / 0.25) as usize {
+        sim.step();
+        let on: Vec<usize> =
+            sim.vehicles.iter().filter(|v| v.alive && (v.route_idx == 1 || v.lane == conn)).map(|v| v.agent_key as usize).collect();
+        for id in &on {
+            if !prev_on.contains(id) {
+                entries.push(sim.time);
+            }
+        }
+        prev_on = on;
+    }
+    assert_eq!(sim.stats.overlaps, 0);
+    // Headways between consecutive entries in the same green, skipping the
+    // first 4 vehicles of each green (start-up lost time, HCM method).
+    let cycle = green + red;
+    let mut heads = Vec::new();
+    let mut idx_in_green = 0;
+    for w in entries.windows(2) {
+        let same_green = ((w[0] - red) / cycle).floor() == ((w[1] - red) / cycle).floor() && w[1] - w[0] < 5.0;
+        if same_green {
+            idx_in_green += 1;
+            if idx_in_green >= 4 {
+                heads.push(w[1] - w[0]);
+            }
+        } else {
+            idx_in_green = 0;
+        }
+    }
+    let h = heads.iter().sum::<f64>() / heads.len().max(1) as f64;
+    (3600.0 / h, h)
+}
+
+#[test]
+fn signal_grid_runs_without_collisions_or_gridlock() {
+    let mut p = Params::default();
+    p.junction.teleport_after = 0.0;
+    let mut g =
+        scenarios::grid(3, 3, 150.0, NodeControl::Signal, vec![LaneSpec::road()], ControlMode::Actuated { passage_time: 3.0 }, p, 7);
+    let entries = g.entries.clone();
+    let exits = g.exits.clone();
+    for (i, &e) in entries.iter().enumerate() {
+        let x = exits[(i + 5) % exits.len()];
+        g.sim.add_flow(VehicleClass::Car, e, x, 120.0, 0.0, 1800.0);
+        let x2 = exits[(i + 7) % exits.len()];
+        g.sim.add_flow(VehicleClass::Bicycle, e, x2, 20.0, 0.0, 1800.0);
+    }
+    let wn = g.walk_nodes.clone();
+    for i in 0..wn.len().min(8) {
+        g.sim.add_ped_flow(wn[i], wn[(i + wn.len() / 2) % wn.len()], 60.0, 0.0, 1800.0);
+    }
+    g.sim.run_for(2400.0);
+    let st = &g.sim.stats;
+    eprintln!("{st:?} active {}", g.sim.active_vehicles());
+    assert_eq!(st.overlaps, 0, "vehicle overlaps");
+    assert_eq!(st.conflict_overlaps, 0, "two vehicles inside one conflict area");
+    assert_eq!(st.ped_conflicts, 0, "vehicle and pedestrian inside one conflict area");
+    assert!(st.arrived as f64 > 0.8 * st.spawned as f64, "arrived {} of {}", st.arrived, st.spawned);
+    assert!(st.ped_arrived > 0);
+    let stuck = g.sim.vehicles.iter().filter(|v| v.alive && v.stuck_time > 300.0).count();
+    assert_eq!(stuck, 0, "vehicles stuck for 5 minutes");
+}
+
+#[test]
+fn priority_junction_minor_road_yields_safely() {
+    let mut t = scenarios::t_junction(Sign::Stop, Params::default(), 3);
+    t.sim.add_flow(VehicleClass::Car, t.west_in, t.east_out, 500.0, 0.0, 1800.0);
+    t.sim.add_flow(VehicleClass::Car, t.east_in, t.west_out, 500.0, 0.0, 1800.0);
+    t.sim.add_flow(VehicleClass::Car, t.south_in, t.west_out, 150.0, 0.0, 1800.0);
+    t.sim.add_flow(VehicleClass::Car, t.south_in, t.east_out, 150.0, 0.0, 1800.0);
+    t.sim.add_flow(VehicleClass::Car, t.west_in, t.south_out, 100.0, 0.0, 1800.0);
+    t.sim.run_for(2100.0);
+    let st = &t.sim.stats;
+    eprintln!("{st:?}");
+    assert_eq!(st.overlaps, 0);
+    assert_eq!(st.conflict_overlaps, 0);
+    assert!(st.arrived as f64 > 0.9 * st.spawned as f64, "arrived {} of {}", st.arrived, st.spawned);
+}
+
+#[test]
+fn all_way_stop_and_uncontrolled_resolve_without_deadlock() {
+    for control in [NodeControl::AllWayStop, NodeControl::Uncontrolled] {
+        let mut g = scenarios::grid(2, 2, 120.0, control, vec![LaneSpec::road()], ControlMode::FixedTime, Params::default(), 9);
+        let entries = g.entries.clone();
+        let exits = g.exits.clone();
+        for (i, &e) in entries.iter().enumerate() {
+            g.sim.add_flow(VehicleClass::Car, e, exits[(i + 3) % exits.len()], 150.0, 0.0, 1200.0);
+        }
+        g.sim.run_for(1800.0);
+        let st = &g.sim.stats;
+        eprintln!("{control:?}: {st:?}");
+        assert_eq!(st.overlaps, 0, "{control:?}");
+        assert_eq!(st.conflict_overlaps, 0, "{control:?}");
+        assert!(st.arrived as f64 > 0.9 * st.spawned as f64, "{control:?}: arrived {} of {}", st.arrived, st.spawned);
+    }
+}
+
+fn assert_safe(sim: &traffic_sim::Simulation, what: &str) {
+    let st = &sim.stats;
+    assert_eq!(st.overlaps, 0, "{what}: vehicle overlaps");
+    assert_eq!(st.conflict_overlaps, 0, "{what}: two vehicles inside one conflict area");
+    assert_eq!(st.ped_conflicts, 0, "{what}: vehicle and pedestrian inside one conflict area");
+    let stuck = sim.vehicles.iter().filter(|v| v.alive && v.stuck_time > 300.0).count();
+    assert_eq!(stuck, 0, "{what}: vehicles stuck for 5 minutes");
+}
+
+#[test]
+fn multilane_max_pressure_grid_with_lane_changes() {
+    let lanes = vec![LaneSpec::road(), LaneSpec::motor()];
+    let mut g = scenarios::grid(
+        3,
+        3,
+        200.0,
+        NodeControl::Signal,
+        lanes,
+        ControlMode::MaxPressure { decision_interval: 5.0, threshold: 2.0 },
+        Params::default(),
+        21,
+    );
+    let entries = g.entries.clone();
+    let exits = g.exits.clone();
+    for (i, &e) in entries.iter().enumerate() {
+        for k in [3, 6, 9] {
+            g.sim.add_flow(VehicleClass::Car, e, exits[(i + k) % exits.len()], 80.0, 0.0, 1800.0);
+        }
+        g.sim.add_flow(VehicleClass::Truck, e, exits[(i + 4) % exits.len()], 15.0, 0.0, 1800.0);
+    }
+    let wn = g.walk_nodes.clone();
+    for i in 0..wn.len().min(6) {
+        g.sim.add_ped_flow(wn[i], wn[(i + wn.len() / 2) % wn.len()], 40.0, 0.0, 1800.0);
+    }
+    g.sim.run_for(2700.0);
+    eprintln!("{:?} active {}", g.sim.stats, g.sim.active_vehicles());
+    assert_safe(&g.sim, "max-pressure grid");
+    assert!(g.sim.stats.lane_changes > 100, "lane changes {}", g.sim.stats.lane_changes);
+    assert!(g.sim.stats.arrived as f64 > 0.95 * g.sim.stats.spawned as f64);
+}
+
+#[test]
+fn zebra_crossings_with_pedestrians_and_left_hand_traffic() {
+    for lht in [false, true] {
+        let mut p = Params::default();
+        p.sim.left_hand_traffic = lht;
+        let mut g = scenarios::grid(2, 2, 150.0, NodeControl::Uncontrolled, vec![LaneSpec::road()], ControlMode::FixedTime, p, 5);
+        let entries = g.entries.clone();
+        let exits = g.exits.clone();
+        for (i, &e) in entries.iter().enumerate() {
+            g.sim.add_flow(VehicleClass::Car, e, exits[(i + 3) % exits.len()], 100.0, 0.0, 1500.0);
+            g.sim.add_flow(VehicleClass::Bicycle, e, exits[(i + 2) % exits.len()], 20.0, 0.0, 1500.0);
+        }
+        let wn = g.walk_nodes.clone();
+        for i in 0..wn.len() {
+            g.sim.add_ped_flow(wn[i], wn[(i + wn.len() / 2) % wn.len()], 30.0, 0.0, 1500.0);
+        }
+        g.sim.run_for(2100.0);
+        eprintln!("lht={lht}: {:?}", g.sim.stats);
+        assert_safe(&g.sim, if lht { "LHT zebra grid" } else { "RHT zebra grid" });
+        assert!(g.sim.stats.ped_arrived as f64 > 0.9 * g.sim.stats.ped_spawned as f64);
+        assert!(g.sim.stats.arrived as f64 > 0.9 * g.sim.stats.spawned as f64);
+    }
+}
+
+#[test]
+fn bus_line_boards_passengers_and_traffic_passes_the_stop() {
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::transit::{Fare, Line};
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let m = b.add_node(Vec2::new(600.0, 0.0), NodeControl::Priority);
+    let e = b.add_node(Vec2::new(1200.0, 0.0), NodeControl::Priority);
+    let l1 = b.add_link(LinkSpec::new(a, m, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let l2 = b.add_link(LinkSpec::new(m, e, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let net = b.build(&p).unwrap();
+    let mut sim = traffic_sim::Simulation::new(net, p, 4);
+    let s1 = sim.add_stop("A", sim.net.links[l1].lanes[0], 300.0, false);
+    let s2 = sim.add_stop("B", sim.net.links[l2].lanes[0], 300.0, true);
+    let line = sim.add_line(Line {
+        id: 0,
+        name: "10".into(),
+        class: VehicleClass::Bus,
+        route: vec![l1, l2],
+        stops: vec![s1, s2],
+        fare: Fare::SmartCard,
+        board_streams: 1,
+        alight_streams: 1,
+        capacity: 80,
+        seats: 30,
+        alight_share: 0.3,
+        signal_priority: false,
+    });
+    sim.set_stop_demand(s1, line, 120.0);
+    sim.set_stop_demand(s2, line, 60.0);
+    sim.add_flow(VehicleClass::Car, l1, l2, 600.0, 0.0, 1800.0);
+    let mut t_next = 0.0;
+    while sim.time < 2400.0 {
+        if sim.time >= t_next && sim.time < 1800.0 {
+            sim.dispatch(line);
+            t_next += 300.0;
+        }
+        sim.step();
+    }
+    eprintln!("{:?}", sim.stats);
+    assert_safe(&sim, "bus corridor");
+    assert!(sim.stats.boardings > 30, "boardings {}", sim.stats.boardings);
+    assert!(sim.stats.alightings > 0);
+    assert!(sim.stats.lane_changes > 0, "cars must pass the stopped bus");
+    assert!(sim.stats.arrived as f64 > 0.95 * sim.stats.spawned as f64);
+}
+
+#[test]
+fn turn_on_red_only_where_allowed() {
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::NetworkBuilder;
+    use traffic_sim::signals::auto_plan;
+    let run = |allowed: bool| -> u64 {
+        let mut p = Params::default();
+        p.signal.turn_on_red = allowed;
+        let mut b = NetworkBuilder::new();
+        let c = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Signal);
+        let w = b.add_node(Vec2::new(-300.0, 0.0), NodeControl::Priority);
+        let e = b.add_node(Vec2::new(300.0, 0.0), NodeControl::Priority);
+        let s = b.add_node(Vec2::new(0.0, -300.0), NodeControl::Priority);
+        let n = b.add_node(Vec2::new(0.0, 300.0), NodeControl::Priority);
+        let (wi, _wo) = b.add_road(w, c, vec![LaneSpec::motor()], 0, 0.0);
+        let (_eo, ei) = b.add_road(c, e, vec![LaneSpec::motor()], 0, 0.0);
+        let (si, _so) = b.add_road(s, c, vec![LaneSpec::motor()], 0, 0.0);
+        let (no, _ni) = b.add_road(c, n, vec![LaneSpec::motor()], 0, 0.0);
+        let _ = (ei, no);
+        let mut net = b.build(&p).unwrap();
+        // East-west first (phase A), so the southern approach starts on red.
+        let mut ctl = auto_plan(&mut net, c, ControlMode::FixedTime, &p);
+        for ph in &mut ctl.phases {
+            ph.green = 40.0;
+        }
+        let mut sim = traffic_sim::Simulation::new(net, p, 8);
+        sim.add_controller(ctl);
+        // Southern approach turning right (near side, RHT) towards the east.
+        sim.add_flow(VehicleClass::Car, si, _eo, 300.0, 0.0, 600.0);
+        sim.add_flow(VehicleClass::Car, wi, _eo, 300.0, 0.0, 600.0);
+        // Count right-turners that enter during red.
+        let mut entered_on_red = 0;
+        let mut prev: Vec<u64> = vec![];
+        for _ in 0..(900.0 / 0.25) as usize {
+            sim.step();
+            let mut now = vec![];
+            for v in sim.vehicles.iter().filter(|v| v.alive) {
+                let l = &sim.net.lanes[v.lane];
+                if l.is_connector() && sim.net.lanes[l.from_lane.unwrap()].link == Some(si) {
+                    now.push(v.agent_key);
+                    if !prev.contains(&v.agent_key) {
+                        let g = l.signal_group.unwrap();
+                        if sim.signals.aspect(g).is_red() {
+                            entered_on_red += 1;
+                        }
+                    }
+                }
+            }
+            prev = now;
+        }
+        assert_safe(&sim, "turn on red");
+        entered_on_red
+    };
+    assert_eq!(run(false), 0, "no turn on red when the region prohibits it");
+    assert!(run(true) > 5, "turn on red after a stop where allowed");
+}
+
+/// Pass 7 validation (06 Section 2.9): mean acceleration from 0 to 40 km/h of
+/// vehicles that start from a standing queue at a signal is about 1.4-1.5 m/s^2
+/// (Long 2000: 1.44; Akcelik & Besley 2001: 1.53). Measured here for the
+/// first vehicle of the queue (1.47 m/s^2 at calibration). Accept 1.3-1.7.
+#[test]
+fn queue_start_acceleration_matches_field_data() {
+    let mut samples = Vec::new();
+    for seed in 1..=4 {
+        let (mut sim, l1, l2) = scenarios::signal_approach(400.0, 1, 40.0, 40.0, Params::default(), seed);
+        sim.add_flow(VehicleClass::Car, l1, l2, 1500.0, 0.0, 3600.0);
+        // Per vehicle key: time it last stood still, and whether it was measured.
+        let mut stood: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+        let mut done: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let v40 = 40.0 / 3.6;
+        for _ in 0..(1200.0 / 0.25) as usize {
+            sim.step();
+            for v in sim.vehicles.iter().filter(|v| v.alive && v.class == VehicleClass::Car) {
+                // Standing at the head of the queue (within 6 m of the stop
+                // line): the first vehicle, whose start no leader limits.
+                // (Vehicles further back are limited by their leaders: the
+                // second vehicle gives about 1.1 m/s^2 here.)
+                let head = v.route_idx == 0 && sim.net.lanes[v.lane].length - v.s < 6.0;
+                if v.v < 0.1 {
+                    if head {
+                        stood.insert(v.agent_key, sim.time);
+                    } else {
+                        stood.remove(&v.agent_key);
+                    }
+                } else if v.v >= v40 && !done.contains(&v.agent_key) {
+                    if let Some(t0) = stood.get(&v.agent_key) {
+                        let dt = sim.time - t0;
+                        // Only uninterrupted starts (no second stop, no long cruise).
+                        if dt < 20.0 {
+                            samples.push(v40 / dt);
+                        }
+                        done.insert(v.agent_key);
+                    }
+                }
+            }
+        }
+    }
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    eprintln!("queue start: {} samples, mean acceleration 0-40 km/h {mean:.2} m/s^2", samples.len());
+    assert!(samples.len() > 20);
+    assert!((1.3..=1.7).contains(&mean), "mean acceleration {mean:.2} m/s^2");
+}

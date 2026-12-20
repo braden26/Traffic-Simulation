@@ -1,0 +1,318 @@
+//! Lane changes (MOBIL and mandatory changes) and lateral motion inside a
+//! lane (micro-vehicles keep to the kerb and pass slower riders).
+
+use crate::car_following::{acc as acc_model, iidm_free};
+use crate::lane_change::{mobil_incentive, mobil_safe, MobilDecision, MobilInput, MobilRule};
+use crate::network::LaneId;
+use crate::sim::{Occ, Simulation};
+use crate::vehicle::{DriverType, Vehicle, VehicleId};
+
+impl Simulation {
+    // ------------------------------------------------------------------
+    // Lane changes (MOBIL + mandatory changes)
+    // ------------------------------------------------------------------
+
+    /// Nearest follower in `lane` behind position `pos` that overlaps laterally with
+    /// a vehicle of the given width at `lat`.
+    fn follower_in(&self, lane: LaneId, pos: f64, me: &Vehicle, lat: f64) -> Option<Occ> {
+        self.occ[lane].iter().find(|o| o.veh != me.id && o.pos <= pos && self.lat_overlap(me, lat, o)).copied()
+    }
+
+    /// Nearest follower that will be behind position `pos` of `lane`: in the
+    /// lane itself, or upstream on a connector into it, or on the connector's
+    /// from-lane with that connector as its plan. Returns the occupancy entry
+    /// with `pos` given in `lane`'s coordinates (negative upstream).
+    fn follower_with_upstream(&self, lane: LaneId, pos: f64, me: &Vehicle, lat: f64) -> Option<Occ> {
+        if let Some(o) = self.follower_in(lane, pos, me, lat) {
+            return Some(o);
+        }
+        let mut best: Option<Occ> = None;
+        let consider = |o: &Occ, offset: f64, best: &mut Option<Occ>| {
+            let e = Occ { pos: o.pos - offset, ..*o };
+            if best.is_none_or(|b| e.pos > b.pos) {
+                *best = Some(e);
+            }
+        };
+        for &c in &self.net.lanes[lane].prev {
+            let cl = self.net.lanes[c].length;
+            if let Some(o) = self.occ[c].iter().find(|o| o.main && o.veh != me.id && self.lat_overlap(me, lat, o)) {
+                consider(o, cl, &mut best);
+                continue;
+            }
+            if !self.net.lanes[c].is_connector() {
+                continue;
+            }
+            let Some(from) = self.net.lanes[c].from_lane else { continue };
+            let fl = self.net.lanes[from].length;
+            if let Some(o) = self.occ[from]
+                .iter()
+                .find(|o| o.main && o.veh != me.id && self.vehicles[o.veh].plan_next == Some(c) && self.lat_overlap(me, lat, o))
+            {
+                consider(o, cl + fl, &mut best);
+            }
+        }
+        best
+    }
+
+    pub(crate) fn lane_changes(&mut self) -> bool {
+        let mp = self.params.mobil.clone();
+        let mut changes: Vec<(VehicleId, LaneId, f64)> = Vec::new();
+        // Claimed intervals in target lanes this step: (lane, rear, front).
+        let mut claims: Vec<(LaneId, f64, f64)> = Vec::new();
+        let mut courtesy = Vec::new();
+        for id in 0..self.vehicles.len() {
+            let v = &self.vehicles[id];
+            if !v.alive || !v.class.can_change_lane() || v.lc_from.is_some() || v.committed.is_some() {
+                continue;
+            }
+            if v.transit.as_ref().is_some_and(|t| t.dwell.is_some()) {
+                continue;
+            }
+            let l = &self.net.lanes[v.lane];
+            if l.is_connector() || v.rear() < 0.0 || self.time - v.last_lc_time < mp.cooldown {
+                continue;
+            }
+            let remaining = l.length - v.s;
+            let (cur_cost, cur_dir) = self.lane_cost(id, v.lane);
+            let a_self = self.accel[id];
+            let old_follower = self.follower_in(v.lane, v.s, v, v.lat);
+            let mut best: Option<(f64, LaneId)> = None;
+            for (nb, side) in [(l.inner, 1.0), (l.outer, -1.0)] {
+                let Some(n) = nb else { continue };
+                let nl = &self.net.lanes[n];
+                if !nl.allows(v.class.mask()) {
+                    continue;
+                }
+                let (n_cost, _) = self.lane_cost(id, n);
+                let mandatory = cur_cost > 0 && n_cost < cur_cost && (side as i32) == cur_dir;
+                if n_cost > cur_cost && remaining < mp.mandatory_horizon * (n_cost as f64 + 1.0) {
+                    continue;
+                }
+                // A transit vehicle does not leave the lane of its next stop.
+                if n_cost > cur_cost && v.transit.is_some() {
+                    continue;
+                }
+                if !mandatory && remaining < 20.0 {
+                    continue;
+                }
+                let scale = nl.length / l.length;
+                let pos_n = v.s * scale;
+                let lat_n = if v.class.is_micro() { self.kerb_lat(n, v.driver.width) } else { 0.0 };
+                // Body must fit: no lateral+longitudinal overlap in the target lane.
+                let blocked = self.occ[n].iter().any(|o| {
+                    o.veh != id && o.pos > pos_n - v.driver.length - 0.5 && o.pos - o.len < pos_n + 0.5 && self.lat_overlap(v, lat_n, o)
+                });
+                if blocked || claims.iter().any(|&(cl, r, f)| cl == n && r < pos_n + 2.0 && f > pos_n - v.driver.length - 2.0) {
+                    if mandatory {
+                        courtesy.push((n, id));
+                    }
+                    continue;
+                }
+                let (a_new, _) = self.path_accel(id, n, pos_n, lat_n);
+                let nf = self.follower_with_upstream(n, pos_n, v, lat_n);
+                let (a_nf, a_nf_new) = match nf {
+                    Some(o) => {
+                        let f = &self.vehicles[o.veh];
+                        let p = f.driver.idm();
+                        let v0 = f.driver.desired_speed(nl.speed_limit);
+                        let gap = pos_n - v.driver.length - o.pos;
+                        let an = acc_model(&p, f.v, v0, gap, v.v, a_self);
+                        (self.accel[o.veh], an.min(self.accel[o.veh]))
+                    }
+                    None => (0.0, 0.0),
+                };
+                let (a_of, a_of_new) = match old_follower {
+                    Some(o) => {
+                        let f = &self.vehicles[o.veh];
+                        let p = f.driver.idm();
+                        let v0 = f.driver.desired_speed(l.speed_limit);
+                        // Without me, the old follower follows my leader (if any).
+                        let lead = self.occ[v.lane].iter().rev().find(|x| x.veh != id && x.pos > v.s && self.lat_overlap(f, o.lat, x));
+                        let an = match lead {
+                            Some(x) => acc_model(&p, f.v, v0, x.pos - x.len - o.pos, x.v, x.a),
+                            None => iidm_free(&p, f.v, v0),
+                        };
+                        (self.accel[o.veh], an)
+                    }
+                    None => (0.0, 0.0),
+                };
+                let input = MobilInput {
+                    a_self,
+                    a_self_new: a_new,
+                    a_old_follower: a_of,
+                    a_old_follower_new: a_of_new,
+                    a_new_follower: a_nf,
+                    a_new_follower_new: a_nf_new,
+                };
+                // Route bias [D]: a lane that needs more changes later is less attractive.
+                let mut bias = 0.0;
+                if n_cost > cur_cost {
+                    bias -= 0.5 * (n_cost - cur_cost) as f64;
+                }
+                let rule = match (mp.keep_side_law, side < 0.0) {
+                    (false, _) => MobilRule::Symmetric,
+                    (true, true) => MobilRule::ToKerb { a_bias: mp.a_bias },
+                    (true, false) => MobilRule::ToCentre { a_bias: mp.a_bias },
+                };
+                let b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
+                let dec = MobilDecision {
+                    politeness: v.driver.politeness,
+                    b_safe: b_safe * self.params.weather.decel_factor,
+                    a_thr: mp.a_thr,
+                    bias,
+                    rule,
+                };
+                if !mobil_safe(&input, &dec) {
+                    if mandatory {
+                        courtesy.push((n, id));
+                    }
+                    continue;
+                }
+                let score = if mandatory {
+                    // Urgency grows near the lane end.
+                    100.0 + 1000.0 / remaining.max(1.0)
+                } else {
+                    mobil_incentive(&input, &dec)
+                };
+                if score > 0.0 && best.is_none_or(|(s, _)| score > s) {
+                    best = Some((score, n));
+                }
+            }
+            if let Some((_, n)) = best {
+                let scale = self.net.lanes[n].length / l.length;
+                let pos_n = v.s * scale;
+                claims.push((n, pos_n - v.driver.length, pos_n));
+                changes.push((id, n, pos_n));
+            }
+        }
+        self.courtesy = courtesy;
+        let any = !changes.is_empty();
+        for (id, n, pos_n) in changes {
+            let old = self.vehicles[id].lane;
+            let side = if self.net.lanes[old].inner == Some(n) { 1.0 } else { -1.0 };
+            let spacing = self.net.lane_spacing(old, n);
+            let v = &mut self.vehicles[id];
+            v.lc_from = Some(old);
+            v.lc_side = side;
+            v.lane = n;
+            v.s = pos_n;
+            v.lat -= side * spacing;
+            v.last_lc_time = self.time;
+            v.tail = [None, None];
+            self.stats.lane_changes += 1;
+            let pn = self.next_on_route(id, n, self.vehicles[id].route_idx);
+            self.vehicles[id].plan_next = pn;
+        }
+        any
+    }
+
+    // ------------------------------------------------------------------
+    // Lateral motion
+    // ------------------------------------------------------------------
+
+    pub(crate) fn lateral_update(&mut self, dt: f64) {
+        for id in 0..self.vehicles.len() {
+            if !self.vehicles[id].alive {
+                continue;
+            }
+            let v = &self.vehicles[id];
+            let lane = v.lane;
+            let micro = v.class.is_micro();
+            let target = if micro { self.micro_lat_target(id) } else { 0.0 };
+            let rate = if let Some(from) = v.lc_from {
+                self.net.lane_spacing(from, lane) / v.driver.lc_duration.max(0.5)
+            } else if micro {
+                self.params.cyclist.lateral_speed
+            } else {
+                1.0
+            };
+            let dl = target - v.lat;
+            let step = rate * dt;
+            let new_lat = if dl.abs() <= step { target } else { v.lat + step * dl.signum() };
+            // Micro-vehicles never move sideways into another road user.
+            if micro && v.lc_from.is_none() && !self.lat_free(id, new_lat) {
+                continue;
+            }
+            let v = &mut self.vehicles[id];
+            v.lat = new_lat;
+            if v.lc_from.is_some() && (v.lat - target).abs() < 0.05 {
+                v.lc_from = None;
+            }
+        }
+    }
+
+    /// In-lane lateral target of a bicycle or e-scooter: keep to the kerb,
+    /// move out to pass a slower rider when the lane is wide enough.
+    fn micro_lat_target(&self, id: VehicleId) -> f64 {
+        let v = &self.vehicles[id];
+        let l = &self.net.lanes[v.lane];
+        let kerb = self.kerb_lat(v.lane, v.driver.width);
+        if v.lc_from.is_some() || l.is_connector() {
+            // No passing inside junctions or during a lane change: go to the kerb
+            // position when that does not cut into someone alongside.
+            return if self.lat_free(id, kerb) { kerb } else { v.lat };
+        }
+        let max_lat = l.width / 2.0 - v.driver.width / 2.0 - 0.1;
+        let (a_kerb, _) = self.path_accel(id, v.lane, v.s, kerb);
+        let mut best = (a_kerb + 0.15, kerb); // small preference for the kerb position
+                                              // Candidate: pass the nearest slower leader.
+        let leader = self.occ[v.lane].iter().rev().find(|o| o.veh != id && o.pos > v.s && self.lat_overlap(v, kerb, o));
+        let mut cands = vec![v.lat];
+        if let Some(o) = leader {
+            let pass = o.lat + (o.width + v.driver.width) / 2.0 + self.params.cyclist.bike_bike_clearance + 0.05;
+            if pass <= max_lat {
+                cands.push(pass);
+            }
+        }
+        for c in cands {
+            if (c - kerb).abs() < 1e-6 || c > max_lat + 1e-9 {
+                continue;
+            }
+            if !self.lat_free(id, c) {
+                continue;
+            }
+            let (a, _) = self.path_accel(id, v.lane, v.s, c);
+            if a > best.0 + 0.2 {
+                best = (a, c);
+            }
+        }
+        // Moving back to the kerb must not cut into someone alongside.
+        if (best.1 - kerb).abs() < 1e-6 && !self.lat_free(id, kerb) {
+            return v.lat;
+        }
+        best.1
+    }
+
+    /// True if no road user overlaps the swept area when moving to `lat`.
+    fn lat_free(&self, id: VehicleId, lat: f64) -> bool {
+        let v = &self.vehicles[id];
+        let lo = v.lat.min(lat);
+        let hi = v.lat.max(lat);
+        // The body is on the current lane and may extend back over tail lanes.
+        let mut lanes = vec![(v.lane, v.s)];
+        let mut offset = 0.0;
+        for t in v.tail.iter().flatten() {
+            if v.s - v.driver.length + offset >= 0.0 {
+                break;
+            }
+            offset += self.net.lanes[*t].length;
+            lanes.push((*t, v.s + offset));
+        }
+        for (lane, front) in lanes {
+            let blocked = self.occ[lane].iter().any(|o| {
+                if o.veh == id || !(o.pos > front - v.driver.length - 1.0 && o.pos - o.len < front + 1.0) {
+                    return false;
+                }
+                let half = (o.width + v.driver.width) / 2.0 + 0.2;
+                let touches = o.lat + half > lo && o.lat - half < hi;
+                // Moving straight away from someone is always allowed.
+                let away = (lat - o.lat).abs() > (v.lat - o.lat).abs() && (lat - o.lat).signum() == (v.lat - o.lat).signum();
+                touches && !away
+            });
+            if blocked {
+                return false;
+            }
+        }
+        true
+    }
+}

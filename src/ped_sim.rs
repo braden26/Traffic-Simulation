@@ -1,0 +1,557 @@
+//! Pedestrian movement and crossing permission, and signal detection.
+
+use crate::car_following::time_to_cover;
+use crate::geom::Vec2;
+use crate::junction::ped_window;
+use crate::network::{CrossingControl, CrossingId, PathRef, WalkNodeId};
+use crate::pedestrian::{ttc_force, weidmann_factor, Ped, PedState};
+use crate::rng::{keyed_u01, stream, SplitMix64};
+use crate::routing::walk_path;
+use crate::signals::{Aspect, GroupDemand};
+use crate::sim::{PedOcc, Simulation};
+
+/// Time after which an unused crossing commit expires (s). [D]
+const COMMIT_EXPIRY: f64 = 4.0;
+
+impl Simulation {
+    /// Poisson pedestrian flow (persons/h) between two walk nodes.
+    pub fn add_ped_flow(&mut self, from: WalkNodeId, to: WalkNodeId, per_hour: f64, start: f64, end: f64) {
+        self.ped_flows.push((from, to, per_hour / 3600.0, start, end));
+    }
+
+    /// Spawn one pedestrian now. Returns its id, or None if no path exists.
+    pub fn spawn_ped(&mut self, from: WalkNodeId, to: WalkNodeId, dest_stop: Option<usize>) -> Option<usize> {
+        let path = walk_path(&self.net, from, to)?;
+        if path.is_empty() {
+            return None;
+        }
+        let key = self.stats.ped_spawned;
+        let mut rng = SplitMix64::keyed(&[self.seed, stream::PED_PARAMS, key]);
+        let pp = &self.params.pedestrian;
+        let v_pref = pp.speed.sample(&mut rng);
+        let mut path_from = Vec::with_capacity(path.len());
+        let mut cur = from;
+        for &e in &path {
+            path_from.push(cur);
+            cur = self.net.walk_edges[e].other(cur);
+        }
+        // Small lateral spread on the first edge.
+        let e0 = &self.net.walk_edges[path[0]];
+        let lat = (rng.unit() - 0.5) * (e0.width - 2.0 * pp.radius).max(0.0) * 0.8;
+        let start = self.net.walk_nodes[from].pos;
+        let dir = (self.net.walk_nodes[e0.other(from)].pos - start).normalized();
+        let pos = start + dir.perp_left() * lat;
+        let id = self.peds.iter().position(|p| !p.alive).unwrap_or(self.peds.len());
+        let ped = Ped {
+            id,
+            key,
+            alive: true,
+            pos,
+            vel: dir * v_pref * 0.5,
+            radius: pp.radius,
+            v_pref,
+            path,
+            path_from,
+            edge_idx: 0,
+            state: PedState::Walking,
+            committed: None,
+            commit_time: 0.0,
+            dest: to,
+            depart_time: self.time,
+            violator: false,
+            dest_stop,
+        };
+        if id == self.peds.len() {
+            self.peds.push(ped);
+        } else {
+            self.peds[id] = ped;
+        }
+        self.stats.ped_spawned += 1;
+        Some(id)
+    }
+
+    /// Walking direction and progress of a pedestrian on its current edge.
+    fn ped_edge_frame(&self, p: &Ped) -> (usize, bool, f64, f64) {
+        let e = p.path[p.edge_idx];
+        let edge = &self.net.walk_edges[e];
+        let forward = p.path_from[p.edge_idx] == edge.a;
+        let (s, lat) = edge.geom.project(p.pos);
+        let len = edge.geom.length();
+        let s_dir = if forward { s } else { len - s };
+        (e, forward, s_dir, lat)
+    }
+
+    pub(crate) fn build_crossing_occ(&mut self) {
+        for c in &mut self.crossing_occ {
+            c.clear();
+        }
+        for p in &self.peds {
+            if !p.alive {
+                continue;
+            }
+            let (e, forward, s_dir, _) = self.ped_edge_frame(p);
+            let edge = &self.net.walk_edges[e];
+            let speed = p.vel.length().max(0.1);
+            if let Some(x) = edge.crossing {
+                let len = edge.geom.length();
+                let s = if forward { s_dir } else { len - s_dir };
+                self.crossing_occ[x].push(PedOcc {
+                    ped: p.id,
+                    s,
+                    dir: if forward { 1.0 } else { -1.0 },
+                    speed: speed.max(p.v_pref * 0.8),
+                    radius: p.radius,
+                    on: true,
+                    committed: true,
+                    waiting: false,
+                });
+                continue;
+            }
+            // Next edge is a crossing: waiting or committed at the kerb.
+            if p.edge_idx + 1 < p.path.len() {
+                let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
+                if let Some(x) = ne.crossing {
+                    let len_here = edge.geom.length();
+                    let remaining = len_here - s_dir;
+                    let near = remaining < 3.0 || remaining / p.v_pref.max(0.3) < 2.0;
+                    if !near && p.committed.is_none() {
+                        continue;
+                    }
+                    let fwd = p.path_from[p.edge_idx + 1] == ne.a;
+                    let len = ne.geom.length();
+                    // Not yet on the crossing: s is before its start.
+                    let s_dir_c = -remaining.max(0.0);
+                    let s = if fwd { s_dir_c } else { len - s_dir_c };
+                    self.crossing_occ[x].push(PedOcc {
+                        ped: p.id,
+                        s,
+                        dir: if fwd { 1.0 } else { -1.0 },
+                        speed: p.v_pref,
+                        radius: p.radius,
+                        on: false,
+                        committed: p.committed == Some(x),
+                        waiting: p.committed != Some(x),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Can pedestrian `pid` step onto crossing `x` now?
+    fn ped_may_commit(&self, pid: usize, x: CrossingId, wait: f64) -> (bool, bool) {
+        let p = &self.peds[pid];
+        let cr = &self.net.crossings[x];
+        let pp = &self.params.pedestrian;
+        let h = self.params.junction.conflict_headway;
+        let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
+        let fwd = p.path_from[p.edge_idx + 1] == ne.a;
+        let me = PedOcc {
+            ped: pid,
+            s: if fwd { 0.0 } else { cr.length },
+            dir: if fwd { 1.0 } else { -1.0 },
+            speed: p.v_pref,
+            radius: p.radius,
+            on: false,
+            committed: true,
+            waiting: false,
+        };
+        // Signal.
+        let mut gap_rule = cr.control == CrossingControl::Uncontrolled;
+        let mut violation = false;
+        if let Some(g) = cr.signal_group {
+            match self.signals.aspect(g) {
+                Aspect::Green => {}
+                Aspect::Amber => return (false, false),
+                Aspect::Red | Aspect::RedAmber => {
+                    if !self.ped_red_violator(pid, wait) {
+                        return (false, false);
+                    }
+                    gap_rule = true;
+                    violation = true;
+                }
+            }
+        }
+        // Critical headway (HCM, pass 7 Section 2.1): t_c = L / S_p + t_s with
+        // the pedestrian's own speed; a group needs t_c + 2 (N_p - 1), where
+        // N_p = max(N_c / (W_c / 8 ft), 1) rows. N_c = pedestrians waiting at
+        // this kerb in my direction (me included).
+        let n_c = 1 + self.crossing_occ[x].iter().filter(|o| o.ped != pid && o.waiting && o.dir == me.dir).count();
+        let rows = (n_c as f64 / (cr.width / pp.group_row_width).max(1e-6)).max(1.0);
+        let t_c = cr.length / p.v_pref + pp.crossing_start_time + pp.group_row_time * (rows - 1.0);
+        for k in &cr.conflicts {
+            let PathRef::Lane(c) = k.other else { continue };
+            let Some(mine) = ped_window(&me, k.my_begin, k.my_end, cr.length) else { continue };
+            for u in self.users_of_connector(c) {
+                let w = &self.vehicles[u];
+                let Some(win) = self.vehicle_window(u, c, k.other_begin, k.other_end, true) else { continue };
+                let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
+                if committed {
+                    if win.overlaps(&mine, h) {
+                        return (false, false);
+                    }
+                    continue;
+                }
+                if gap_rule {
+                    // A stopped vehicle that has not committed is yielding (or
+                    // waiting itself): it cannot reach the crossing first,
+                    // because it may only commit when my window is clear.
+                    if w.v < 0.5 {
+                        continue;
+                    }
+                    if win.t_in < t_c {
+                        return (false, false);
+                    }
+                } else {
+                    // Priority crossing: avoid vehicles that cannot stop.
+                    let d = self.dist_to_connector(u, c).unwrap_or(0.0) + k.other_begin;
+                    // Stopping distance at 3 m/s2 plus 0.5 s reaction; a stopped
+                    // vehicle can always stay stopped.
+                    let can_stop = w.v < 0.5 || d > w.v * w.v / (2.0 * 3.0) + 0.5 * w.v;
+                    if !can_stop && win.overlaps(&mine, h) {
+                        return (false, false);
+                    }
+                }
+            }
+        }
+        (true, violation)
+    }
+
+    /// Red-light crossing decision (pass 4 Section 3): early impatience in the
+    /// first 10 s, then a hazard rate after 20 s of waiting.
+    fn ped_red_violator(&self, pid: usize, wait: f64) -> bool {
+        let p = &self.peds[pid];
+        if p.violator {
+            return true;
+        }
+        let pp = &self.params.pedestrian;
+        let u_early = keyed_u01(self.seed, stream::PED_VIOLATION, p.key, 0);
+        if wait < 10.0 && u_early < pp.red_violation_early {
+            // Tolerance spread over the first 10 s.
+            return wait >= 10.0 * u_early / pp.red_violation_early;
+        }
+        if wait > 20.0 {
+            let u = keyed_u01(self.seed, stream::PED_VIOLATION, p.key, self.tick);
+            return u < pp.red_violation_late_rate * self.params.sim.dt;
+        }
+        false
+    }
+
+    pub(crate) fn update_peds(&mut self, dt: f64) {
+        let pp = self.params.pedestrian.clone();
+        let n = self.peds.len();
+        if n == 0 {
+            return;
+        }
+        // Spatial hash grid.
+        let cell = pp.neighbour_radius.max(1.0);
+        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        for p in &self.peds {
+            if p.alive {
+                let key = ((p.pos.x / cell).floor() as i64, (p.pos.y / cell).floor() as i64);
+                grid.entry(key).or_default().push(p.id);
+            }
+        }
+        // Crossing permissions (sequential, deterministic).
+        for pid in 0..n {
+            if !self.peds[pid].alive {
+                continue;
+            }
+            // A commit expires if the pedestrian has not stepped onto the
+            // crossing in time (blocked at the kerb, e.g. by people waiting in
+            // front): it decides again, so vehicles do not wait for ever.
+            if self.peds[pid].committed.is_some() && self.time - self.peds[pid].commit_time > COMMIT_EXPIRY {
+                self.peds[pid].committed = None;
+            }
+            let p = &self.peds[pid];
+            if p.committed.is_some() || p.edge_idx + 1 >= p.path.len() {
+                continue;
+            }
+            let (_, _, s_dir, _) = self.ped_edge_frame(p);
+            let e = p.path[p.edge_idx];
+            let len = self.net.walk_edges[e].geom.length();
+            let ne = p.path[p.edge_idx + 1];
+            let Some(x) = self.net.walk_edges[ne].crossing else { continue };
+            let remaining = len - s_dir;
+            if remaining > 1.5 {
+                continue;
+            }
+            let since = match p.state {
+                PedState::Waiting { since, .. } => since,
+                _ => {
+                    let t = self.time;
+                    self.peds[pid].state = PedState::Waiting { crossing: x, since: t };
+                    t
+                }
+            };
+            let wait = self.time - since;
+            let (ok, violation) = self.ped_may_commit(pid, x, wait);
+            if ok {
+                if violation && !self.peds[pid].violator {
+                    self.stats.ped_red_violations += 1;
+                    self.peds[pid].violator = true;
+                }
+                self.peds[pid].committed = Some(x);
+                self.peds[pid].commit_time = self.time;
+                self.peds[pid].state = PedState::Walking;
+                // Make the commit visible to vehicles deciding later this step.
+                self.build_crossing_occ();
+            }
+        }
+        // Forces.
+        let mut acc = vec![Vec2::ZERO; n];
+        let mut hold: Vec<Option<f64>> = vec![None; n];
+        for pid in 0..n {
+            let p = &self.peds[pid];
+            if !p.alive {
+                continue;
+            }
+            let (e, forward, s_dir, _) = self.ped_edge_frame(p);
+            let edge = &self.net.walk_edges[e];
+            let len = edge.geom.length();
+            // Local density in a 1.5 m radius.
+            let mut count = 0usize;
+            let key = ((p.pos.x / cell).floor() as i64, (p.pos.y / cell).floor() as i64);
+            let mut force = Vec2::ZERO;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(list) = grid.get(&(key.0 + dx, key.1 + dy)) {
+                        for &j in list {
+                            if j == pid {
+                                continue;
+                            }
+                            let q = &self.peds[j];
+                            let dist = q.pos.distance(p.pos);
+                            if dist < 1.5 {
+                                count += 1;
+                            }
+                            if dist < 1e-9 {
+                                // Same point: push the two apart in opposite
+                                // directions (by id), so they can separate.
+                                let sgn = if pid < j { 1.0 } else { -1.0 };
+                                force = force + Vec2::new(sgn * 50.0 * (p.radius + q.radius), 0.0);
+                            } else if dist < pp.neighbour_radius {
+                                force = force + ttc_force(p.pos, p.vel, p.radius, q.pos, q.vel, q.radius, &pp);
+                            }
+                        }
+                    }
+                }
+            }
+            let fl = force.length();
+            if fl > pp.max_accel {
+                force = force * (pp.max_accel / fl);
+            }
+            let density = (count as f64 + 1.0) / (std::f64::consts::PI * 1.5 * 1.5);
+            let v_des_mag = p.v_pref * weidmann_factor(density, &pp);
+            // Target point: lookahead along the path; stop at the kerb if the
+            // next edge is an uncommitted crossing.
+            let at_kerb_stop =
+                p.edge_idx + 1 < p.path.len() && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some() && p.committed.is_none();
+            let look = 1.5;
+            let target = if s_dir + look <= len || at_kerb_stop || p.edge_idx + 1 >= p.path.len() {
+                let s_t = (s_dir + look).min(len);
+                let s_geom = if forward { s_t } else { len - s_t };
+                edge.geom.point_at(s_geom)
+            } else {
+                let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
+                let nfwd = p.path_from[p.edge_idx + 1] == ne.a;
+                let s_t = (s_dir + look - len).min(ne.geom.length());
+                ne.geom.point_at(if nfwd { s_t } else { ne.geom.length() - s_t })
+            };
+            let mut dir = (target - p.pos).normalized();
+            let mut speed = v_des_mag;
+            if at_kerb_stop {
+                let remaining = (len - s_dir - 0.3).max(0.0);
+                speed = speed.min(remaining / pp.relaxation_time.max(0.1));
+                if remaining < 0.05 {
+                    dir = Vec2::ZERO;
+                }
+            }
+            // Safety net on a crossing: do not step into a lane strip that a
+            // vehicle body occupies now (the vehicle may have slowed after the
+            // commit). Wait at the strip edge until it is clear.
+            if let Some(x) = edge.crossing {
+                for k in &self.net.crossings[x].conflicts {
+                    let PathRef::Lane(c) = k.other else { continue };
+                    let (zb, ze) = if forward { (k.my_begin, k.my_end) } else { (len - k.my_end, len - k.my_begin) };
+                    let front = s_dir + p.radius;
+                    if front > zb + 0.05 || zb - front > 1.5 {
+                        continue; // inside already (keep clearing) or not near yet
+                    }
+                    // Time for me to clear the strip if I go on now.
+                    let t_clear = (ze - (s_dir - p.radius)) / p.v_pref.max(0.5);
+                    let h = self.params.junction.conflict_headway;
+                    let vehicle_due = self.users_of_connector(c).into_iter().any(|u| {
+                        let w = &self.vehicles[u];
+                        let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
+                        committed && self.vehicle_window(u, c, k.other_begin, k.other_end, true).is_some_and(|win| win.t_in < t_clear + h)
+                    });
+                    if vehicle_due || self.path_occupied(PathRef::Lane(c), k.other_begin, k.other_end, usize::MAX) {
+                        let st = zb - p.radius - 0.05;
+                        hold[pid] = Some(hold[pid].map_or(st, |h: f64| h.min(st)));
+                    }
+                }
+                if let Some(st) = hold[pid] {
+                    let remaining = (st - s_dir).max(0.0);
+                    speed = speed.min(remaining / pp.relaxation_time.max(0.1));
+                    if remaining < 0.05 {
+                        dir = Vec2::ZERO;
+                    }
+                }
+            }
+            let goal = (dir * speed - p.vel) * (1.0 / pp.relaxation_time);
+            acc[pid] = goal + force;
+        }
+        // Integrate and constrain to the corridor.
+        for pid in 0..n {
+            if !self.peds[pid].alive {
+                continue;
+            }
+            let (e, forward, _, _) = self.ped_edge_frame(&self.peds[pid]);
+            let p = &mut self.peds[pid];
+            p.vel = p.vel + acc[pid] * dt;
+            let vmax = 1.5 * p.v_pref;
+            let sp = p.vel.length();
+            if sp > vmax {
+                p.vel = p.vel * (vmax / sp);
+            }
+            p.pos = p.pos + p.vel * dt;
+            let edge = &self.net.walk_edges[e];
+            // Keep the body within the walkway: at most `half` from the nearest
+            // point of the edge (a strip along the edge, a disc beyond its
+            // ends, so a pedestrian beside an end is not pulled back along it).
+            let (s, _) = edge.geom.project(p.pos);
+            let half = (edge.width / 2.0 - p.radius).max(0.0);
+            let q = edge.geom.point_at(s);
+            let off = p.pos - q;
+            let dist = off.length();
+            if dist > half && dist > 1e-9 {
+                let nrm = off * (1.0 / dist);
+                p.pos = q + nrm * half;
+                // Remove the outward velocity component.
+                let vn = p.vel.dot(nrm);
+                if vn > 0.0 {
+                    p.vel = p.vel - nrm * vn;
+                }
+            }
+            // Hard stop at the kerb before an uncommitted crossing: crowd
+            // forces must not push a waiting pedestrian onto the carriageway.
+            if p.committed.is_none() && p.edge_idx + 1 < p.path.len() && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some() {
+                let len = edge.geom.length();
+                let (s_now, lat_now) = edge.geom.project(p.pos);
+                let s_dir_now = if forward { s_now } else { len - s_now };
+                let st = len - 0.25;
+                if s_dir_now > st {
+                    let s_geom = if forward { st } else { len - st };
+                    let t = edge.geom.tangent_at(s_geom);
+                    p.pos = edge.geom.point_at(s_geom) + t.perp_left() * lat_now.clamp(-half, half);
+                    let vt = p.vel.dot(t);
+                    if vt * (if forward { 1.0 } else { -1.0 }) > 0.0 {
+                        p.vel = p.vel - t * vt;
+                    }
+                }
+            }
+            // Hard stop at a held strip edge.
+            if let Some(st) = hold[pid] {
+                let (s_now, _) = edge.geom.project(p.pos);
+                let s_dir_now = if forward { s_now } else { edge.geom.length() - s_now };
+                if s_dir_now > st {
+                    let s_geom = if forward { st } else { edge.geom.length() - st };
+                    let (_, lat_now) = edge.geom.project(p.pos);
+                    let t = edge.geom.tangent_at(s_geom);
+                    p.pos = edge.geom.point_at(s_geom) + t.perp_left() * lat_now;
+                    let vt = p.vel.dot(t);
+                    if vt * (if forward { 1.0 } else { -1.0 }) > 0.0 {
+                        p.vel = p.vel - t * vt;
+                    }
+                }
+            }
+        }
+        // Edge transitions and arrivals.
+        for pid in 0..n {
+            if !self.peds[pid].alive {
+                continue;
+            }
+            loop {
+                let p = &self.peds[pid];
+                let (e, fwd, s_dir, _) = self.ped_edge_frame(p);
+                let we = &self.net.walk_edges[e];
+                let len = we.geom.length();
+                // End reached: by arc length, or by distance to the end node
+                // (on short corner edges the projection can stay at the start
+                // while crowd forces hold the pedestrian beside the end).
+                let end_pos = self.net.walk_nodes[if fwd { we.b } else { we.a }].pos;
+                if s_dir < len - 0.3 && p.pos.distance(end_pos) > (we.width / 2.0).max(0.6) {
+                    break;
+                }
+                if p.edge_idx + 1 >= p.path.len() {
+                    // Arrived. (A pedestrian bound for a transit stop joins it
+                    // through the stop's own passenger demand.)
+                    self.peds[pid].alive = false;
+                    self.stats.ped_arrived += 1;
+                    break;
+                }
+                let ne = p.path[p.edge_idx + 1];
+                if let Some(x) = self.net.walk_edges[ne].crossing {
+                    if p.committed != Some(x) {
+                        break; // wait at the kerb
+                    }
+                }
+                let leaving_crossing = self.net.walk_edges[e].crossing.is_some();
+                let p = &mut self.peds[pid];
+                p.edge_idx += 1;
+                if leaving_crossing {
+                    p.violator = false;
+                }
+                if self.net.walk_edges[ne].crossing.is_some() {
+                    p.state = PedState::Crossing { crossing: self.net.walk_edges[ne].crossing.unwrap() };
+                    p.committed = None;
+                } else {
+                    p.state = PedState::Walking;
+                }
+            }
+        }
+    }
+
+    /// Signal detection for all groups, then advance the controllers.
+    pub(crate) fn update_signals(&mut self, dt: f64) {
+        let ng = self.net.signal_groups.len();
+        self.signals.sync_groups(&self.net);
+        let mut d = vec![GroupDemand::default(); ng];
+        for g in 0..ng {
+            let def = &self.net.signal_groups[g];
+            for &c in &def.connectors {
+                let from = self.net.lanes[c].from_lane.unwrap();
+                let to = self.net.lanes[c].to_lane.unwrap();
+                let flen = self.net.lanes[from].length;
+                let mut q_in = 0.0;
+                for o in &self.occ[from] {
+                    if !o.main || self.vehicles[o.veh].plan_next != Some(c) {
+                        continue;
+                    }
+                    let dist = flen - o.pos;
+                    let w = &self.vehicles[o.veh];
+                    if dist < 150.0 {
+                        d[g].vehicles += 1;
+                        q_in += 1.0;
+                    }
+                    if dist < 40.0 {
+                        d[g].in_passage_zone = true;
+                    }
+                    if let Some(t) = &w.transit {
+                        if self.lines[t.line].signal_priority && time_to_cover(dist, w.v, 0.0, w.v.max(1.0)) < 20.0 {
+                            d[g].transit = true;
+                        }
+                    }
+                }
+                let q_out = self.occ[to].iter().filter(|o| o.main && o.pos < 150.0).count() as f64;
+                d[g].pressure += q_in - q_out;
+            }
+            for &x in &def.crossings {
+                d[g].peds += self.crossing_occ[x].iter().filter(|p| p.waiting).count() as u32;
+            }
+            d[g].pressure += 0.5 * d[g].peds as f64;
+        }
+        self.group_demand = d.clone();
+        self.signals.step(dt, &d);
+    }
+}

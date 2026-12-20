@@ -1,0 +1,3 @@
+# Default rustfmt style for the crates in this folder (the view crate is
+# formatted with the defaults). The root rustfmt.toml applies to the core.
+edition = "2021"

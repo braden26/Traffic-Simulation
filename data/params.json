@@ -1,0 +1,433 @@
+{
+  "sim": {
+    "dt": 0.25,
+    "left_hand_traffic": false
+  },
+  "car": {
+    "v0_factor": {
+      "mean": 1.0,
+      "sd": 0.1,
+      "min": 0.8,
+      "max": 1.2
+    },
+    "v_max": {
+      "mean": 50.0,
+      "sd": 0.0,
+      "min": 50.0,
+      "max": 50.0
+    },
+    "time_gap": {
+      "mean": 1.0,
+      "sd": 0.25,
+      "min": 0.8,
+      "max": 2.0
+    },
+    "min_gap": 2.0,
+    "accel": {
+      "mean": 1.6,
+      "sd": 0.15,
+      "min": 1.0,
+      "max": 2.2
+    },
+    "decel": 2.0,
+    "delta": 4.0,
+    "coolness": 0.99,
+    "max_decel": 9.0,
+    "politeness": {
+      "min": 0.2,
+      "max": 0.6
+    },
+    "length": {
+      "mean": 4.5,
+      "sd": 0.3,
+      "min": 3.6,
+      "max": 5.4
+    },
+    "width": 1.8,
+    "lane_change_duration": 3.0,
+    "heavy": false
+  },
+  "truck": {
+    "v0_factor": {
+      "mean": 1.0,
+      "sd": 0.05,
+      "min": 0.9,
+      "max": 1.1
+    },
+    "v_max": {
+      "mean": 23.61111111111111,
+      "sd": 0.8333333333333334,
+      "min": 22.22222222222222,
+      "max": 25.0
+    },
+    "time_gap": {
+      "mean": 2.0,
+      "sd": 0.2,
+      "min": 1.5,
+      "max": 2.5
+    },
+    "min_gap": 4.0,
+    "accel": {
+      "mean": 0.7,
+      "sd": 0.08,
+      "min": 0.5,
+      "max": 0.9
+    },
+    "decel": 2.0,
+    "delta": 4.0,
+    "coolness": 0.99,
+    "max_decel": 7.0,
+    "politeness": {
+      "min": 0.2,
+      "max": 0.6
+    },
+    "length": {
+      "mean": 14.0,
+      "sd": 2.0,
+      "min": 10.0,
+      "max": 18.0
+    },
+    "width": 2.55,
+    "lane_change_duration": 4.5,
+    "heavy": true
+  },
+  "bus": {
+    "v0_factor": {
+      "mean": 1.0,
+      "sd": 0.05,
+      "min": 0.9,
+      "max": 1.05
+    },
+    "v_max": {
+      "mean": 22.22222222222222,
+      "sd": 0.0,
+      "min": 22.22222222222222,
+      "max": 22.22222222222222
+    },
+    "time_gap": {
+      "mean": 1.5,
+      "sd": 0.15,
+      "min": 1.2,
+      "max": 2.0
+    },
+    "min_gap": 2.5,
+    "accel": {
+      "mean": 1.0,
+      "sd": 0.1,
+      "min": 0.8,
+      "max": 1.2
+    },
+    "decel": 1.5,
+    "delta": 4.0,
+    "coolness": 0.99,
+    "max_decel": 6.0,
+    "politeness": {
+      "min": 0.3,
+      "max": 0.6
+    },
+    "length": {
+      "mean": 12.0,
+      "sd": 0.0,
+      "min": 12.0,
+      "max": 12.0
+    },
+    "width": 2.55,
+    "lane_change_duration": 4.0,
+    "heavy": true
+  },
+  "tram": {
+    "v0_factor": {
+      "mean": 1.0,
+      "sd": 0.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "v_max": {
+      "mean": 19.444444444444446,
+      "sd": 0.0,
+      "min": 19.444444444444446,
+      "max": 19.444444444444446
+    },
+    "time_gap": {
+      "mean": 2.0,
+      "sd": 0.0,
+      "min": 2.0,
+      "max": 2.0
+    },
+    "min_gap": 3.0,
+    "accel": {
+      "mean": 1.1,
+      "sd": 0.0,
+      "min": 1.1,
+      "max": 1.1
+    },
+    "decel": 1.3,
+    "delta": 4.0,
+    "coolness": 0.99,
+    "max_decel": 2.8,
+    "politeness": {
+      "min": 0.0,
+      "max": 0.0
+    },
+    "length": {
+      "mean": 35.0,
+      "sd": 0.0,
+      "min": 35.0,
+      "max": 35.0
+    },
+    "width": 2.65,
+    "lane_change_duration": 0.0,
+    "heavy": true
+  },
+  "bicycle": {
+    "v0_factor": {
+      "mean": 1.0,
+      "sd": 0.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "v_max": {
+      "mean": 5.0,
+      "sd": 0.8333333333333334,
+      "min": 3.055555555555556,
+      "max": 7.5
+    },
+    "time_gap": {
+      "mean": 1.0,
+      "sd": 0.15,
+      "min": 0.7,
+      "max": 1.5
+    },
+    "min_gap": 1.0,
+    "accel": {
+      "mean": 1.2,
+      "sd": 0.15,
+      "min": 1.0,
+      "max": 1.5
+    },
+    "decel": 1.5,
+    "delta": 4.0,
+    "coolness": 0.99,
+    "max_decel": 6.0,
+    "politeness": {
+      "min": 0.2,
+      "max": 0.6
+    },
+    "length": {
+      "mean": 1.8,
+      "sd": 0.0,
+      "min": 1.8,
+      "max": 1.8
+    },
+    "width": 0.65,
+    "lane_change_duration": 1.5,
+    "heavy": false
+  },
+  "escooter": {
+    "v0_factor": {
+      "mean": 1.0,
+      "sd": 0.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "v_max": {
+      "mean": 4.277777777777778,
+      "sd": 1.0833333333333333,
+      "min": 2.5,
+      "max": 6.944444444444445
+    },
+    "time_gap": {
+      "mean": 1.0,
+      "sd": 0.15,
+      "min": 0.7,
+      "max": 1.5
+    },
+    "min_gap": 1.0,
+    "accel": {
+      "mean": 1.0,
+      "sd": 0.1,
+      "min": 0.8,
+      "max": 1.2
+    },
+    "decel": 1.5,
+    "delta": 4.0,
+    "coolness": 0.99,
+    "max_decel": 5.0,
+    "politeness": {
+      "min": 0.2,
+      "max": 0.6
+    },
+    "length": {
+      "mean": 1.2,
+      "sd": 0.0,
+      "min": 1.2,
+      "max": 1.2
+    },
+    "width": 0.6,
+    "lane_change_duration": 1.5,
+    "heavy": false
+  },
+  "driver_types": {
+    "share_timid": 0.15,
+    "share_aggressive": 0.15,
+    "timid": {
+      "time_gap": 1.2,
+      "min_gap": 2.0,
+      "accel": 0.7142857142857143,
+      "decel": 0.5,
+      "v0": 0.9
+    },
+    "aggressive": {
+      "time_gap": 0.6666666666666666,
+      "min_gap": 0.5,
+      "accel": 1.4285714285714286,
+      "decel": 1.5,
+      "v0": 1.1
+    }
+  },
+  "time_gap_drift": {
+    "enabled": true,
+    "tau": 30.0,
+    "sd": 0.15,
+    "min": 0.5,
+    "max": 1.9
+  },
+  "mobil": {
+    "b_safe": 3.0,
+    "b_safe_aggressive": 4.0,
+    "a_thr": 0.1,
+    "keep_side_law": false,
+    "a_bias": 0.3,
+    "cooldown": 4.0,
+    "mandatory_horizon": 120.0,
+    "courtesy_decel": 2.0,
+    "stranded_wait": 20.0
+  },
+  "junction": {
+    "major_far_turn": {
+      "t_c": 4.1,
+      "t_f": 2.2
+    },
+    "minor_near_turn": {
+      "t_c": 6.2,
+      "t_f": 3.3
+    },
+    "minor_through": {
+      "t_c": 6.5,
+      "t_f": 4.0
+    },
+    "minor_far_turn": {
+      "t_c": 7.1,
+      "t_f": 3.5
+    },
+    "roundabout_entry": {
+      "t_c": 4.98,
+      "t_f": 2.61
+    },
+    "roundabout_entry_multi": {
+      "t_c": 4.55,
+      "t_f": 2.54
+    },
+    "heavy_tc_add_one_lane": 1.0,
+    "heavy_tc_add_multi_lane": 2.0,
+    "tc_driver_factor": {
+      "mean": 1.0,
+      "sd": 0.13,
+      "min": 0.7,
+      "max": 1.3
+    },
+    "conflict_headway": 1.0,
+    "foe_horizon": 12.0,
+    "request_time": 6.0,
+    "request_distance": 40.0,
+    "deadlock_wait": 15.0,
+    "turn_lateral_accel": 2.0,
+    "stop_speed": 0.3,
+    "teleport_after": 0.0
+  },
+  "signal": {
+    "reaction_time": 1.0,
+    "yellow_stop_decel": {
+      "min": 2.5,
+      "max": 4.0
+    },
+    "ite_decel": 3.05,
+    "all_red": 1.5,
+    "ped_clearance_speed": 1.07,
+    "min_walk": 7.0,
+    "startup_lost_time": 2.0,
+    "saturation_flow": 1900.0,
+    "turn_on_red": true,
+    "red_amber": 0.0
+  },
+  "pedestrian": {
+    "speed": {
+      "mean": 1.34,
+      "sd": 0.26,
+      "min": 0.6,
+      "max": 2.0
+    },
+    "radius": 0.22,
+    "jam_density": 5.4,
+    "kladek_gamma": 1.913,
+    "ttc_k": 1.5,
+    "ttc_tau0": 3.0,
+    "ttc_power": 2.0,
+    "relaxation_time": 0.54,
+    "neighbour_radius": 6.0,
+    "max_accel": 5.0,
+    "crossing_start_time": 3.0,
+    "group_row_time": 2.0,
+    "group_row_width": 2.4384,
+    "driver_yield_at_ref": 0.404,
+    "courtesy_yield_at_ref": 0.2,
+    "yield_raised_logit": 1.0,
+    "yield_narrowed_logit": 0.7,
+    "driver_yield_ref_speed": 11.176,
+    "driver_yield_speed_coef": -0.5273,
+    "red_violation_early": 0.12,
+    "red_violation_late_rate": 0.004
+  },
+  "cyclist": {
+    "car_pass_clearance": {
+      "mean": 1.84,
+      "sd": 0.48,
+      "min": 1.0,
+      "max": 3.0
+    },
+    "bike_bike_clearance": 0.3,
+    "kerb_margin": 0.25,
+    "lateral_speed": 0.6
+  },
+  "transit": {
+    "board_smart_card": 2.75,
+    "board_cash": 4.4,
+    "board_free": 1.75,
+    "alight": 1.0,
+    "door_open_close": 3.5,
+    "crowding_penalty": 0.5,
+    "crowding_threshold": 1.4,
+    "wheelchair_time": 36.9,
+    "wheelchair_share": 0.0
+  },
+  "rail": {
+    "accel": 1.1,
+    "service_brake": 1.1,
+    "reaction_time": 3.5,
+    "moving_block_margin": 50.0,
+    "door_open_close": 5.0,
+    "door_flow": 1.3,
+    "operating_margin": 20.0
+  },
+  "routing": {
+    "ema_alpha": 0.1,
+    "cost_noise": 0.1,
+    "far_turn_penalty": 6.0,
+    "reroute_probability": 0.05
+  },
+  "weather": {
+    "free_speed_factor": 1.0,
+    "time_gap_factor": 1.0,
+    "decel_factor": 1.0
+  }
+}

@@ -1,0 +1,507 @@
+//! Junction permission ("commit") logic.
+//!
+//! Every vehicle must commit to a connector before it enters it. Until then
+//! it has a virtual stopped leader at the stop line (pass 4 Section 1). A
+//! commit needs, in order:
+//!
+//! 1. signal: green, or yellow with the driver's go decision, or turn on red
+//!    where the region allows it (pass 5 Section 3.1);
+//! 2. stop sign: the vehicle has stopped at the line; all-way stop: first come,
+//!    first served among conflicting movements;
+//! 3. "do not block the box": space on the exit lane (baseline 4.1);
+//! 4. conflict areas: no overlap with the time windows of committed road users
+//!    on any conflicting path, and, where this movement yields, an accepted
+//!    gap to approaching priority users (HCM critical headway t_c);
+//! 5. follow-up headway t_f after the previous vehicle of a yielding movement.
+//!
+//! The longest-waiting vehicle at a node gets a deadlock token after
+//! `deadlock_wait` s: it ignores stopped priority foes (baseline 4.1, pass 5
+//! Section 3.3, "oldest wait goes first").
+
+use crate::car_following::time_to_cover;
+use crate::network::{ConflictKind, CrossingControl, LaneId, NodeControl, PathRef, Sign, Turn};
+use crate::rng::{keyed_u01, stream};
+use crate::signals::Aspect;
+use crate::sim::Simulation;
+use crate::vehicle::VehicleId;
+
+/// Time window during which a road user occupies a conflict area (s from now).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Window {
+    pub t_in: f64,
+    pub t_out: f64,
+}
+
+impl Window {
+    pub(crate) fn overlaps(&self, o: &Window, h: f64) -> bool {
+        self.t_in < o.t_out + h && o.t_in < self.t_out + h
+    }
+}
+
+impl Simulation {
+    /// Distance from the vehicle front to the start of connector `c`
+    /// (0 if the vehicle is already on it), or None if not approaching it.
+    pub(crate) fn dist_to_connector(&self, id: VehicleId, c: LaneId) -> Option<f64> {
+        let v = &self.vehicles[id];
+        if v.lane == c {
+            return Some(-v.s);
+        }
+        // Body still over `c`: the front has moved on, the tail has not.
+        // (Same walk as the occupancy index: stop once the rear is on a lane.)
+        let mut front = v.s;
+        let mut rear = v.s - v.driver.length;
+        for t in v.tail.iter().flatten() {
+            if rear >= 0.0 {
+                break;
+            }
+            let tl = self.net.lanes[*t].length;
+            front += tl;
+            rear += tl;
+            if *t == c {
+                return Some(-front);
+            }
+        }
+        // Lane-change shadow in the lane being left.
+        if v.lc_from == Some(c) {
+            let scale = self.net.lanes[c].length / self.net.lanes[v.lane].length;
+            return Some(-v.s * scale);
+        }
+        let from = self.net.lanes[c].from_lane?;
+        if v.lane == from && v.plan_next == Some(c) {
+            return Some(self.net.lanes[from].length - v.s);
+        }
+        None
+    }
+
+    /// Occupancy window of vehicle `id` for the zone [b, e] on connector `c`.
+    /// `fast` = optimistic (earliest arrival) estimate.
+    pub(crate) fn vehicle_window(&self, id: VehicleId, c: LaneId, b: f64, e: f64, fast: bool) -> Option<Window> {
+        let v = &self.vehicles[id];
+        let d0 = self.dist_to_connector(id, c)?;
+        let d_in = d0 + b;
+        let d_out = d0 + e + v.driver.length;
+        if d_out <= 0.0 {
+            return None; // already past the zone
+        }
+        let vmax = v.driver.desired_speed(self.net.lanes[c].speed_limit).max(v.v);
+        let a = v.driver.idm_a;
+        let t_in = if d_in <= 0.0 { 0.0 } else { time_to_cover(d_in, v.v, if fast { a } else { 0.5 * a }, vmax) };
+        // The exit time is always the slow estimate (conservative).
+        let t_out = time_to_cover(d_out, v.v, 0.5 * a, vmax).max(t_in);
+        Some(Window { t_in, t_out })
+    }
+
+    /// Vehicles relevant to a connector path: on it (not yet past the zone end)
+    /// or approaching it on its from-lane with it as their plan.
+    pub(crate) fn users_of_connector(&self, c: LaneId) -> Vec<VehicleId> {
+        // Every body on `c` (main entries, tails and lane-change shadows).
+        let mut out: Vec<VehicleId> = Vec::new();
+        for o in &self.occ[c] {
+            if !o.diverge && !out.contains(&o.veh) {
+                out.push(o.veh);
+            }
+        }
+        if let Some(from) = self.net.lanes[c].from_lane {
+            // Front to back. Vehicles queued behind a stopped, uncommitted
+            // vehicle cannot arrive before it moves: leave them out (their free
+            // arrival estimate would be false and could block foes for ever).
+            let jp = &self.params.junction;
+            for o in &self.occ[from] {
+                if !o.main {
+                    continue;
+                }
+                let w = &self.vehicles[o.veh];
+                if w.plan_next == Some(c) {
+                    out.push(o.veh);
+                }
+                // (Micro-vehicles too: the vehicles behind a stopped bicycle
+                // are its users only once it moves; their own commit check
+                // still protects any that pass it.)
+                if w.committed.is_none() && w.v < jp.stop_speed.max(1.0) {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn junction_permissions(&mut self, dt: f64) {
+        let jp = self.params.junction.clone();
+        // Waiting times and deadlock tokens.
+        for id in 0..self.vehicles.len() {
+            let v = &self.vehicles[id];
+            if !v.alive {
+                continue;
+            }
+            let near_line = match v.plan_next {
+                Some(c) if self.net.lanes[c].is_connector() && v.committed.is_none() => self.net.lanes[v.lane].length - v.s < 8.0,
+                _ => false,
+            };
+            let stopped = v.v < jp.stop_speed;
+            let v = &mut self.vehicles[id];
+            if near_line && stopped {
+                v.wait_time += dt;
+            } else if !near_line {
+                v.wait_time = 0.0;
+            }
+        }
+        let mut best: Vec<Option<(f64, VehicleId)>> = vec![None; self.net.nodes.len()];
+        for id in 0..self.vehicles.len() {
+            let v = &self.vehicles[id];
+            if !v.alive || v.wait_time < jp.deadlock_wait {
+                continue;
+            }
+            let Some(c) = v.plan_next else { continue };
+            let Some(node) = self.net.lanes[c].node else { continue };
+            // At a signal only a vehicle with a green aspect can hold the token
+            // (e.g. two opposing permissive turns that each yield to the other).
+            if let Some(g) = self.net.lanes[c].signal_group {
+                if self.signals.aspect(g) != Aspect::Green {
+                    continue;
+                }
+            }
+            if best[node].is_none_or(|(w, _)| v.wait_time > w) {
+                best[node] = Some((v.wait_time, id));
+            }
+        }
+        self.token = best.iter().map(|b| b.map(|(_, id)| id)).collect();
+
+        for id in 0..self.vehicles.len() {
+            if !self.vehicles[id].alive {
+                continue;
+            }
+            let v = &self.vehicles[id];
+            let lane = &self.net.lanes[v.lane];
+            if lane.is_connector() {
+                continue;
+            }
+            let Some(c) = v.plan_next else { continue };
+            if !self.net.lanes[c].is_connector() {
+                continue;
+            }
+            let d = lane.length - v.s;
+            // Stop-sign bookkeeping.
+            if !v.stopped_at_line && v.v < jp.stop_speed && d < 3.0 {
+                let t = self.time;
+                let vm = &mut self.vehicles[id];
+                vm.stopped_at_line = true;
+                vm.stop_time = t;
+            }
+            let v = &self.vehicles[id];
+            let request = self.request_distance(id);
+            // Only the front vehicle of a queue decides: a vehicle behind an
+            // uncommitted leader cannot enter first, and a commit with a free
+            // arrival estimate would block foes with a false window.
+            let behind_uncommitted = self.occ[v.lane]
+                .iter()
+                .any(|o| o.main && o.veh != id && o.pos > v.s && self.vehicles[o.veh].committed.is_none() && self.lat_overlap(v, v.lat, o));
+            if behind_uncommitted {
+                if v.committed.is_some() && d > 0.0 {
+                    self.vehicles[id].committed = None;
+                    self.release_reservation(id);
+                }
+                continue;
+            }
+            if v.committed == Some(c) {
+                // Re-check the signal for committed vehicles that have not entered.
+                if !self.signal_still_ok(id, c, d) {
+                    self.vehicles[id].committed = None;
+                    self.release_reservation(id);
+                }
+                continue;
+            }
+            if v.committed.is_some() {
+                // Plan changed after a commit (should not happen): release.
+                self.vehicles[id].committed = None;
+                self.release_reservation(id);
+            }
+            if d > request {
+                continue;
+            }
+            let ok = self.may_commit(id, c, d);
+            if ok {
+                self.vehicles[id].committed = Some(c);
+                self.reserve_exit(id, c);
+                let node = self.net.lanes[c].node.unwrap();
+                if self.token[node] == Some(id) {
+                    self.stats.deadlock_tokens += 1;
+                }
+            } else {
+                // A vehicle that cannot physically stop before the line goes
+                // anyway (the occupancy check in the connector still protects).
+                let v = &self.vehicles[id];
+                let need = if d > 0.05 { v.v * v.v / (2.0 * d) } else { f64::INFINITY };
+                if v.v > 0.5 && need > v.driver.max_decel {
+                    if self.net.lanes[c].signal_group.is_some_and(|g| self.signals.aspect(g).is_red()) {
+                        self.stats.red_runs += 1;
+                    }
+                    self.vehicles[id].committed = Some(c);
+                    self.reserve_exit(id, c);
+                }
+            }
+        }
+    }
+
+    /// Signal re-check for a committed vehicle that has not yet entered.
+    fn signal_still_ok(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
+        let Some(g) = self.net.lanes[c].signal_group else { return true };
+        let v = &self.vehicles[id];
+        let comfortable_stop = d > 0.0 && v.v * v.v / (2.0 * d) <= v.driver.idm_b;
+        match self.signals.aspect(g) {
+            Aspect::Green => true,
+            Aspect::Amber => self.yellow_go(id, d),
+            Aspect::Red | Aspect::RedAmber => {
+                if self.turn_on_red_allowed(c) {
+                    // Turn on red requires a stop first: drop the commit if the
+                    // vehicle has not stopped and can still stop comfortably.
+                    v.stopped_at_line || !comfortable_stop
+                } else {
+                    !comfortable_stop
+                }
+            }
+        }
+    }
+
+    /// Yellow decision (pass 4 Section 1): stop if the distance to the line is
+    /// more than d_stop = v t + v^2 / (2 b_stop). The decision is kept.
+    fn yellow_go(&mut self, id: VehicleId, d: f64) -> bool {
+        if let Some(go) = self.vehicles[id].amber_go {
+            return go;
+        }
+        let v = &self.vehicles[id];
+        let t = self.params.signal.reaction_time;
+        let d_stop = v.v * t + v.v * v.v / (2.0 * v.driver.yellow_decel);
+        let go = d <= d_stop && v.v > 1.0;
+        self.vehicles[id].amber_go = Some(go);
+        go
+    }
+
+    fn turn_on_red_allowed(&self, c: LaneId) -> bool {
+        self.params.signal.turn_on_red && self.net.lanes[c].turn == Turn::Near
+    }
+
+    /// Full permission test for vehicle `id` to enter connector `c`, `d` m ahead.
+    fn may_commit(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
+        let jp = self.params.junction.clone();
+        let conn = self.net.lanes[c].clone();
+        let node = conn.node.unwrap();
+        let control = self.net.nodes[node].control;
+        let mut yield_all = false; // turn on red: yield to everyone
+
+        // 1. Signal.
+        if let Some(g) = conn.signal_group {
+            match self.signals.aspect(g) {
+                Aspect::Green => {}
+                Aspect::Amber => {
+                    if !self.yellow_go(id, d) {
+                        return false;
+                    }
+                }
+                Aspect::Red | Aspect::RedAmber => {
+                    if !self.turn_on_red_allowed(c) || !self.vehicles[id].stopped_at_line {
+                        return false;
+                    }
+                    yield_all = true;
+                }
+            }
+        } else {
+            self.vehicles[id].amber_go = None;
+        }
+
+        // 2. Stop sign.
+        let v = &self.vehicles[id];
+        if conn.sign == Sign::Stop && !v.stopped_at_line {
+            return false;
+        }
+        if control == NodeControl::AllWayStop {
+            let my_t = v.stop_time;
+            for &other in &self.net.nodes[node].connectors {
+                if other == c || !self.conflicts_with(c, other) {
+                    continue;
+                }
+                for u in self.users_of_connector(other) {
+                    let w = &self.vehicles[u];
+                    if w.committed.is_none()
+                        && w.lane != other
+                        && self.dist_to_connector(u, other).is_some_and(|d| d > 0.0)
+                        && w.stopped_at_line
+                        && (w.stop_time < my_t || (w.stop_time == my_t && u < id))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // 3. Do not block the box: the exit lane must have room for me after
+        // all vehicles already on it or committed to it (jam storage), and a
+        // slow vehicle at its start must leave room behind it.
+        let exit = conn.to_lane.unwrap();
+        let need = v.driver.length + v.driver.idm_s0;
+        let exit_len = self.net.lanes[exit].length;
+        let used: f64 = self.occ[exit].iter().filter(|o| o.main).map(|o| o.len + self.vehicles[o.veh].driver.idm_s0).sum();
+        if exit_len - used - self.reserved[exit] < need {
+            return false;
+        }
+        if let Some(last) = self.occ[exit].iter().min_by(|a, b| (a.pos - a.len).partial_cmp(&(b.pos - b.len)).unwrap()) {
+            let rear = last.pos - last.len;
+            if last.v < 2.0 && rear - self.reserved[exit] < need {
+                return false;
+            }
+        }
+
+        // 5. Follow-up headway for yielding movements.
+        let yields_vehicles = conn.gap.is_some() || yield_all;
+        let gap = conn.gap.unwrap_or(jp.minor_near_turn);
+        if yields_vehicles && self.time - self.conn_last_entry[c] < gap.t_f * v.driver.tc_factor {
+            return false;
+        }
+
+        // 4. Conflicts.
+        let h = jp.conflict_headway;
+        let has_token = self.token[node] == Some(id);
+        let t_line = time_to_cover(d.max(0.0), v.v, v.driver.idm_a, v.driver.desired_speed(conn.speed_limit).max(v.v));
+        let mut t_c = gap.t_c * v.driver.tc_factor;
+        if v.driver.heavy {
+            t_c += if conn.major_lanes >= 2 { jp.heavy_tc_add_multi_lane } else { jp.heavy_tc_add_one_lane };
+        }
+        for k in &conn.conflicts {
+            let Some(mine) = self.vehicle_window(id, c, k.my_begin, k.my_end, true) else { continue };
+            match k.other {
+                PathRef::Lane(o) => {
+                    let other_group = self.net.lanes[o].signal_group;
+                    for u in self.users_of_connector(o) {
+                        if u == id {
+                            continue;
+                        }
+                        let w = &self.vehicles[u];
+                        let Some(win) = self.vehicle_window(u, o, k.other_begin, k.other_end, true) else { continue };
+                        let committed = w.committed == Some(o) || self.dist_to_connector(u, o).is_some_and(|d| d <= 0.0);
+                        if committed {
+                            if win.overlaps(&mine, h) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        // Uncommitted foe: only matters if I yield to it.
+                        if !(k.i_yield || yield_all) {
+                            continue;
+                        }
+                        // All-way stop: the order is first-stopped first-served
+                        // (checked above); an uncommitted foe must stop and wait.
+                        if control == NodeControl::AllWayStop {
+                            continue;
+                        }
+                        if win.t_in > jp.foe_horizon {
+                            continue;
+                        }
+                        // A foe facing red will not come.
+                        if let Some(g) = other_group {
+                            if self.signals.aspect(g).is_red() {
+                                continue;
+                            }
+                        }
+                        // A foe that must stop at its own stop sign is not a priority stream.
+                        if self.net.lanes[o].sign == Sign::Stop && !w.stopped_at_line && !yield_all {
+                            continue;
+                        }
+                        if has_token && w.v < 0.5 {
+                            continue;
+                        }
+                        let need = if k.kind == ConflictKind::Merge || yield_all || conn.gap.is_some() {
+                            (mine.t_out + h).max(t_line + t_c)
+                        } else {
+                            mine.t_out + h
+                        };
+                        if win.t_in < need {
+                            return false;
+                        }
+                    }
+                }
+                PathRef::Crossing(x) => {
+                    if !self.crossing_clear_for_vehicle(id, x, k.other_begin, k.other_end, &mine, k.i_yield) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn conflicts_with(&self, a: LaneId, b: LaneId) -> bool {
+        self.net.lanes[a].conflicts.iter().any(|k| k.other == PathRef::Lane(b))
+    }
+
+    /// Vehicle permission with respect to pedestrians on one crossing.
+    fn crossing_clear_for_vehicle(&self, id: VehicleId, x: usize, b: f64, e: f64, mine: &Window, veh_yields: bool) -> bool {
+        let h = self.params.junction.conflict_headway;
+        let cr = &self.net.crossings[x];
+        let walk_green = cr.signal_group.is_some_and(|g| self.signals.aspect(g) == Aspect::Green);
+        for po in &self.crossing_occ[x] {
+            if po.on || po.committed {
+                if let Some(w) = ped_window(po, b, e, cr.length) {
+                    if w.overlaps(mine, h) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            // Courtesy stops happen at unmarked crossings too.
+            if !po.waiting || (!veh_yields && cr.control != CrossingControl::Uncontrolled) {
+                continue;
+            }
+            // A waiting pedestrian whose path crosses my zone.
+            let yields = match cr.control {
+                CrossingControl::Signal => walk_green,
+                CrossingControl::Zebra | CrossingControl::Uncontrolled => {
+                    let v = &self.vehicles[id];
+                    let prob = driver_yield_probability(&self.params.pedestrian, cr.control, cr.design, v.v);
+                    // One draw per (driver, pedestrian) encounter.
+                    keyed_u01(self.seed, stream::PED_YIELD, v.agent_key, self.peds[po.ped].key) < prob
+                }
+            };
+            if yields {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Probability that a driver at speed `v` (m/s) yields to a waiting pedestrian
+/// at an unsignalised crossing (pass 7 Section 2.2):
+/// logit = logit(base at ref speed) + design terms + coef * (v - v_ref).
+/// The base is the zebra value (legal priority, stripes) or the courtesy value.
+pub fn driver_yield_probability(
+    pp: &crate::params::PedestrianParams,
+    control: CrossingControl,
+    design: crate::network::CrossingDesign,
+    v: f64,
+) -> f64 {
+    let base = match control {
+        CrossingControl::Zebra => pp.driver_yield_at_ref,
+        _ => pp.courtesy_yield_at_ref,
+    }
+    .clamp(1e-6, 1.0 - 1e-6);
+    let mut logit = (base / (1.0 - base)).ln() + pp.driver_yield_speed_coef * (v - pp.driver_yield_ref_speed);
+    if design.raised {
+        logit += pp.yield_raised_logit;
+    }
+    if design.narrowed {
+        logit += pp.yield_narrowed_logit;
+    }
+    1.0 / (1.0 + (-logit).exp())
+}
+
+/// Occupancy window of a pedestrian for the zone [b, e] (a->b frame) of a crossing.
+pub(crate) fn ped_window(po: &crate::sim::PedOcc, b: f64, e: f64, len: f64) -> Option<Window> {
+    // Progress along the walking direction.
+    let (s, zb, ze) = if po.dir > 0.0 { (po.s, b, e) } else { (len - po.s, len - e, len - b) };
+    let v = po.speed.max(0.5);
+    if s - po.radius >= ze {
+        return None; // past the zone
+    }
+    let t_in = ((zb - (s + po.radius)) / v).max(0.0);
+    let t_out = (ze - (s - po.radius)) / v;
+    Some(Window { t_in, t_out: t_out.max(t_in) })
+}
