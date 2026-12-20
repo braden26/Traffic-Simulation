@@ -31,7 +31,28 @@
   const FLAG_NAMES = ["braking", "waiting", "lane change", "doors open", "in junction", "underground", "dwelling"];
 
   // ---------------------------------------------------------------- state
-  const $ = (id) => document.getElementById(id);
+  // Pages that embed viewer.js may leave out some controls (for example a
+  // demo page without the style menu). A missing control is replaced by a
+  // hidden, detached stand-in that holds its default value, so the viewer
+  // never fails on a missing element.
+  const CONTROL_DEFAULTS = {
+    styleMode: "detailed", markStyle: "intl", colourMode: "kind", rate: "1",
+    optInterp: true, optUnder: true, optIds: false, optConflicts: false,
+  };
+  const standIns = new Map();
+  function $(id) {
+    const e = document.getElementById(id);
+    if (e) return e;
+    let d = standIns.get(id);
+    if (!d) {
+      d = document.createElement("input");
+      d.hidden = true;
+      const v = CONTROL_DEFAULTS[id];
+      if (typeof v === "boolean") { d.type = "checkbox"; d.checked = v; } else if (v != null) d.value = v;
+      standIns.set(id, d);
+    }
+    return d;
+  }
   const canvas = $("view");
   const ctx = canvas.getContext("2d");
   let rec = null;           // { network, frames, signalById, maxSpeed }
@@ -391,7 +412,7 @@
     const showUnder = $("optUnder").checked;
     // Draw order: underground first, then people, cycles, cars, large vehicles.
     const sorted = agents.slice().sort((a, b) => drawRank(a) - drawRank(b));
-    const detailed = useDetailed() && cam.scale >= 2;
+    const detailed = useDetailed() && cam.scale >= 1.2;
     const dopt = { leftHand: !!(rec.network.left_hand_traffic), t: cur };
     for (const a of sorted) {
       const fl = a.flags | 0;
