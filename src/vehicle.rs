@@ -42,6 +42,17 @@ impl VehicleClass {
             VehicleClass::EScooter => &p.escooter,
         }
     }
+    /// Climbing parameters (None for trams: electric, ample power).
+    pub fn climb(self, p: &Params) -> Option<&crate::params::ClimbParams> {
+        match self {
+            VehicleClass::Car => Some(&p.grade.car),
+            VehicleClass::Truck => Some(&p.grade.truck),
+            VehicleClass::Bus => Some(&p.grade.bus),
+            VehicleClass::Tram => None,
+            VehicleClass::Bicycle => Some(&p.grade.bicycle),
+            VehicleClass::EScooter => Some(&p.grade.escooter),
+        }
+    }
     pub fn can_change_lane(self) -> bool {
         self != VehicleClass::Tram
     }
@@ -82,6 +93,10 @@ pub struct Driver {
     /// Lateral clearance this driver keeps when passing a cyclist (m).
     pub pass_clearance: f64,
     pub heavy: bool,
+    /// Power at the wheels per unit mass for climbing (W/kg); 0: no grade
+    /// effect (trams).
+    #[serde(default)]
+    pub climb_power: f64,
 }
 
 impl Driver {
@@ -132,6 +147,8 @@ impl Driver {
             yellow_decel: p.signal.yellow_stop_decel.sample(rng),
             pass_clearance: p.cyclist.car_pass_clearance.sample(rng),
             heavy: c.heavy,
+            // Drawn last, so that the draws above are as before.
+            climb_power: class.climb(p).map_or(0.0, |cp| cp.power_per_mass.sample(rng)),
         }
     }
 

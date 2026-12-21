@@ -137,7 +137,8 @@ fn demo_city_has_no_footprint_overlap_and_moves() {
         while c.sim.time < 600.0 {
             c.step();
             if c.sim.tick.is_multiple_of(2) {
-                for (a, b) in find_overlaps(&bridge.frame(&c.sim)) {
+                let f = bridge.frame(&c.sim);
+                for (a, b) in find_overlaps(&f) {
                     faults.push((c.sim.time, a, b));
                 }
             }

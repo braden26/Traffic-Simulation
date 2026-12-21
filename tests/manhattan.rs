@@ -4,6 +4,7 @@
 //! runs (one hour at four demand levels) are in `examples/manhattan.rs`.
 
 use traffic_sim::manhattan;
+use traffic_sim::network::Structure;
 use traffic_sim::view::ViewBridge;
 use traffic_sim::Params;
 use traffic_view_api::{find_overlaps, AgentKind};
@@ -47,5 +48,32 @@ fn midtown_runs_without_overlaps() {
     assert!(st.arrived > 0, "no vehicle arrived");
     for kind in [AgentKind::Car, AgentKind::Bus, AgentKind::Bike, AgentKind::EScooter, AgentKind::Pedestrian, AgentKind::Train] {
         assert!(kinds.contains(&format!("{kind:?}")), "no {kind:?} in the frames");
+    }
+}
+
+/// The Park Avenue Viaduct: bridges at deck height, no road crosses another
+/// at one level without a junction, and the legs come down to the street.
+#[test]
+fn park_avenue_viaduct_is_a_bridge_over_the_streets() {
+    let city = manhattan::midtown_scaled(Params::default(), 2026, 60.0, 0.7);
+    let net = &city.sim.net;
+    assert!(net.has_levels);
+    let crossings = net.plan_crossings();
+    assert!(crossings.is_empty(), "roads that cross without a junction: {crossings:?}");
+    let bridges: Vec<_> = net.links.iter().filter(|l| l.structure == Structure::Bridge).collect();
+    assert_eq!(bridges.len(), 4, "ramp (both ways) and two legs");
+    let top = net.lanes.iter().flat_map(|l| l.z.iter().copied()).fold(0.0f64, f64::max);
+    assert!((6.5..=7.5).contains(&top), "deck height {top:.2} m");
+    // Grades stay below 9 % (the ramp from 40th St climbs at about 8.4 %
+    // to clear 41st St).
+    for b in &bridges {
+        for &lane in &b.lanes {
+            let l = &net.lanes[lane];
+            let mut s = 0.0;
+            while s < l.length {
+                assert!(l.grade_at(s).abs() < 0.09, "grade {:.3} on lane {lane} at {s:.1} m", l.grade_at(s));
+                s += 1.0;
+            }
+        }
     }
 }

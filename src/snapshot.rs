@@ -5,7 +5,7 @@
 //! Agent ids are unique for the whole run (never reused), so a viewer can
 //! interpolate between frames by id.
 
-use crate::network::{CrossingControl, LaneKind, Network};
+use crate::network::{CrossingControl, LaneKind, Network, Structure};
 use crate::pedestrian::PedState;
 use crate::signals::Aspect;
 use crate::sim::Simulation;
@@ -42,6 +42,12 @@ pub struct LaneShape {
     pub points: Vec<[f64; 2]>,
     /// Movement of a connector (None for other lanes).
     pub turn: Option<crate::network::Turn>,
+    /// Surface elevation (m) at each point; empty: level at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elevation: Vec<f64>,
+    /// Structure the lane is on (connectors: at grade).
+    #[serde(default)]
+    pub structure: crate::network::Structure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +70,9 @@ pub struct SignShape {
     pub lane: usize,
     /// Speed limit (m/s) for `SpeedLimit`.
     pub value: Option<f64>,
+    /// Elevation (m) of the road surface there.
+    #[serde(default)]
+    pub z: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +82,9 @@ pub struct CrossingShape {
     pub width: f64,
     pub points: Vec<[f64; 2]>,
     pub signal_group: Option<usize>,
+    /// Elevation (m) at each point; empty: level at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elevation: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +92,9 @@ pub struct WalkShape {
     pub id: usize,
     pub width: f64,
     pub points: Vec<[f64; 2]>,
+    /// Elevation (m) at each point; empty: level at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elevation: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,6 +106,9 @@ pub struct SignalHead {
     pub heading: f64,
     /// Connector lane ids that this head controls.
     pub controls: Vec<usize>,
+    /// Elevation (m) of the road surface there.
+    #[serde(default)]
+    pub z: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -99,6 +117,9 @@ pub struct StopShape {
     pub name: String,
     pub pos: [f64; 2],
     pub lane: usize,
+    /// Elevation (m) of the road surface there.
+    #[serde(default)]
+    pub z: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,7 +137,15 @@ pub struct NetworkSnapshot {
     pub stops: Vec<StopShape>,
     pub conflicts: Vec<ConflictPoint>,
     pub rail_lines: Vec<Vec<[f64; 2]>>,
+    /// Track elevation (m) at each point of `rail_lines[i]`; empty: not
+    /// given (a subway line, drawn at `view::SUBWAY_DEPTH`).
+    #[serde(default)]
+    pub rail_elevations: Vec<Vec<f64>>,
     pub signs: Vec<SignShape>,
+    /// Roads that cross in plan without a junction or level separation
+    /// (`Network::plan_crossings`): a network error to show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_crossings: Vec<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,6 +165,11 @@ pub struct AgentSnapshot {
     pub flags: u32,
     pub load: Option<u32>,
     pub capacity: Option<u32>,
+    /// Elevation (m) of the body's base (road users: mean of front and
+    /// rear). None on a network without levels and for a train on a line
+    /// without elevation (a subway line: `FLAG_UNDERGROUND`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,18 +198,27 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
             speed_limit: l.speed_limit,
             points: pts(&l.geom),
             turn: if l.kind == LaneKind::Connector { Some(l.turn) } else { None },
+            elevation: l.z.clone(),
+            structure: l.link.map_or(Structure::AtGrade, |k| net.links[k].structure),
         })
         .collect();
     let crossings = net
         .crossings
         .iter()
-        .map(|c| CrossingShape { id: c.id, control: c.control, width: c.width, points: pts(&c.geom), signal_group: c.signal_group })
+        .map(|c| CrossingShape {
+            id: c.id,
+            control: c.control,
+            width: c.width,
+            points: pts(&c.geom),
+            signal_group: c.signal_group,
+            elevation: net.walk_edges[c.walk_edge].z.clone(),
+        })
         .collect();
     let walkways = net
         .walk_edges
         .iter()
         .filter(|e| e.crossing.is_none())
-        .map(|e| WalkShape { id: e.id, width: e.width, points: pts(&e.geom) })
+        .map(|e| WalkShape { id: e.id, width: e.width, points: pts(&e.geom), elevation: e.z.clone() })
         .collect();
     // One head per (group, approach lane).
     let mut heads: Vec<SignalHead> = Vec::new();
@@ -189,7 +232,8 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
             }
             let geom = &net.lanes[from].geom;
             let p = geom.last();
-            heads.push(SignalHead { group: g.id, pos: [p.x, p.y], heading: geom.end_dir().angle(), controls: vec![c] });
+            let z = net.lanes[from].z_at(net.lanes[from].length);
+            heads.push(SignalHead { group: g.id, pos: [p.x, p.y], heading: geom.end_dir().angle(), controls: vec![c], z });
         }
     }
     let stops = sim
@@ -197,7 +241,7 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
         .iter()
         .map(|s| {
             let p = net.lanes[s.lane].geom.point_at(s.pos);
-            StopShape { id: s.id, name: s.name.clone(), pos: [p.x, p.y], lane: s.lane }
+            StopShape { id: s.id, name: s.name.clone(), pos: [p.x, p.y], lane: s.lane, z: net.lanes[s.lane].z_at(s.pos) }
         })
         .collect();
     let mut conflicts = Vec::new();
@@ -213,6 +257,8 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
         }
     }
     let rail_lines = sim.rail.lines.iter().map(|l| l.shape.iter().map(|p| [p.x, p.y]).collect()).collect();
+    let rail_elevations = (0..sim.rail.lines.len()).map(|i| sim.rail.elevations.get(i).cloned().unwrap_or_default()).collect();
+    let plan_crossings = net.plan_crossings().iter().map(|c| [c.pos.x, c.pos.y]).collect();
     let signs = sign_shapes(net);
     NetworkSnapshot {
         left_hand_traffic: net.left_hand_traffic,
@@ -223,7 +269,9 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
         stops,
         conflicts,
         rail_lines,
+        rail_elevations,
         signs,
+        plan_crossings,
     }
 }
 
@@ -293,7 +341,8 @@ fn sign_shapes(net: &Network) -> Vec<SignShape> {
                 let len = lane.length;
                 let mut cands = [0.0, 1.0, 2.0].into_iter().flat_map(|b| [0.6, 1.2, 2.0, 3.0].map(|o| ((len - b).max(0.0), o)));
                 if let Some((p, h)) = place(kerb_lane, &mut cands) {
-                    out.push(SignShape { kind, pos: [p.x, p.y], heading: h, lane: kerb_lane, value: None });
+                    let z = lane.z_at(lane.length);
+                    out.push(SignShape { kind, pos: [p.x, p.y], heading: h, lane: kerb_lane, value: None, z });
                 }
             }
         }
@@ -309,7 +358,9 @@ fn sign_shapes(net: &Network) -> Vec<SignShape> {
             let len = lane.length;
             let mut cands = (0..).map(|i| 10.0f64.min(len / 4.0) + 10.0 * i as f64).take_while(|&s| s <= len / 2.0).map(|s| (s, 0.6));
             if let Some((p, h)) = place(kerb_lane, &mut cands) {
+                let z = lane.z_at(lane.geom.project(p).0);
                 out.push(SignShape {
+                    z,
                     kind: SignShapeKind::SpeedLimit,
                     pos: [p.x, p.y],
                     heading: h,
@@ -363,6 +414,27 @@ pub fn draw_lat(sim: &Simulation, v: &crate::vehicle::Vehicle) -> f64 {
     v.lat
 }
 
+/// Elevation (m) at `back` metres behind the front of vehicle `v` on its
+/// path (current lane, then the tails; level beyond the oldest known lane).
+fn z_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) -> f64 {
+    let net = &sim.net;
+    let mut s = v.s - back;
+    let mut lane = v.lane;
+    for t in v.tail.iter().flatten() {
+        if s >= 0.0 {
+            break;
+        }
+        s += net.lanes[*t].length;
+        lane = *t;
+    }
+    net.lanes[lane].z_at(s.max(0.0))
+}
+
+/// Elevation (m) of a road vehicle: mean of its front and rear.
+pub fn vehicle_z(sim: &Simulation, v: &crate::vehicle::Vehicle) -> f64 {
+    0.5 * (sim.net.lanes[v.lane].z_at(v.s) + z_behind_front(sim, v, v.driver.length))
+}
+
 pub fn vehicle_pose(sim: &Simulation, v: &crate::vehicle::Vehicle) -> (crate::geom::Vec2, f64) {
     let lat = draw_lat(sim, v);
     let (front, h_front) = sim.net.lane_pose(v.lane, v.s, lat);
@@ -402,6 +474,10 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
         if sim.net.lanes[v.lane].is_connector() {
             flags |= FLAG_IN_JUNCTION;
         }
+        if sim.net.lanes[v.lane].link.is_some_and(|l| sim.net.links[l].structure == Structure::Tunnel) {
+            flags |= FLAG_UNDERGROUND;
+        }
+        let z = sim.net.has_levels.then(|| vehicle_z(sim, v));
         let (mut load, mut cap) = (None, None);
         if let Some(t) = &v.transit {
             load = Some(t.load);
@@ -429,12 +505,14 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
             flags,
             load,
             capacity: cap,
+            z,
         });
     }
     for p in &sim.peds {
         if !p.alive {
             continue;
         }
+        let z = sim.net.has_levels.then(|| sim.ped_z(p.id));
         let heading = if p.vel.length() > 0.05 { p.vel.angle() } else { 0.0 };
         let mut flags = 0;
         if matches!(p.state, PedState::Waiting { .. }) {
@@ -456,19 +534,21 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
             flags,
             load: None,
             capacity: None,
+            z,
         });
     }
     for t in &sim.rail.trains {
         let line = &sim.rail.lines[t.line];
-        let (x, y, heading) = if line.shape.len() >= 2 {
+        let (x, y, heading, z) = if line.shape.len() >= 2 {
             let poly = crate::geom::Polyline::new(line.shape.clone());
             let s = (t.pos - t.length / 2.0).rem_euclid(line.length) / line.length * poly.length();
             let q = poly.point_at(s);
-            (q.x, q.y, poly.tangent_at(s).angle())
+            (q.x, q.y, poly.tangent_at(s).angle(), sim.rail.line_z_at(t.line, s))
         } else {
-            (0.0, 0.0, 0.0)
+            (0.0, 0.0, 0.0, None)
         };
-        let mut flags = FLAG_UNDERGROUND;
+        // A line without elevation is a subway line.
+        let mut flags = if z.is_none_or(|z| z <= -crate::network::LEVEL_SEPARATION) { FLAG_UNDERGROUND } else { 0 };
         if matches!(t.state, crate::rail::TrainState::Dwelling { .. }) {
             flags |= FLAG_DWELLING | FLAG_DOORS_OPEN;
         }
@@ -488,6 +568,7 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
             flags,
             load: Some(t.load),
             capacity: Some(t.capacity),
+            z,
         });
     }
     FrameSnapshot { time: sim.time, agents, signals: sim.signals.aspects.clone() }

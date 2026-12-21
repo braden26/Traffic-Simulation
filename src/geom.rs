@@ -133,6 +133,40 @@ impl Polyline {
         *self.cum.last().unwrap()
     }
 
+    /// Cumulative arc length at each point (first 0, last = length).
+    pub fn cumulative(&self) -> &[f64] {
+        &self.cum
+    }
+
+    /// Value at arc length `s` of a profile given per point (`vals[i]` at
+    /// point i), linear between points and clamped at the ends. An empty
+    /// profile (or one whose length does not match the points) is 0.
+    pub fn profile_at(&self, vals: &[f64], s: f64) -> f64 {
+        if vals.len() != self.pts.len() {
+            return 0.0;
+        }
+        let s = s.clamp(0.0, self.length());
+        let i = self.segment_at(s);
+        let seg = self.cum[i + 1] - self.cum[i];
+        let t = if seg > 0.0 { (s - self.cum[i]) / seg } else { 0.0 };
+        vals[i] + (vals[i + 1] - vals[i]) * t
+    }
+
+    /// Slope d(value)/ds at arc length `s` of a per-point profile (0 for an
+    /// empty profile).
+    pub fn profile_slope_at(&self, vals: &[f64], s: f64) -> f64 {
+        if vals.len() != self.pts.len() {
+            return 0.0;
+        }
+        let i = self.segment_at(s.clamp(0.0, self.length()));
+        let seg = self.cum[i + 1] - self.cum[i];
+        if seg > 1e-9 {
+            (vals[i + 1] - vals[i]) / seg
+        } else {
+            0.0
+        }
+    }
+
     /// Index i of the segment [i, i+1] that contains arc length s.
     fn segment_at(&self, s: f64) -> usize {
         let n = self.pts.len();

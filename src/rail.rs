@@ -78,6 +78,10 @@ pub struct Train {
 pub struct RailSystem {
     pub lines: Vec<RailLine>,
     pub trains: Vec<Train>,
+    /// Track elevation (m) at each point of a line's `shape`, by line
+    /// (empty: not given; drawn as a subway). See `set_line_elevation`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elevations: Vec<Vec<f64>>,
 }
 
 /// Speed from which a vehicle can stop within `d` with deceleration `b`
@@ -94,6 +98,39 @@ impl RailSystem {
         line.stations.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap());
         self.lines.push(line);
         self.lines.len() - 1
+    }
+
+    /// Track elevation (m) at each point of the `shape` of `line`: below 0
+    /// in a tunnel, above 0 on a viaduct. Train dynamics do not use it yet
+    /// (rail grades are small, doc 09 Section 4.1); drawing and level
+    /// checks do.
+    pub fn set_line_elevation(&mut self, line: usize, z: Vec<f64>) -> Result<(), String> {
+        let n = self.lines.get(line).ok_or_else(|| format!("no rail line {line}"))?.shape.len();
+        if z.len() != n || z.iter().any(|v| !v.is_finite()) {
+            return Err(format!("rail line {line}: {} elevations for {n} shape points (all finite)", z.len()));
+        }
+        if self.elevations.len() <= line {
+            self.elevations.resize(line + 1, Vec::new());
+        }
+        self.elevations[line] = z;
+        Ok(())
+    }
+
+    /// Track elevation of `line` at arc length `s` along its drawn shape
+    /// (None if the line has no elevation).
+    pub fn line_z_at(&self, line: usize, s: f64) -> Option<f64> {
+        let z = self.elevations.get(line).filter(|z| !z.is_empty())?;
+        let pts = &self.lines[line].shape;
+        let mut acc = 0.0;
+        for i in 1..pts.len() {
+            let d = pts[i].distance(pts[i - 1]);
+            if s <= acc + d && d > 0.0 {
+                let t = ((s - acc) / d).clamp(0.0, 1.0);
+                return Some(z[i - 1] + (z[i] - z[i - 1]) * t);
+            }
+            acc += d;
+        }
+        z.last().copied()
     }
 
     pub fn add_train(&mut self, line: usize, pos: f64, length: f64, capacity: u32, door_streams: u32) -> usize {

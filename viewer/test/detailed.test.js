@@ -307,6 +307,30 @@ check("a platform at an elevated station goes with the deck (upper layer)", () =
   for (const pf of p2.platforms) eq(pf.layer, "upper");
   for (const pf of sp.platforms) eq(pf.layer, "ground");
 });
+check("lane structure: a shallow tunnel is covered; bridges go by height", () => {
+  const pts = [[0, 0], [50, 0], [100, 0], [150, 0]];
+  const low = { id: 1, kind: "road", width: 3.3, points: pts, elevation: [0, 2, 2, 0] };
+  const bands = (l) => D.splitLane(l).map((p) => p.band);
+  eq(bands(low), ["ground", "raised", "ground"]);
+  eq(bands(Object.assign({}, low, { structure: "bridge" })), ["ground", "raised", "ground"]);
+  const shallow = { id: 2, kind: "road", width: 3.3, points: pts, elevation: [0, -3, -3, 0] };
+  eq(bands(shallow), ["ground", "cut", "ground"]);
+  eq(bands(Object.assign({}, shallow, { structure: "tunnel" })), ["ground", "tunnel", "ground"]);
+  // An unknown structure changes nothing.
+  eq(bands(Object.assign({}, low, { structure: "pier" })), ["ground", "raised", "ground"]);
+});
+check("signs, signals and stops by level; plan crossings drawn", () => {
+  eq(["upper", "ground", "under", "ground"], [D.levelOfZ(6), D.levelOfZ(0.2), D.levelOfZ(-8), D.levelOfZ(undefined)]);
+  const calls = [];
+  const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : (...a) => calls.push(k)), set: (t, k, v) => { t[k] = v; return true; } });
+  const net = { signals: [{ id: 0, position: [0, 0], heading: 0, controls: "vehicle", z: 6 }, { id: 1, position: [5, 0], heading: 0, controls: "vehicle" }] };
+  const heads = (level) => { calls.length = 0; D.drawSignals(ctx, net, new Map(), { now: 0, scale: 4, level }); return calls.filter((c) => c === "save").length; };
+  const g = heads(undefined), u = heads("upper");
+  assert.ok(g > 0 && u > 0 && g === u, "one head on each level " + g + " " + u);
+  calls.length = 0;
+  D.drawPlanCrossings(ctx, { plan_crossings: [[1, 2]] }, { scale: 4 });
+  assert.ok(calls.includes("arc"));
+});
 check("station platform beside the track, clear of the ballast", () => {
   eq(sp.platforms.length, 1);
   const pf = sp.platforms[0];

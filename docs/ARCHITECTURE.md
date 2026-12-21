@@ -89,7 +89,10 @@ During a change the vehicle is in the target lane with a lateral offset that
 decays to 0; a shadow entry stays in the old lane. Two motor vehicles in one
 lane always interact (no lateral filtering), so a lane changer is a leader for
 the new follower at once. The new-follower search includes vehicles upstream
-on connectors into the target lane.
+on connectors into the target lane. A new follower that closes in by more
+than 0.5 m/s must also have room to stop behind the changer
+(gap >= s0 + dv^2 / (2 b_safe)) [D]: the MOBIL safety check alone let a fast
+follower that had just left a connector brake into a changer close ahead.
 
 A bicycle or e-scooter keeps its lateral position when it changes lanes and
 moves sideways at its own rate. The change ends only when its body is inside
@@ -100,7 +103,10 @@ the return to the old lane is itself a lane change (shadow in the lane given
 up), which is not given up a second time. A rider and a motor vehicle side
 by side whose bodies do not touch are beside each other, not leader and
 follower (the passing clearance applies only to a rider ahead); otherwise
-the two can wait for each other at a stop line.
+the two can wait for each other at a stop line. A rider who must turn to
+the near side but is away from its kerb position (after a late lane change)
+waits at the stop line while someone on the kerb side could ride on beside
+it, so that the turn does not cut across them.
 
 ## 5. Junctions
 
@@ -182,7 +188,11 @@ edge of a lane strip that a vehicle occupies or that a committed vehicle will
 reach before the pedestrian clears it and that can no longer stop (a vehicle
 that can still stop yields to the pedestrian on the crossing, so the two do
 not wait for each other). Crossing ends and corner walkways keep clear of the
-lanes of every road at the node, not only of the connectors.
+lanes of every road at the node, not only of the connectors. Before a
+crossing, the body stays off the first lane strip (beside the end of a short
+corner edge the walkway corridor can reach over the carriageway), and the
+crossing decision and the vehicles' view of a pedestrian at the kerb use
+the pedestrian's real progress towards that strip, not the kerb line.
 
 Driver yield probability (pass 7 Section 2.2): logit of the zebra value
 (legal priority, default 0.404 US) or the courtesy value (0.20), plus design
@@ -224,7 +234,8 @@ records the demonstration city (`scenarios::demo_city`, 4 x 3 blocks:
 signalised arterial with a bus line, all-way stops with zebras, a tram
 street, a T junction with a stop sign, a street at 30 degrees, a Y junction,
 a single-lane roundabout, a freeway with a deceleration lane, off-ramp,
-on-ramp and acceleration lane (eastbound only: the viewer has no bridges),
+on-ramp and acceleration lane each way (the ramps meet a street that crosses
+the freeway on a bridge; the freeway dips 3.5 m into a cut under it),
 a subway loop, cars, bicycles, e-scooters, pedestrians).
 `examples/manhattan.rs` records the Midtown scenario
 (`manhattan::midtown_scaled`, arguments: seconds, warm-up, frame interval,
@@ -235,6 +246,25 @@ end nodes so that the lanes of joining links line up (lane add or drop,
 ramps); `Network::map_pos` maps a position to a neighbouring lane by
 projection. A bus in a bay is drawn one lane
 width to the kerb side (`snapshot::draw_lat`).
+
+### Levels (bridges, tunnels, ramps)
+
+Nodes have an elevation (`NetworkBuilder::set_node_z`); a link may give one
+value per shape point (`LinkSpec.z`; empty = linear between its node
+elevations; a direction without values takes those of the reverse
+direction) and a `Structure` (`AtGrade`, `Bridge`, `Tunnel`). Junction areas
+are level at the node elevation. Lanes, connectors and walk edges carry z
+per point (empty = level 0) and `Network::has_levels` marks a network with
+any elevation; flat networks run exactly as before. Road users and
+pedestrians more than `LEVEL_SEPARATION` (2.5 m) apart in z do not
+interact. `Network::plan_crossings` lists roads that cross in plan with no
+shared node and less than 2.5 m apart (a missing junction or a missing
+elevation). On an upgrade a motor vehicle's acceleration is capped by its
+power reserve minus the grade (`GradeParams`, research doc 09 Section 2);
+riders climb at the speed their power holds (Parkin and Rotheram 2010);
+the time gap grows by 10 % in tunnels and on upgrades (at most 15 %). The
+snapshot carries lane, crossing and walkway elevation, structures, agent z
+and rail line elevation (`RailSystem::set_line_elevation`).
 
 ## 9. Tests
 
@@ -251,11 +281,15 @@ width to the kerb side (`snapshot::draw_lat`).
   0.7 demand has no footprint overlap, red run, conflict-area overlap or
   pedestrian conflict, with cars, buses, bikes, e-scooters, pedestrians and
   trains in the frames. The long checks (one hour at 0.7, 1.0, 1.2 and 1.4)
-  are run with `examples/manhattan.rs`.
+  are run with `examples/manhattan.rs`. The Park Avenue Viaduct is a bridge
+  with no plan crossing and grades under 9 %.
+- `tests/levels.rs`: bridge over a street (no interaction between levels,
+  no footprint overlap with z), plan crossing report, bad elevation input,
+  grade speeds of trucks, cars and riders, tunnels, rail line elevation.
 
 Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 `examples/debug_stuck.rs`, `scan_overlaps.rs`, `check_kerbs.rs`,
-`debug_bus.rs`, `calibrate.rs`.
+`debug_bus.rs`, `calibrate.rs`, `plan_crossings.rs`.
 
 ## 10. Known limits and open items
 
@@ -290,10 +324,11 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 - Research pass 9 backlog: traffic devices as data (humps, tables, cushions,
   bumps), all-way stop headways by case, tolls, ramp meters, RRFB, enforcement
   level, level crossing closure, work zones.
-- Midtown Manhattan demo simplifications: no Park Avenue Viaduct, First
-  Avenue tunnel (its lanes are on the surface road), FDR Drive or Lincoln
-  Tunnel helix (the viewer has no levels; tunnels are gateways at their
-  portal roads); no trucks, parking, curb deliveries or bus lanes; four
+- Midtown Manhattan demo simplifications: the Park Avenue Viaduct is a
+  bridge with design elevations [D] (4.9 m over the cross streets, 7.0 m at
+  the T junction, grades up to 8.6 %); no First Avenue tunnel (its lanes are
+  on the surface road), FDR Drive or Lincoln Tunnel helix (tunnels are
+  gateways at their portal roads); no trucks, parking, curb deliveries or bus lanes; four
   subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
   At 1.0 and 1.2 the network runs steady for one hour; at 1.4 queues grow

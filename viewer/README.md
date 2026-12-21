@@ -132,6 +132,13 @@ Optional fields (added in schema version 1, old files stay valid):
   ground level, except a `rail` lane, which is then a subway (old files).
   Bands: 3 m and more = bridge, 0.5 to 3 m = embankment, -0.5 to -4 m =
   cutting, below -4 m = tunnel.
+- `lane.structure`: `bridge` or `tunnel`. Sunken parts of a tunnel lane
+  are covered also above 4 m deep. Bridge lanes are drawn by their height.
+- `z` on signs, signals and stops: height of the road surface there.
+  Items at 0.5 m or more are drawn with the bridge deck; items below
+  -4 m (in a tunnel) are not drawn.
+- `network.plan_crossings`: points where two roads cross with no junction
+  on one level (a network error). The viewer marks each with a red ring.
 - `agent.z`: agent height, metres. `find_overlaps` and the viewer scan
   ignore pairs whose `z` differs by `LEVEL_SEPARATION` (2.5 m) or more.
 - `network.buildings`: `{id, kind, footprint, height, roof, name}`. `kind`

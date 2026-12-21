@@ -152,6 +152,7 @@ impl Demo {
                 speed_limit: None,
                 turn: None,
                 elevation: None,
+                structure: None,
             });
             let d = [b[0] - a[0], b[1] - a[1]];
             let len = d[0].hypot(d[1]);
@@ -307,6 +308,7 @@ impl Demo {
             kind: StopKind::Tram,
             position: [85.0, -60.0],
             name: Some("Demo tram stop".into()),
+            z: None,
         });
         // Subway: underground diagonal, two stations.
         add(
@@ -328,6 +330,7 @@ impl Demo {
                 kind: StopKind::Subway,
                 position: p,
                 name: Some(name.into()),
+                z: None,
             });
         }
         // Bus stop on the eastbound road lane.
@@ -336,6 +339,7 @@ impl Demo {
             kind: StopKind::Bus,
             position: [60.0, -ROAD_HALF / 2.0 - 2.5],
             name: Some("Demo bus stop".into()),
+            z: None,
         });
         net.junctions.push(JunctionView {
             id: 1,
@@ -361,6 +365,7 @@ impl Demo {
                 position: pos,
                 heading,
                 controls: SignalTarget::Vehicle,
+                z: None,
             });
             signal_ids.push((sid, axis, SignalTarget::Vehicle));
         }
@@ -378,6 +383,7 @@ impl Demo {
                     position: pos,
                     heading,
                     controls: SignalTarget::Pedestrian,
+                    z: None,
                 });
                 signal_ids.push((sid, road, SignalTarget::Pedestrian));
             }

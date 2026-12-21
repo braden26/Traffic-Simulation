@@ -16,11 +16,12 @@
 //! points along the streets to the East River.
 //!
 //! Simplifications (see docs/ARCHITECTURE.md, Manhattan demo):
-//! - The viewer has no bridges or levels, so roads at other levels are left
-//!   out: the Park Avenue Viaduct (Park Avenue stops at 41st St and starts
-//!   again at 46th St), the First Avenue tunnel (its lanes are added to the
-//!   surface road), FDR Drive and the Lincoln Tunnel helix. Each tunnel is a
-//!   gateway at its grade-level portal road.
+//! - Roads on more than one level: the Park Avenue Viaduct is modelled (a
+//!   bridge from 40th St over 41st and 42nd St, around Grand Central and
+//!   over 45th St to 46th St; elevations are design values). Still left out:
+//!   the First Avenue tunnel (its lanes are added to the surface road), FDR
+//!   Drive and the Lincoln Tunnel helix. Each tunnel is a gateway at its
+//!   grade-level portal road.
 //! - No trucks (long rigid bodies sweep outside their lane on tight turns),
 //!   no parking, no curb deliveries, no bus lanes (the core does not yet let
 //!   cars enter a bus lane to turn).
@@ -28,8 +29,8 @@
 //!   other at other depths (the 7 and the E/M) are left out because the
 //!   viewer has one underground level.
 
-use crate::geom::Vec2;
-use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId};
+use crate::geom::{Polyline, Vec2};
+use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId, Structure};
 use crate::params::Params;
 use crate::rail::{RailLine, Signalling, Station};
 use crate::rng::SplitMix64;
@@ -102,7 +103,8 @@ const AVENUES: [Avenue; 14] = [
     Avenue { name: "6th Ave", x: 273.0, blocks: "N4*11 N3*12", bike: true },
     Avenue { name: "5th Ave", x: 584.0, blocks: "S4*23", bike: false },
     Avenue { name: "Madison Ave", x: 738.0, blocks: "N2*8 N4*15", bike: false },
-    Avenue { name: "Park Ave", x: 893.0, blocks: "T2*7 -*5 T3*11", bike: false },
+    // 40th-46th St: the Park Avenue Viaduct (added in step 4).
+    Avenue { name: "Park Ave", x: 893.0, blocks: "T2*6 -*6 T3*11", bike: false },
     Avenue { name: "Lexington Ave", x: 1049.0, blocks: "S3*23", bike: false },
     Avenue { name: "3rd Ave", x: 1201.0, blocks: "N4*22 N3", bike: true },
     Avenue { name: "2nd Ave", x: 1418.0, blocks: "S5 S4 S6 S4*5 S5*12 S4 S5*2", bike: true },
@@ -254,6 +256,8 @@ enum Kind {
     },
     /// Tunnel approach road (no bicycles).
     Tunnel,
+    /// Park Avenue Viaduct (cars only, no walkway).
+    Viaduct,
 }
 
 fn lanes(kind: Kind, n: usize) -> Vec<LaneSpec> {
@@ -267,6 +271,7 @@ fn lanes(kind: Kind, n: usize) -> Vec<LaneSpec> {
         Kind::Avenue { bike: false } | Kind::Broadway { bike: false } | Kind::Street => vec![LaneSpec::road().with_speed(v); n],
         Kind::Twelfth => vec![LaneSpec::road().with_width(3.4).with_speed(30.0 * MPH); n],
         Kind::Tunnel => vec![LaneSpec::motor().with_width(3.4).with_speed(v); n],
+        Kind::Viaduct => vec![LaneSpec::motor().with_speed(v); n],
     }
 }
 
@@ -276,7 +281,7 @@ fn sidewalk(kind: Kind) -> f64 {
         Kind::Broadway { .. } => 4.0,
         Kind::Street => 3.5,
         Kind::Twelfth => 3.0,
-        Kind::Tunnel => 0.0,
+        Kind::Tunnel | Kind::Viaduct => 0.0,
     }
 }
 
@@ -342,6 +347,119 @@ impl Builder {
         }
         (i, o)
     }
+}
+
+/// Road surface elevations of the Park Avenue Viaduct (m) [D]: no source
+/// gives them. Over the near edge of a cross street: 4.3 m (14 ft) clear
+/// plus about 0.6 m of deck. At the T junction north of 42nd St: higher.
+const VIADUCT_DECK: f64 = 7.0;
+const VIADUCT_OVER_STREET: f64 = 4.9;
+
+/// The Park Avenue Viaduct (Wikipedia, "Park Avenue Viaduct"): from Park
+/// Ave at 40th St a two-way ramp rises over 41st and 42nd St (Pershing
+/// Square Viaduct) to a T junction just north of 42nd St. There it splits:
+/// the northbound leg passes east of Grand Central Terminal (over Depew
+/// Place), the southbound leg west of it (over Vanderbilt Ave); both pass
+/// over 45th St and come down through the Helmsley Building to Park Ave at
+/// 46th St. Two lanes each way [D]; the deck widths are 60 ft south of the
+/// T, 35 ft (west leg) and 33-53 ft (east leg). The surface service roads
+/// of Pershing Square (40th-42nd St) are left out.
+fn park_avenue_viaduct(m: &mut Builder, grid: &[Vec<Option<NodeId>>]) {
+    let ip = AVENUES.iter().position(|a| a.name == "Park Ave").expect("Park Ave");
+    let x = AVENUES[ip].x;
+    let at = |num: u32| grid[ip][street_index(num)].expect("Park Ave node");
+    let (p40, p46) = (at(40), at(46));
+    let y = |num: u32| STREETS[street_index(num)].1;
+    let t = m.b.add_node(Vec2::new(x, y(42) + 25.0), NodeControl::Priority);
+    m.b.set_node_z(t, VIADUCT_DECK);
+    // Two-way ramp, 40th St to the T.
+    let up = m.link(p40, t, Kind::Viaduct, 2);
+    let down = m.link(t, p40, Kind::Viaduct, 2);
+    let over_41 = Vec2::new(x, y(41) - 10.0);
+    for l in [up, down] {
+        let spec = m.b.link_spec_mut(l);
+        spec.shape = vec![over_41];
+        spec.structure = Structure::Bridge;
+    }
+    m.b.link_spec_mut(up).z = vec![VIADUCT_OVER_STREET];
+    // The legs around the terminal, about 45 m from the avenue centre. At
+    // 46th St they arrive side by side, one lane pair each side of the
+    // avenue centre line. Corners are rounded (radius 30 m [D]): lanes on a
+    // sharp kink do not run parallel, and vehicles that change lane there
+    // would not keep their places.
+    let leg = |side: f64| -> (Vec<Vec2>, Vec<f64>) {
+        let key = [
+            Vec2::new(x, y(42) + 25.0),
+            Vec2::new(x + side * 40.0, y(42) + 50.0),
+            Vec2::new(x + side * 45.0, y(45) + 10.0),
+            Vec2::new(x + side * 12.0, y(45) + 55.0),
+            Vec2::new(x, y(46)),
+        ];
+        let pts = rounded_corners(&key, 30.0, 6.0);
+        // Elevation: deck level to the first curve, down to over 45th St,
+        // then at one grade to street level at the edge of the junction area
+        // at 46th St (about 16 m before the node centre); linear in distance
+        // along the rounded line between these places.
+        let mut all = vec![key[0]];
+        all.extend(pts.iter().copied());
+        all.push(key[4]);
+        let line = Polyline::new(all);
+        let at = |p: Vec2| line.project(p).0;
+        let knots = [(0.0, VIADUCT_DECK), (at(key[1]), VIADUCT_DECK), (at(key[2]), VIADUCT_OVER_STREET), (line.length() - 16.0, 0.0)];
+        let z_of = |s: f64| {
+            let i = knots.windows(2).position(|w| s <= w[1].0).unwrap_or(knots.len() - 2);
+            let (a, b) = (knots[i], knots[i + 1]);
+            (a.1 + (b.1 - a.1) * ((s - a.0) / (b.0 - a.0)).clamp(0.0, 1.0)).max(0.0)
+        };
+        let z = pts.iter().map(|&p| z_of(at(p))).collect();
+        (pts, z)
+    };
+    let half = 2.0 * 3.25 / 2.0;
+    let nb = m.link(t, p46, Kind::Viaduct, 2);
+    let (pts, z) = leg(1.0);
+    let spec = m.b.link_spec_mut(nb);
+    spec.shape = pts;
+    spec.z = z;
+    spec.structure = Structure::Bridge;
+    m.b.set_end_offsets(nb, 0.0, -half);
+    let sb = m.link(p46, t, Kind::Viaduct, 2);
+    let (mut pts, mut z) = leg(-1.0);
+    pts.reverse();
+    z.reverse();
+    let spec = m.b.link_spec_mut(sb);
+    spec.shape = pts;
+    spec.z = z;
+    spec.structure = Structure::Bridge;
+    m.b.set_end_offsets(sb, -half, 0.0);
+}
+
+/// Inner points of the polyline `pts` (ends left out) with each corner
+/// replaced by a circular arc of radius `r` (smaller where the segments are
+/// short), sampled at most every `step_deg` degrees.
+fn rounded_corners(pts: &[Vec2], r: f64, step_deg: f64) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for i in 1..pts.len() - 1 {
+        let (a, b, c) = (pts[i - 1], pts[i], pts[i + 1]);
+        let (d0, d1) = ((b - a).normalized(), (c - b).normalized());
+        let turn = d0.cross(d1).atan2(d0.dot(d1));
+        if turn.abs() < 1e-3 {
+            out.push(b);
+            continue;
+        }
+        // Tangent length; at most 45 % of each segment.
+        let half = turn.abs() / 2.0;
+        let tl = (r * half.tan()).min(0.45 * a.distance(b)).min(0.45 * b.distance(c));
+        let rr = tl / half.tan();
+        let p0 = b - d0 * tl;
+        let centre = p0 + if turn > 0.0 { d0.perp_left() } else { -d0.perp_left() } * rr;
+        let n = (turn.abs().to_degrees() / step_deg).ceil().max(1.0) as usize;
+        let a0 = (p0 - centre).angle();
+        for k in 0..=n {
+            let ang = a0 + turn * k as f64 / n as f64;
+            out.push(centre + Vec2::new(ang.cos(), ang.sin()) * rr);
+        }
+    }
+    out
 }
 
 /// Bus line definition: name, route as node chain, headway (s), first dispatch (s), SBS.
@@ -475,6 +593,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     for w in qmt_appr.windows(2) {
         m.link(w[0], w[1], Kind::Tunnel, 2);
     }
+    park_avenue_viaduct(&mut m, &grid);
 
     // 5. Boundary stubs. Avenues south of 34th and north of 57th St.
     let mut south_stub = vec![(None, None); ni];

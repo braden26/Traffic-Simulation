@@ -303,18 +303,26 @@
       s += seg;
       q.push({ p: b, z: zb, s });
     }
+    // A sunken part of a tunnel lane is covered also above 4 m deep. (A
+    // bridge lane is drawn by its height: core links marked as bridges
+    // include their ramps, which are embankments where low.)
+    const bandAt = (z) => {
+      const b = bandOf(z);
+      if (l.structure === "tunnel" && b === "cut") return "tunnel";
+      return b;
+    };
     const pieces = [];
     let cur = null;
     for (let i = 1; i < q.length; i++) {
       if (q[i].s - q[i - 1].s < 1e-9) continue;
-      const band = bandOf((q[i].z + q[i - 1].z) / 2);
+      const band = bandAt((q[i].z + q[i - 1].z) / 2);
       if (!cur || cur.band !== band) {
         cur = { lane: l, pts: [q[i - 1].p], zs: [q[i - 1].z], s0: q[i - 1].s, s1: q[i - 1].s, band, layer: LAYER_OF[band] };
         pieces.push(cur);
       }
       cur.pts.push(q[i].p); cur.zs.push(q[i].z); cur.s1 = q[i].s;
     }
-    return pieces.length ? pieces : [{ lane: l, pts: l.points, zs, s0: 0, s1: L, band: bandOf(zs[0]), layer: LAYER_OF[bandOf(zs[0])] }];
+    return pieces.length ? pieces : [{ lane: l, pts: l.points, zs, s0: 0, s1: L, band: bandAt(zs[0]), layer: LAYER_OF[bandAt(zs[0])] }];
   }
   // First crossing of polyline a by polyline b: point, distance along a,
   // and the unit direction of b there. Null if they do not cross.
@@ -1771,12 +1779,38 @@
     for (let i = 0; i < 4; i++) { roundRect(ctx, -0.09 + i * 0.047, 0.02, 0.04, 0.13, 0.02); ctx.fill(); }
     roundRect(ctx, -0.15, -0.1, 0.07, 0.11, 0.03); ctx.fill();
   }
+  // Level of a sign, signal or stop from its height: "upper" (on a bridge
+  // or ramp, drawn with the deck), "under" (in a tunnel: not drawn) or
+  // "ground". o.level picks the level to draw (default "ground").
+  function levelOfZ(z) {
+    z = z || 0;
+    return z >= 0.5 ? "upper" : z < -4 ? "under" : "ground";
+  }
+  const onLevel = (item, o) => levelOfZ(item.z) === ((o && o.level) || "ground");
   function drawSignals(ctx, net, states, o) {
     const blink = Math.floor(o.now / 500) % 2 === 1;
     // True size when zoomed in; up to 3x larger when zoomed out so the
     // state stays visible (a head is at least about 12 px long).
     const k = o.scale ? Math.min(3, Math.max(1, 12 / (1.1 * o.scale))) : 1;
-    for (const s of net.signals || []) drawSignalHead(ctx, s, states.get(s.id) || "off", blink, k);
+    for (const s of net.signals || []) if (onLevel(s, o)) drawSignalHead(ctx, s, states.get(s.id) || "off", blink, k);
+  }
+
+  // Network errors: roads that cross in plan with no junction and on one
+  // level. A red ring and "!" at a fixed screen size, on top of everything.
+  function drawPlanCrossings(ctx, net, o) {
+    const pcs = net.plan_crossings || [];
+    if (!pcs.length) return;
+    const r = 9 / o.scale;
+    ctx.save();
+    ctx.lineWidth = 2.5 / o.scale;
+    ctx.setLineDash([]);
+    for (const p of pcs) {
+      ctx.fillStyle = "rgba(230,30,30,0.25)";
+      ctx.strokeStyle = "#e01e1e";
+      ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+      text(ctx, "!", p[0], p[1], r * 1.1, "#e01e1e");
+    }
+    ctx.restore();
   }
 
   // ------------------------------------------------------------ signs
@@ -1921,6 +1955,7 @@
     const own = (net.signs || []).some((s) => s.kind === "railway_crossing");
     const all = (net.signs || []).concat(prep && !own ? prep.extraSigns || [] : []);
     for (const s of all) {
+      if (!onLevel(s, o)) continue;
       const [w, h] = signSize(s.kind, us);
       const k = Math.max(1, minPx / (Math.max(w, h) * o.scale));
       ctx.fillStyle = "rgba(0,0,0,0.3)";
@@ -2225,7 +2260,7 @@
   }
 
   window.TrafficDetailed = {
-    prepare, drawNetwork, drawUpper, drawCrossingGates, drawBuildings, drawBuilding, drawPlatform, drawEntrance, drawRxr,
+    prepare, drawNetwork, drawUpper, levelOfZ, drawPlanCrossings, drawCrossingGates, drawBuildings, drawBuilding, drawPlatform, drawEntrance, drawRxr,
     splitLane, bandOf, makeBuilding, polysOverlap, convexHull, drawSignals, drawSignalHead, drawSigns, drawSignFace, signSize, drawAgent,
     drawArrow, drawYieldLine, drawBikeSymbol, personKind, carType, geometricTurn, hash, pointAt, PAL,
   };

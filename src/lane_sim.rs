@@ -7,6 +7,10 @@ use crate::network::{LaneId, Turn};
 use crate::sim::{Occ, Simulation};
 use crate::vehicle::{DriverType, Vehicle, VehicleId};
 
+/// Closing speed (m/s) of the new follower above which a lane changer also
+/// needs a lag gap that lets the follower stop behind it [D].
+const LAG_CLOSING_SPEED: f64 = 0.5;
+
 /// Cycle-only lane: micro-vehicles and nothing else.
 fn cycle_only(m: crate::network::ModeMask) -> bool {
     m & crate::network::modes::MICRO != 0 && m & !crate::network::modes::MICRO == 0
@@ -144,6 +148,21 @@ impl Simulation {
                 }
                 let (a_new, _) = self.path_accel(id, n, pos_n, lat_n);
                 let nf = self.follower_with_upstream(n, pos_n, v, lat_n);
+                // Lag gap: besides the MOBIL braking test (whose ACC blend
+                // trusts that the changer will not brake), a new follower
+                // that closes in must be able to stop behind the changer:
+                // standstill gap plus the speed difference at b_safe.
+                if let Some(o) = nf.filter(|o| o.v > v.v + LAG_CLOSING_SPEED) {
+                    let f = &self.vehicles[o.veh];
+                    let gap = pos_n - v.driver.length - o.pos;
+                    let need = f.driver.idm_s0 + (o.v - v.v).powi(2) / (2.0 * mp.b_safe);
+                    if gap < need {
+                        if mandatory {
+                            courtesy.push((n, id));
+                        }
+                        continue;
+                    }
+                }
                 let (a_nf, a_nf_new) = match nf {
                     Some(o) => {
                         let f = &self.vehicles[o.veh];
