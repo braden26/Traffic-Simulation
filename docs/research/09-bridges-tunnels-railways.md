@@ -50,8 +50,8 @@ and which links share a structure.
 ### 2.2 Model [D]
 
 - Every vehicle gets `a_max(v, grade) = a_engine(v) - g × grade -
-  resistance(v)`. Cars barely notice 3-5%; trucks (200 lb/hp ≈ 0.12 kW/kg
-  [K]) slow to crawl speed on long grades. The IDM free acceleration term
+  resistance(v)`. Cars barely notice 3-5%; trucks (200 lb/hp ≈ 8.2 W/kg
+  [V: 745.7 W / 90.7 kg]; review fix: was "0.12 kW/kg") slow to crawl speed on long grades. The IDM free acceleration term
   uses `min(a, a_max(v, grade))`.
 - Downgrades: trucks keep a lower v0 (brake fade rule) [D].
 - Grade data comes from the deck z profile.
