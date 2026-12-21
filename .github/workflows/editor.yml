@@ -45,3 +45,28 @@ jobs:
             });'
       - name: Editor logic tests (with the WebAssembly core)
         run: node editor/test/editor.test.js
+      - name: Live demo module (traffic-live) runs both scenarios
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p traffic-live --config 'profile.release.debug=0'
+          node -e '
+            const fs = require("fs");
+            const bytes = fs.readFileSync("target/wasm32-unknown-unknown/release/traffic_live.wasm");
+            WebAssembly.instantiate(bytes, {}).then(({ instance }) => {
+              const x = instance.exports;
+              const out = () => JSON.parse(Buffer.from(new Uint8Array(x.memory.buffer, x.tl_out_ptr(), x.tl_out_len())).toString());
+              for (const sc of [0, 1]) {
+                if (x.tl_start(sc, 7) !== 0) throw new Error("scenario " + sc + " does not start");
+                if (x.tl_network() !== 0 || out().type !== "network") throw new Error("no network");
+                x.tl_set_demand(1.5);
+                x.tl_advance(60);
+                x.tl_frame();
+                const f = out();
+                x.tl_stats();
+                const s = out();
+                console.log("scenario", sc, "t", s.t, "agents", f.agents.length, "vehicles spawned", s.vehicles_spawned);
+                if (!(f.agents.length > 0) || s.demand_scale !== 1.5) throw new Error("scenario " + sc + ": no traffic");
+                if (s.overlaps + s.conflict_overlaps + s.ped_conflicts) throw new Error("scenario " + sc + ": safety faults");
+              }
+            });'
+      - name: Live demo pages build
+        run: python3 scripts/build_pages.py /tmp/pages && node --check pages/live.js

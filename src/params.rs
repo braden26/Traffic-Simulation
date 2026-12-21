@@ -147,6 +147,23 @@ pub struct DriverTypeParams {
 }
 
 /// Slow random drift of each car driver's desired time gap T (pass 6
+/// Slow drift of each car driver's desired speed around the driver's own
+/// value: nobody holds an exact speed, so free-flowing cars close up and
+/// fall back a little. Ornstein-Uhlenbeck process on the v0 factor; the
+/// process, tau and sd are [D] (no measured within-driver values in the
+/// research docs). The deviation is relative to the driver's mean and stays
+/// within three standard deviations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpeedDriftParams {
+    pub enabled: bool,
+    /// Correlation time (s). [D]
+    pub tau: f64,
+    /// Stationary standard deviation of the v0 factor around the driver's
+    /// own mean (fraction of the speed limit). [D] 0.03 = about 1 mph at
+    /// 35 mph.
+    pub sd: f64,
+}
+
 /// Section 4.3, Jiang et al. 2014: a 2D-IDM with T varying in time between
 /// 0.5 and 1.9 s reproduces the concave growth of speed oscillations along
 /// a platoon). Ornstein-Uhlenbeck process around the driver's own mean T.
@@ -167,6 +184,9 @@ pub struct TimeGapDriftParams {
 
 // Defaults for parameters added after the first parameter files (old files
 // still load).
+fn default_speed_drift() -> SpeedDriftParams {
+    SpeedDriftParams { enabled: true, tau: 60.0, sd: 0.03 }
+}
 fn default_minor_near_turn_multi() -> GapPair {
     GapPair { t_c: 6.9, t_f: 3.3 }
 }
@@ -461,6 +481,8 @@ pub struct Params {
     pub escooter: VehicleClassParams,
     pub driver_types: DriverTypeParams,
     pub time_gap_drift: TimeGapDriftParams,
+    #[serde(default = "default_speed_drift")]
+    pub speed_drift: SpeedDriftParams,
     pub mobil: MobilParams,
     pub junction: JunctionParams,
     pub signal: SignalParams,
@@ -593,7 +615,15 @@ impl Default for Params {
             // gives 1,808 veh/h; a 1.6 gives 1,848 veh/h (1.95 s), inside the
             // pass 7 registry range a 1.5-1.8 and target 1,850-1,900.
             car: VehicleClassParams {
-                v0_factor: Normal::new(1.0, 0.1, 0.8, 1.2),
+                // Free-flow speed spread between drivers [V, fitted]: with the
+                // driver-type factors (x0.9 / x1.1 for 15 % each) this gives
+                // 58 % of free-flowing cars above the limit, 33 % more than
+                // 5 mph and 14 % more than 10 mph above it at 40 mph, as the
+                // NHTSA National Traffic Speeds Surveys measured on arterials
+                // and collectors (2009: 56-59 / 31-33 / 13-15 %; 2015:
+                // 59-60 / 36-37 / 18-19 %). SD about 7.7 mph at 40 mph (field
+                // test HS 810 849, 35 mph sites: SD 6.5-8.9 mph).
+                v0_factor: Normal::new(1.04, 0.19, 0.6, 1.6),
                 v_max: Normal::fixed(180.0 * KMH),
                 time_gap: Normal::new(1.0, 0.25, 0.5, 2.0),
                 min_gap: 2.0,
@@ -703,6 +733,7 @@ impl Default for Params {
                 aggressive: DriverTypeFactors { time_gap: 1.0 / 1.5, min_gap: 1.0 / 2.0, accel: 2.0 / 1.4, decel: 3.0 / 2.0, v0: 1.1 },
             },
             time_gap_drift: TimeGapDriftParams { enabled: true, tau: 30.0, sd: 0.15, min: 0.5, max: 1.9 },
+            speed_drift: default_speed_drift(),
             mobil: MobilParams {
                 b_safe: 3.0,
                 b_safe_aggressive: 4.0,
@@ -853,6 +884,10 @@ impl Params {
         let d = &self.time_gap_drift;
         if d.enabled && (d.tau <= 0.0 || d.sd < 0.0 || d.min <= 0.0 || d.max < d.min) {
             e.push("time_gap_drift: tau > 0, sd >= 0, 0 < min <= max".into());
+        }
+        let s = &self.speed_drift;
+        if s.enabled && (s.tau <= 0.0 || s.sd < 0.0) {
+            e.push("speed_drift: tau > 0, sd >= 0".into());
         }
         let g = &self.grade;
         for (name, c) in [("car", &g.car), ("truck", &g.truck), ("bus", &g.bus), ("bicycle", &g.bicycle), ("escooter", &g.escooter)] {

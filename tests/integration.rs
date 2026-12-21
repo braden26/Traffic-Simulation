@@ -355,25 +355,51 @@ fn turn_on_red_only_where_allowed() {
         // Southern approach turning right (near side, RHT) towards the east.
         sim.add_flow(VehicleClass::Car, si, _eo, 300.0, 0.0, 600.0);
         sim.add_flow(VehicleClass::Car, wi, _eo, 300.0, 0.0, 600.0);
-        // Count right-turners that enter during red.
+        // Count right-turners that enter during red. A vehicle that decided
+        // at amber to go (it was too close to stop) and reaches the line just
+        // after the change to red is a late amber entry, not a turn on red:
+        // it is counted apart and must enter close to the start of the red.
         let mut entered_on_red = 0;
         let mut prev: Vec<u64> = vec![];
+        let mut amber_goers: Vec<u64> = vec![];
+        let g = sim
+            .net
+            .lanes
+            .iter()
+            .find(|l| l.is_connector() && sim.net.lanes[l.from_lane.unwrap()].link == Some(si))
+            .unwrap()
+            .signal_group
+            .unwrap();
+        let mut red_since = 0.0;
+        let mut was_red = false;
         for _ in 0..(900.0 / 0.25) as usize {
             sim.step();
+            let red = sim.signals.aspect(g).is_red();
+            if red && !was_red {
+                red_since = sim.time - 0.25;
+            }
+            was_red = red;
             let mut now = vec![];
+            let mut goers = vec![];
             for v in sim.vehicles.iter().filter(|v| v.alive) {
                 let l = &sim.net.lanes[v.lane];
+                if l.link == Some(si) && v.amber_go == Some(true) {
+                    goers.push(v.agent_key);
+                }
                 if l.is_connector() && sim.net.lanes[l.from_lane.unwrap()].link == Some(si) {
                     now.push(v.agent_key);
-                    if !prev.contains(&v.agent_key) {
-                        let g = l.signal_group.unwrap();
-                        if sim.signals.aspect(g).is_red() {
+                    if !prev.contains(&v.agent_key) && red {
+                        if amber_goers.contains(&v.agent_key) {
+                            let late = sim.time - red_since;
+                            assert!(late <= 1.0, "late amber entry {late:.2} s after the start of red");
+                        } else {
                             entered_on_red += 1;
                         }
                     }
                 }
             }
             prev = now;
+            amber_goers = goers;
         }
         assert_safe(&sim, "turn on red");
         entered_on_red
@@ -514,4 +540,46 @@ fn riders_who_pass_in_the_traffic_lane_return_to_the_cycle_lane() {
     let mean = 3.6 * sum / n as f64;
     assert!(mean > 32.0, "car mean speed {mean:.1} km/h");
     assert_eq!(sim.stats.overlaps + sim.stats.conflict_overlaps, 0, "{:?}", sim.stats);
+}
+
+/// `Simulation::set_demand_scale` changes the generated vehicle and pedestrian
+/// flows while the run goes on (live density control). Timetabled transit is
+/// not scaled. The same changes at the same times give the same run.
+#[test]
+fn demand_scale_changes_flows_while_running() {
+    let run = |scale: Option<f64>| {
+        let mut city = scenarios::demo_city(Params::default(), 7, 600.0);
+        if let Some(s) = scale {
+            city.sim.set_demand_scale(s);
+        }
+        city.sim.run_for(600.0);
+        let st = &city.sim.stats;
+        (st.spawned, st.ped_spawned, city.sim.state_hash())
+    };
+    let (base, base_peds, base_hash) = run(None);
+    let (zero, zero_peds, _) = run(Some(0.0));
+    let (double, _, double_hash) = run(Some(2.0));
+    let (one, _, one_hash) = run(Some(1.0));
+    assert!(base > 300, "base run spawns vehicles ({base})");
+    assert!(zero < 15, "scale 0 leaves only timetabled transit ({zero})");
+    assert!(base_peds > 0 && zero_peds == 0, "pedestrians follow the scale ({base_peds}, {zero_peds})");
+    let ratio = (double - zero) as f64 / (base - zero) as f64;
+    assert!((1.7..2.3).contains(&ratio), "scale 2 doubles the generated flow ({ratio:.2})");
+    assert_eq!((one, one_hash), (base, base_hash), "scale 1 is the default");
+    assert_ne!(double_hash, base_hash);
+    // A change during the run is deterministic and takes effect at once.
+    let changed = || {
+        let mut city = scenarios::demo_city(Params::default(), 7, 600.0);
+        city.sim.run_for(300.0);
+        let before = city.sim.stats.spawned;
+        city.sim.set_demand_scale(0.0);
+        city.sim.run_for(300.0);
+        (city.sim.stats.spawned - before, city.sim.state_hash())
+    };
+    let (after_a, hash_a) = changed();
+    let (after_b, hash_b) = changed();
+    assert_eq!(hash_a, hash_b, "same changes, same run");
+    assert_ne!(hash_a, base_hash);
+    assert!(after_a < 10, "scale 0 stops new demand at once ({after_a})");
+    assert_eq!(after_a, after_b);
 }

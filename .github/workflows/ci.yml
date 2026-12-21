@@ -21,7 +21,7 @@ jobs:
       - name: Tests
         run: cargo test --release --workspace
       - name: Viewer checks
-        run: node viewer/test/detailed.test.js
+        run: node viewer/test/detailed.test.js && node viewer/test/viewer-live.test.js
       - name: Parameter file is up to date
         run: |
           cargo run -q --release --bin dump_params > /tmp/params.json

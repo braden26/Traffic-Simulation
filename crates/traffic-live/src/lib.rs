@@ -1,0 +1,366 @@
+//! WebAssembly entry points for the live demo pages: the demonstration city
+//! (`scenarios::demo_city`) and Midtown Manhattan (`manhattan::midtown`) run
+//! in the browser, and the page changes the demand while traffic moves
+//! (`Simulation::set_demand_scale`).
+//!
+//! The ABI is plain functions with integer and float arguments, so the page
+//! needs no generated glue code. Text results (JSON) are at `tl_out_ptr()` /
+//! `tl_out_len()` until the next call that writes output.
+//!
+//! 1. `tl_start(scenario, seed)`: 0 = demonstration city, 1 = Midtown.
+//!    Returns 0, or 1 for an unknown scenario. The demand starts at scale 1.
+//! 2. `tl_network()`: output = the network (`NetworkView` JSON, with
+//!    `"type":"network"`, the same as line 1 of a recording).
+//! 3. `tl_set_demand(scale)` at any time (finite, >= 0).
+//! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
+//! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
+//!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
+//!
+//! Status codes: 0 = done, 1 = bad argument, 2 = no run is active.
+//!
+//! A panic in the core stops the module with a trap (wasm has no unwinding).
+//! The message is kept: the page reads it with `tl_panic_ptr()` /
+//! `tl_panic_len()`. Make a new instance after a trap.
+
+use std::cell::RefCell;
+use std::sync::Once;
+
+use traffic_sim::scenarios::DemoCity;
+use traffic_sim::vehicle::VehicleClass;
+use traffic_sim::view::ViewBridge;
+use traffic_sim::{manhattan, scenarios, Params};
+use traffic_view_api::{round_frame, FrameView, NetworkView};
+
+/// Demand runs to this time (s): 30 days, longer than any page visit.
+pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
+
+/// The scenarios a page can start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    DemoCity,
+    Midtown,
+}
+
+impl Scenario {
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Scenario::DemoCity),
+            1 => Some(Scenario::Midtown),
+            _ => None,
+        }
+    }
+}
+
+/// One live run: the scenario, its view mapping and the stepping logic.
+pub struct LiveRun {
+    pub city: DemoCity,
+    pub bridge: ViewBridge,
+}
+
+/// Totals for the page's statistics panel.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LiveStats {
+    /// Simulation time (s).
+    pub t: f64,
+    pub demand_scale: f64,
+    /// Generated demand at demand scale 1.0 now (vehicles/h, persons/h);
+    /// the page multiplies by `demand_scale` to show the current demand.
+    pub base_vehicles_per_hour: f64,
+    pub base_peds_per_hour: f64,
+    /// Vehicles in the network now, by class.
+    pub cars: usize,
+    pub buses: usize,
+    pub trams: usize,
+    pub bikes: usize,
+    pub scooters: usize,
+    pub trucks: usize,
+    pub pedestrians: usize,
+    /// Mean speed of the cars in the network now (m/s).
+    pub car_mean_speed: f64,
+    /// Share of cars in the network that are slower than 1 m/s.
+    pub cars_stopped_share: f64,
+    /// Totals since the start.
+    pub vehicles_spawned: u64,
+    pub vehicles_arrived: u64,
+    pub peds_arrived: u64,
+    pub boardings: u64,
+    /// Mean travel time of the vehicles that arrived (s).
+    pub mean_trip_time: f64,
+    /// Fault counters (must stay 0).
+    pub overlaps: u64,
+    pub conflict_overlaps: u64,
+    pub ped_conflicts: u64,
+}
+
+impl LiveRun {
+    /// Build a scenario with demand at scale 1.0 until [`DEMAND_UNTIL`].
+    pub fn new(scenario: Scenario, seed: u64) -> Self {
+        let p = Params::default();
+        let city = match scenario {
+            Scenario::DemoCity => scenarios::demo_city(p, seed, DEMAND_UNTIL),
+            Scenario::Midtown => manhattan::midtown(p, seed, DEMAND_UNTIL),
+        };
+        let bridge = ViewBridge::new(&city.sim);
+        LiveRun { city, bridge }
+    }
+
+    pub fn network(&self) -> &NetworkView {
+        self.bridge.network()
+    }
+
+    /// Run until `seconds` more of simulation time have passed (whole steps).
+    pub fn advance(&mut self, seconds: f64) -> f64 {
+        let end = self.city.sim.time + seconds.max(0.0);
+        while self.city.sim.time < end - 1e-9 {
+            self.city.step();
+        }
+        self.city.sim.time
+    }
+
+    pub fn frame(&self) -> FrameView {
+        let mut f = self.bridge.frame(&self.city.sim);
+        round_frame(&mut f);
+        f
+    }
+
+    pub fn stats(&self) -> LiveStats {
+        let sim = &self.city.sim;
+        let (base_veh, base_peds) = sim.base_demand_at(sim.time);
+        let mut s = LiveStats {
+            t: sim.time,
+            demand_scale: sim.demand_scale(),
+            base_vehicles_per_hour: base_veh,
+            base_peds_per_hour: base_peds,
+            cars: 0,
+            buses: 0,
+            trams: 0,
+            bikes: 0,
+            scooters: 0,
+            trucks: 0,
+            pedestrians: sim.active_peds(),
+            car_mean_speed: 0.0,
+            cars_stopped_share: 0.0,
+            vehicles_spawned: sim.stats.spawned,
+            vehicles_arrived: sim.stats.arrived,
+            peds_arrived: sim.stats.ped_arrived,
+            boardings: sim.stats.boardings,
+            mean_trip_time: if sim.stats.arrived > 0 {
+                sim.stats.total_travel_time / sim.stats.arrived as f64
+            } else {
+                0.0
+            },
+            overlaps: sim.stats.overlaps,
+            conflict_overlaps: sim.stats.conflict_overlaps,
+            ped_conflicts: sim.stats.ped_conflicts,
+        };
+        let (mut sum, mut stopped) = (0.0, 0usize);
+        for v in sim.vehicles.iter().filter(|v| v.alive) {
+            match v.class {
+                VehicleClass::Car => {
+                    s.cars += 1;
+                    sum += v.v;
+                    if v.v < 1.0 {
+                        stopped += 1;
+                    }
+                }
+                VehicleClass::Bus => s.buses += 1,
+                VehicleClass::Tram => s.trams += 1,
+                VehicleClass::Bicycle => s.bikes += 1,
+                VehicleClass::EScooter => s.scooters += 1,
+                VehicleClass::Truck => s.trucks += 1,
+            }
+        }
+        if s.cars > 0 {
+            s.car_mean_speed = sum / s.cars as f64;
+            s.cars_stopped_share = stopped as f64 / s.cars as f64;
+        }
+        s
+    }
+}
+
+#[derive(Default)]
+struct State {
+    out: Vec<u8>,
+    run: Option<LiveRun>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static PANIC: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn keep_panics() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.to_string().into_bytes();
+            let _ = PANIC.try_with(|p| {
+                if let Ok(mut p) = p.try_borrow_mut() {
+                    *p = msg;
+                }
+            });
+            default(info);
+        }));
+    });
+}
+
+/// Network JSON with the `"type":"network"` tag of recordings.
+pub fn network_json(net: &NetworkView) -> Vec<u8> {
+    let mut v = serde_json::to_value(net).unwrap();
+    if let serde_json::Value::Object(m) = &mut v {
+        m.insert("type".into(), "network".into());
+    }
+    serde_json::to_vec(&v).unwrap()
+}
+
+#[no_mangle]
+pub extern "C" fn tl_start(scenario: u32, seed: u32) -> u32 {
+    keep_panics();
+    let Some(sc) = Scenario::from_code(scenario) else {
+        return 1;
+    };
+    let run = LiveRun::new(sc, seed as u64);
+    STATE.with(|s| s.borrow_mut().run = Some(run));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn tl_network() -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        let out = network_json(run.network());
+        s.out = out;
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_set_demand(scale: f64) -> u32 {
+    if !(scale.is_finite() && scale >= 0.0) {
+        return 1;
+    }
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            run.city.sim.set_demand_scale(scale);
+            0
+        }
+        None => 2,
+    })
+}
+
+/// Run `seconds` more; returns the new time, or -1 without a run.
+#[no_mangle]
+pub extern "C" fn tl_advance(seconds: f64) -> f64 {
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => run.advance(seconds),
+        None => -1.0,
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_time() -> f64 {
+    STATE.with(|s| s.borrow().run.as_ref().map_or(-1.0, |r| r.city.sim.time))
+}
+
+#[no_mangle]
+pub extern "C" fn tl_frame() -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        let out = serde_json::to_vec(&run.frame()).unwrap();
+        s.out = out;
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_stats() -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        let out = serde_json::to_vec(&run.stats()).unwrap();
+        s.out = out;
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_out_ptr() -> *const u8 {
+    STATE.with(|s| s.borrow().out.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn tl_out_len() -> usize {
+    STATE.with(|s| s.borrow().out.len())
+}
+
+#[no_mangle]
+pub extern "C" fn tl_panic_ptr() -> *const u8 {
+    PANIC.with(|p| p.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn tl_panic_len() -> usize {
+    PANIC.with(|p| p.borrow().len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The live path gives the same run as a direct one, and a demand change
+    /// takes effect while the run goes on.
+    #[test]
+    fn live_run_matches_direct_run_and_follows_the_demand() {
+        let mut a = LiveRun::new(Scenario::DemoCity, 3);
+        let mut b = scenarios::demo_city(Params::default(), 3, DEMAND_UNTIL);
+        a.advance(120.0);
+        while b.sim.time < 120.0 - 1e-9 {
+            b.step();
+        }
+        assert_eq!(a.city.sim.state_hash(), b.sim.state_hash());
+        let f = a.frame();
+        assert!(!f.agents.is_empty());
+        let before = a.stats().vehicles_spawned;
+        a.city.sim.set_demand_scale(0.0);
+        a.advance(120.0);
+        let st = a.stats();
+        assert!(
+            st.vehicles_spawned - before < 10,
+            "scale 0 stops generated demand"
+        );
+        assert_eq!(st.demand_scale, 0.0);
+        // Demo city at scale 1: 2 x 900 freeway + 12 x 50 ramp trips + streets.
+        assert!(
+            st.base_vehicles_per_hour > 2400.0,
+            "{}",
+            st.base_vehicles_per_hour
+        );
+        assert!(st.base_peds_per_hour > 0.0);
+        assert_eq!(a.city.sim.base_demand_at(DEMAND_UNTIL + 1.0), (0.0, 0.0));
+        assert_eq!(
+            (st.overlaps, st.conflict_overlaps, st.ped_conflicts),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn abi_round_trip() {
+        assert_eq!(tl_frame(), 2, "no run yet");
+        assert_eq!(tl_start(9, 1), 1);
+        assert_eq!(tl_start(0, 1), 0);
+        assert_eq!(tl_network(), 0);
+        let text = STATE.with(|s| String::from_utf8(s.borrow().out.clone()).unwrap());
+        assert!(text.starts_with('{') && text.contains(r#""type":"network""#));
+        assert_eq!(tl_set_demand(-1.0), 1);
+        assert_eq!(tl_set_demand(1.5), 0);
+        assert!((tl_advance(10.0) - 10.0).abs() < 1e-9);
+        assert_eq!(tl_frame(), 0);
+        assert_eq!(tl_stats(), 0);
+        let st: serde_json::Value =
+            STATE.with(|s| serde_json::from_slice(&s.borrow().out).unwrap());
+        assert_eq!(st["demand_scale"], 1.5);
+    }
+}
