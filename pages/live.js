@@ -57,6 +57,9 @@
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
           x.tl_time_of_day(m.on, m.clock, m.rate);
+        } else if (m.cmd === "speed") {
+          const n = x.tl_speed_limit(m.x, m.y, m.limit);
+          postMessage({ type: "speed", n, limit: m.limit, error: n ? "" : JSON.parse(text()) });
         } else if (m.cmd === "pick") {
           const r = x.tl_pick_up(m.id);
           postMessage({ type: "pick", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
@@ -155,6 +158,9 @@
       lastT = f.t;
       sample(lastStats);
       showStats();
+    } else if (m.type === "speed") {
+      $("incHint").textContent = m.n ? (m.limit < 0 ? "Speed limit back to normal on this street." : `Speed limit ${zoneLabel(m.limit)} on this street (${m.n === 2 ? "both directions" : "one way"}).`)
+        : `Not changed: ${m.error}.`;
     } else if (m.type === "pick" || m.type === "drop") {
       onHand(m);
     } else if (m.type === "incident") {
@@ -213,7 +219,7 @@
     handMode = on;
     $("pickBtn").setAttribute("aria-pressed", String(on));
     $("stage").classList.toggle("hand", on);
-    if (on && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
+    if (on && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
     handHint(on ? "Tap a car, bicycle or person to pick it up." : "");
   }
   $("pickBtn").onclick = () => setHandMode(!handMode);
@@ -473,6 +479,7 @@
     incMode = incMode === m ? null : m;
     $("incLane").setAttribute("aria-pressed", String(incMode === "lane"));
     $("incStreet").setAttribute("aria-pressed", String(incMode === "street"));
+    $("zoneBtn").setAttribute("aria-pressed", String(incMode === "speed"));
     stage.classList.toggle("placing", !!incMode);
     $("incHint").textContent = incMode ? "Tap a street on the map." : "";
   }
@@ -487,11 +494,19 @@
       e.preventDefault();
       if (type === "pointerup" && started) {
         const [x, y] = worldAt(e);
-        worker.postMessage({ cmd: "incident", x, y, whole: incMode === "street" });
+        if (incMode === "speed") worker.postMessage({ cmd: "speed", x, y, limit: +$("zoneVal").value });
+        else worker.postMessage({ cmd: "incident", x, y, whole: incMode === "street" });
         setIncMode(incMode); // one placement per press: the mode goes off
       }
     }, true);
   }
+  // Speed limits in the page's units; -1 = the limit as built.
+  const MPH = 0.44704, KMH = 1 / 3.6;
+  const ZONES = C.units === "mph" ? [10, 15, 20, 25, 30, 35, 40].map((v) => [v * MPH, `${v} mph`])
+    : [20, 30, 40, 50, 60, 70].map((v) => [v * KMH, `${v} km/h`]);
+  function zoneLabel(v) { const z = ZONES.find((q) => Math.abs(q[0] - v) < 1e-6); return z ? z[1] : `${(v * 3.6).toFixed(0)} km/h`; }
+  $("zoneVal").innerHTML = ZONES.map(([v, t], i) => `<option value="${v}"${i === 1 ? " selected" : ""}>${t}</option>`).join("") + `<option value="-1">normal (as built)</option>`;
+  $("zoneBtn").onclick = () => setIncMode("speed");
   $("incLane").onclick = () => setIncMode("lane");
   $("incStreet").onclick = () => setIncMode("street");
   $("incClear").onclick = () => { if (worker) worker.postMessage({ cmd: "clearIncidents" }); $("incHint").textContent = ""; };
@@ -507,8 +522,43 @@
     g.clearRect(0, 0, r.width, r.height);
     const list = lastStats ? lastStats.incidents || [] : [];
     $("incCount").textContent = list.length ? `${list.length} now` : "";
-    if (!list.length) return;
     const cam = TV.debugCam();
+    // Speed signs of the changed streets (own simple drawing: US style
+    // white panel, or a red ring elsewhere).
+    const zones = (lastStats && lastStats.speed_zones) || [];
+    // The zone: an amber band along the lanes of each changed street.
+    const net = TV.recording && TV.recording.network;
+    if (net && zones.length) {
+      if (!net._laneById) net._laneById = new Map(net.lanes.map((l) => [l.id, l]));
+      g.save();
+      g.strokeStyle = "rgba(255,176,0,0.28)"; g.lineCap = "round"; g.lineJoin = "round";
+      for (const z of zones) for (const id of z.lanes || []) {
+        const l = net._laneById.get(id);
+        if (!l || !l.points) continue;
+        g.lineWidth = Math.max(3, (l.width || 3.2) * cam.scale);
+        g.beginPath();
+        l.points.forEach((q, i) => { const px = (q[0] - cam.x) * cam.scale + r.width / 2, py = (cam.y - q[1]) * cam.scale + r.height / 2; if (i) g.lineTo(px, py); else g.moveTo(px, py); });
+        g.stroke();
+      }
+      g.restore();
+    }
+    for (const z of zones) {
+      const sx = (z.x - cam.x) * cam.scale + r.width / 2, sy = (cam.y - z.y) * cam.scale + r.height / 2;
+      if (sx < -20 || sy < -20 || sx > r.width + 20 || sy > r.height + 20) continue;
+      const n = C.units === "mph" ? Math.round(z.limit / MPH) : Math.round(z.limit * 3.6);
+      g.textAlign = "center";
+      if (C.units === "mph") {
+        g.fillStyle = "#fff"; g.strokeStyle = "#111"; g.lineWidth = 1.5;
+        g.beginPath(); g.roundRect(sx - 11, sy - 15, 22, 30, 3); g.fill(); g.stroke();
+        g.fillStyle = "#111"; g.font = "bold 5.5px system-ui, sans-serif"; g.fillText("SPEED", sx, sy - 8); g.fillText("LIMIT", sx, sy - 2.5);
+        g.font = "bold 11px system-ui, sans-serif"; g.fillText(String(n), sx, sy + 10);
+      } else {
+        g.fillStyle = "#fff"; g.strokeStyle = "#d0021b"; g.lineWidth = 3.5;
+        g.beginPath(); g.arc(sx, sy, 12, 0, 7); g.fill(); g.stroke();
+        g.fillStyle = "#111"; g.font = "bold 11px system-ui, sans-serif"; g.fillText(String(n), sx, sy + 4);
+      }
+    }
+    if (!list.length) return;
     for (const i of list) {
       const sx = (i.x - cam.x) * cam.scale + r.width / 2, sy = (cam.y - i.y) * cam.scale + r.height / 2;
       if (sx < -20 || sy < -20 || sx > r.width + 20 || sy > r.height + 20) continue;

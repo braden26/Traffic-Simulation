@@ -140,6 +140,14 @@ the hand (`held`); it still counts in `active_vehicles` / `active_peds`.
 the place where it was picked up and places around it. Checks:
 `tests/pickup.rs`.
 
+Speed signs and slow zones (`src/sim/zones.rs`): `set_speed_limit(link,
+Some(v))` sets the limit of every motor lane of a street (cycle-only lanes
+keep a lower limit) and caps the connectors out of and into it; `None` puts
+back the limit as built. Drivers keep their own desired-speed factor on the
+new limit and brake for a lower limit ahead as usual. `speed_zones()`.
+Check: `tests/zones.rs` (20 mph on a 30 mph street: mean 12.0 -> 8.0 ->
+13.0 m/s).
+
 ## 4. Lane changes
 
 MOBIL (Kesting, Treiber, Helbing 2007) with a_thr 0.1, b_safe 3 (aggressive 4),

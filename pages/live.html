@@ -31,6 +31,8 @@
   #stage.placing canvas#view { cursor: crosshair; }
   #stage.hand canvas#view { cursor: grab; }
   #incHint { color: #ffb000; }
+  #zoneBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
+  #zoneBox select { min-height: 40px; }
   #todBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
   #todBox select { min-height: 40px; }
   #dinfo { color: var(--muted); font-size: 13px; margin-top: 4px; min-height: 1.4em; }
@@ -91,6 +93,9 @@
       <button id="incStreet" aria-pressed="false" title="Then tap a street: every lane of that direction is blocked">Close a street</button>
       <button id="incClear" title="Remove all incidents">Clear</button>
       <span id="incCount" class="muted"></span></span>
+    <span id="zoneBox">Speed limit
+      <select id="zoneVal" aria-label="Speed limit"></select>
+      <button id="zoneBtn" aria-pressed="false" title="Then tap a street: both directions get this speed limit">Set on a street</button></span>
     <button id="pickBtn" aria-pressed="false" title="Tap a car, bicycle or person to pick it up, then tap where to put it down">✋ Pick up</button>
     <span id="todBox">Time of day
       <select id="tod" aria-label="Time of day">

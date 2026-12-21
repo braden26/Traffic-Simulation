@@ -30,6 +30,10 @@
 //!    `tl_put_down(id, x, y)` puts it down near (x, y) m, and it goes on to
 //!    its destination; `tl_put_back(id)` puts it where it was taken. Each
 //!    returns 0, or 1 when refused (output = the reason as JSON text).
+//!    `tl_speed_limit(x, y, limit)`: the street nearest to (x, y) m (both
+//!    directions) gets the speed limit `limit` m/s; `limit` < 0 puts back
+//!    the limit as built. Returns the number of streets changed, or 0
+//!    (output = the reason as JSON text).
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -95,6 +99,19 @@ pub struct IncidentView {
     pub closed: bool,
 }
 
+/// One speed sign of a changed street, for the page to draw.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ZoneView {
+    pub x: f64,
+    pub y: f64,
+    /// Travel direction (radians from +x).
+    pub heading: f64,
+    /// Speed limit (m/s).
+    pub limit: f64,
+    /// Lanes of the street (network lane ids), to mark the zone.
+    pub lanes: Vec<usize>,
+}
+
 /// Totals for the page's statistics panel.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LiveStats {
@@ -133,6 +150,8 @@ pub struct LiveStats {
     pub fast_model_vehicles: usize,
     /// Links in the fast model now.
     pub fast_model_links: usize,
+    /// Streets with a changed speed limit: a sign at the start of each.
+    pub speed_zones: Vec<ZoneView>,
     /// Incidents now (broken-down cars).
     pub incidents: Vec<IncidentView>,
     /// Fault counters (must stay 0).
@@ -243,6 +262,46 @@ impl LiveRun {
         Ok(ids)
     }
 
+    /// Speed limit `limit` (m/s; None: as built) on the street nearest to
+    /// (x, y) (a motor lane within 4 m), both directions. Returns the links
+    /// changed.
+    pub fn set_speed_limit_at(
+        &mut self,
+        x: f64,
+        y: f64,
+        limit: Option<f64>,
+    ) -> Result<Vec<usize>, String> {
+        let sim = &mut self.city.sim;
+        let p = Vec2::new(x, y);
+        let motor = traffic_sim::network::modes::MOTOR;
+        let mut best: Option<(f64, usize)> = None;
+        for l in sim.net.lanes.iter() {
+            let Some(link) = l.link else { continue };
+            if l.modes & motor == 0 {
+                continue;
+            }
+            let (s, lat) = l.geom.project(p);
+            let out = (lat.abs() - l.width / 2.0).max(0.0);
+            if s <= 0.0 || s >= l.length || out > 4.0 {
+                continue;
+            }
+            if best.is_none_or(|b| out < b.0) {
+                best = Some((out, link));
+            }
+        }
+        let Some((_, link)) = best else {
+            return Err("no street here".into());
+        };
+        let mut links = vec![link];
+        if let Some(r) = sim.net.links[link].reverse {
+            links.push(r);
+        }
+        for &l in &links {
+            sim.set_speed_limit(l, limit)?;
+        }
+        Ok(links)
+    }
+
     pub fn frame(&self) -> FrameView {
         let mut f = self.bridge.frame(&self.city.sim);
         round_frame(&mut f);
@@ -294,6 +353,24 @@ impl LiveRun {
                         x: p.x,
                         y: p.y,
                         closed,
+                    }
+                })
+                .collect(),
+            speed_zones: sim
+                .speed_zones()
+                .iter()
+                .map(|&(link, limit)| {
+                    let lane = sim.net.links[link].lanes[0];
+                    let l = &sim.net.lanes[lane];
+                    let (p, heading) =
+                        sim.net
+                            .lane_pose(lane, (l.length / 2.0).min(12.0), -(l.width / 2.0 + 1.5));
+                    ZoneView {
+                        x: p.x,
+                        y: p.y,
+                        heading,
+                        limit,
+                        lanes: sim.net.links[link].lanes.clone(),
                     }
                 })
                 .collect(),
@@ -513,6 +590,25 @@ fn hand(f: impl FnOnce(&mut traffic_sim::Simulation) -> Result<(), String>) -> u
             Err(e) => {
                 s.out = serde_json::to_vec(&e).unwrap();
                 1
+            }
+        }
+    })
+}
+
+/// Speed limit on the street at (x, y); see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_speed_limit(x: f64, y: f64, limit: f64) -> u32 {
+    if !(x.is_finite() && y.is_finite() && limit.is_finite()) {
+        return 0;
+    }
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 0 };
+        match run.set_speed_limit_at(x, y, (limit >= 0.0).then_some(limit)) {
+            Ok(l) => l.len() as u32,
+            Err(e) => {
+                s.out = serde_json::to_vec(&e).unwrap();
+                0
             }
         }
     })

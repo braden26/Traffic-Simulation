@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 
 mod meso;
 mod pickup;
+mod zones;
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
 pub use pickup::{Held, HeldBody, PED_ID_BASE};
 
@@ -175,6 +176,11 @@ pub struct Simulation {
     pub(crate) meso: meso::Meso,
     /// Road users in the player's hand (`pick_up`, `put_down`).
     held: Vec<Held>,
+    /// Speed limits as built (per lane, per link), kept on the first
+    /// `set_speed_limit`, and the changed streets.
+    base_limits: Vec<f64>,
+    base_link_limits: Vec<f64>,
+    zone_limits: Vec<(LinkId, f64)>,
 }
 
 /// A transit vehicle prepares its lane for the next stop when the stop is
@@ -226,6 +232,9 @@ impl Simulation {
         Simulation {
             meso: meso::Meso::new(nlinks),
             held: Vec::new(),
+            base_limits: Vec::new(),
+            base_link_limits: Vec::new(),
+            zone_limits: Vec::new(),
             reach,
             params,
             signals,
