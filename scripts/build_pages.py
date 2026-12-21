@@ -33,22 +33,6 @@ PAGES = {
             "move through signals, all-way stops, zebra crossings, a roundabout and a freeway with ramps and a bridge. "
             "Live statistics and charts show vehicles and speeds; it looks like a top-down city-builder traffic view."
         ),
-        "intro": (
-            "The simulation core runs live in this page. A city of 4 × 3 blocks: a signalised main road with bus line 10, "
-            "tram line T1, all-way stops with zebra crossings, a T junction with a stop sign, a street at 30°, a Y junction, "
-            "a roundabout (east), and a freeway in the north with ramps each way to a street that crosses it on a bridge. "
-            "Subway M1 runs under the main road (faded). Move the Traffic slider: new trips follow at once, and queues "
-            "grow or clear over the next minutes. Each driver has an own desired speed: about 58 % of drivers want to go "
-            "faster than the limit, as speed surveys on US arterials show. Time of day makes the demand follow a "
-            "24-hour pattern (traffic into Manhattan): low at night, peaks at 8:00 and 17:00. "
-            "Incident: block a lane or close a street with a tap, and see the queue grow and drivers go around. "
-            "Streets off the screen run in a fast queue model (the same capacity and speeds). "
-            "Pick up: tap a car, bicycle or person to lift it out of the traffic, then tap a street to put it down. "
-            "Speed limit: choose a limit and tap a street to make a slow zone. Delay map: colours each street by how fast its traffic moves. "
-            "Weather: rain and snow slow the drivers and lower the capacity (FHWA values); at night, headlights light the streets. "
-            "The scrub bar goes back over the last 5 minutes. Drag to move "
-            "the map, pinch or use + and − to zoom, tap a road user to follow it: a card shows its trip and a blue line the way it goes."
-        ),
         "markings": MARK_INTL_FIRST,
         "config": {
             "scenario": 0,
@@ -72,24 +56,6 @@ PAGES = {
             "browser, with a slider for the amount of traffic. Cars with varied speeds, bicycles, e-scooters, buses, "
             "subway trains and pedestrians move on the one-way street grid with protected bike lanes and 90 s signals. "
             "Live statistics and charts show vehicles and speeds, like a top-down city-builder traffic view."
-        ),
-        "intro": (
-            "The simulation core runs live in this page. River to river, 34th St to 57th St (12th Ave to 1st Ave): 410 "
-            "junctions with the real one-way streets, lane counts and protected bike lanes from NYC open data, Broadway, "
-            "the Park Avenue Viaduct around Grand Central, the Lincoln and Queens-Midtown tunnel approaches, 90 s signals "
-            "with no turn on red, seven bus lines and four subway lines (faded). The page first simulates 10 minutes of "
-            "traffic (a few seconds). Move the Traffic slider: new trips follow at once. At 1.4 × and more, the demand "
-            "is more than the grid can carry and queues grow. Time of day makes the demand follow the 24-hour pattern "
-            "of traffic into Manhattan (NYC DOT counts): the evening peak is 1.4 × the midday demand. Each driver has "
-            "an own desired speed. Incident: block a lane or close a street with a tap. The scrub bar goes back over "
-            "the last 5 minutes. When you zoom in, the streets off the screen run in a fast queue model (the same "
-            "capacity and speeds), so the page runs about two times faster. Pick up: tap a car, bicycle or person to "
-            "lift it out of the traffic, then tap a street to put it down. Trucks are about 5 % of the traffic, and "
-            "some double-park for a delivery (about 10 minutes, some much longer). Speed limit: choose a limit and tap a "
-            "street to make a slow zone. Delay map: colours each street by how fast its traffic moves. Weather: rain lowers the "
-            "capacity by about 10 %, snow by about 15 % (FHWA values); at night, headlights light the streets. Tap a road user to follow it: a card "
-            "shows its trip and a blue line the way it goes. A computer is "
-            "best: at 1 × demand 3,000 to 4,000 road users move at once."
         ),
         "markings": MARK_US_FIRST,
         "config": {
@@ -134,7 +100,6 @@ def main():
         cfg = json.dumps(p["config"], ensure_ascii=False).replace("</", "<\\/")
         page = (template.replace("{{TITLE}}", html.escape(p["title"]))
                 .replace("{{SEARCH}}", html.escape(p["search"]))
-                .replace("{{INTRO}}", html.escape(p["intro"]))
                 .replace("{{MARKINGS}}", p["markings"])
                 .replace("{{CONFIG}}", cfg))
         assert "{{" not in page, "unfilled placeholder in " + name
