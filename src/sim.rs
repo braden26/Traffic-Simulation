@@ -129,6 +129,9 @@ pub struct Simulation {
     pub time: f64,
     pub tick: u64,
     pub seed: u64,
+    /// Factor on every vehicle and pedestrian flow rate (`add_flow`,
+    /// `add_ped_flow`); see `set_demand_scale`.
+    demand_scale: f64,
     pub vehicles: Vec<Vehicle>,
     free_ids: Vec<VehicleId>,
     next_key: u64,
@@ -209,6 +212,7 @@ impl Simulation {
             time: 0.0,
             tick: 0,
             seed,
+            demand_scale: 1.0,
             vehicles: Vec::new(),
             free_ids: Vec::new(),
             next_key: 0,
@@ -256,6 +260,32 @@ impl Simulation {
         self.pending.sort_by(|a, b| b.time.partial_cmp(&a.time).unwrap());
     }
 
+    /// Set the factor on every vehicle and pedestrian flow rate. The factor
+    /// must be finite and not negative; 1.0 gives the rates as given. It applies from the next step, so a
+    /// player can change the demand while the simulation runs. Scheduled
+    /// trips (`add_trip`), transit timetables and passenger demand at stops
+    /// do not change. Same seed and same changes at the same steps give the
+    /// same run.
+    pub fn set_demand_scale(&mut self, scale: f64) {
+        assert!(scale.is_finite() && scale >= 0.0, "demand scale must be finite and >= 0, got {scale}");
+        self.demand_scale = scale;
+    }
+
+    /// The factor on flow rates (see `set_demand_scale`).
+    pub fn demand_scale(&self) -> f64 {
+        self.demand_scale
+    }
+
+    /// The generated demand at time `t` before the demand scale: vehicles
+    /// per hour and pedestrians per hour of the flows (`add_flow`,
+    /// `add_ped_flow`) that run at `t`.
+    pub fn base_demand_at(&self, t: f64) -> (f64, f64) {
+        let active = |start: f64, end: f64| start <= t && t < end;
+        let veh: f64 = self.flows.iter().filter(|f| active(f.start, f.end)).map(|f| f.rate * 3600.0).sum();
+        let peds: f64 = self.ped_flows.iter().filter(|f| active(f.3, f.4)).map(|f| f.2 * 3600.0).sum();
+        (veh, peds)
+    }
+
     /// Poisson flow of vehicles (veh/h) between start and end time.
     pub fn add_flow(&mut self, class: VehicleClass, origin: LinkId, dest: LinkId, veh_per_hour: f64, start: f64, end: f64) {
         let id = self.flows.len() as u64;
@@ -301,6 +331,7 @@ impl Simulation {
         let dt = self.dt();
         self.generate_demand(dt);
         self.drift_time_gaps(dt);
+        self.drift_desired_speeds(dt);
         self.rebuild_occupancy();
         self.update_plans();
         self.build_crossing_occ();
@@ -381,7 +412,7 @@ impl Simulation {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, f.id, self.tick]);
-            let n = rng.poisson(f.rate * dt);
+            let n = rng.poisson(f.rate * self.demand_scale * dt);
             for _ in 0..n {
                 self.queue_trip(f.class, f.origin, f.dest);
             }
@@ -393,7 +424,7 @@ impl Simulation {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, 1_000_000 + i as u64, self.tick]);
-            let n = rng.poisson(rate * dt);
+            let n = rng.poisson(rate * self.demand_scale * dt);
             for _ in 0..n {
                 self.spawn_ped(a, b, None);
             }
@@ -1164,6 +1195,32 @@ impl Simulation {
             let z = crate::rng::keyed_normal(self.seed, stream::TIME_GAP_DRIFT, v.agent_key, self.tick);
             let dr = &mut v.driver;
             dr.idm_t = (dr.idm_t_mean + (dr.idm_t - dr.idm_t_mean) * rho + noise * z).clamp(lo, hi);
+        }
+    }
+
+    /// Ornstein-Uhlenbeck drift of each car driver's v0 factor around the
+    /// driver's own mean (exact discretisation). The deviation is relative
+    /// to the mean (sd 0.03 = 3 % of the driver's speed) and stays within
+    /// three standard deviations.
+    fn drift_desired_speeds(&mut self, dt: f64) {
+        let d = self.params.speed_drift.clone();
+        if !d.enabled || d.sd <= 0.0 {
+            return;
+        }
+        let rho = (-dt / d.tau).exp();
+        let noise = d.sd * (1.0 - rho * rho).sqrt();
+        for v in self.vehicles.iter_mut() {
+            if !v.alive || v.class != VehicleClass::Car {
+                continue;
+            }
+            let z = crate::rng::keyed_normal(self.seed, stream::SPEED_DRIFT, v.agent_key, self.tick);
+            let dr = &mut v.driver;
+            let mean = dr.v0_factor_mean;
+            if mean <= 0.0 {
+                continue; // no recorded mean (state from an older file)
+            }
+            let dev = ((dr.v0_factor / mean - 1.0) * rho + noise * z).clamp(-3.0 * d.sd, 3.0 * d.sd);
+            dr.v0_factor = mean * (1.0 + dev);
         }
     }
 

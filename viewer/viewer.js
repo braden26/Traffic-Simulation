@@ -55,7 +55,7 @@
   }
   const canvas = $("view");
   const ctx = canvas.getContext("2d");
-  let rec = null;           // { network, frames, signalById, maxSpeed }
+  let rec = null;           // { network, frames, maxSpeed, overlapCache, live? }
   let cur = 0;              // current time (s)
   let playing = false;
   let lastTs = null;
@@ -76,8 +76,6 @@
       let obj;
       try { obj = JSON.parse(line); } catch (e) { throw new Error(`line ${i + 1}: ${e.message}`); }
       if (obj.type === "network") {
-        if ((obj.schema_version | 0) > SUPPORTED_SCHEMA)
-          throw new Error(`schema version ${obj.schema_version} is newer than this viewer (${SUPPORTED_SCHEMA})`);
         network = obj;
       } else if (obj.type === "frame") {
         frames.push(obj);
@@ -85,20 +83,34 @@
     }
     if (!network) throw new Error("recording has no network line");
     if (!frames.length) throw new Error("recording has no frames");
-    for (const k of ["lanes", "junctions", "stops", "signals", "conflicts", "signs", "buildings"]) network[k] = network[k] || [];
+    prepareNetwork(network);
     for (let i = 1; i < frames.length; i++)
       if (!(frames[i].t >= frames[i - 1].t)) throw new Error(`frame ${i} time goes backwards`);
     // Signals carry their last state forward when a frame leaves them out.
     const state = new Map();
     let maxSpeed = 1;
-    for (const f of frames) {
-      f.agents = f.agents || [];
-      for (const s of f.signals || []) state.set(s.id, s.state);
-      f.signalState = new Map(state);
-      f.byId = new Map();
-      for (const a of f.agents) { f.byId.set(a.id, a); if (a.speed > maxSpeed) maxSpeed = a.speed; }
-    }
-    return { network, frames, maxSpeed, overlapCache: new Map() };
+    frames.forEach((f, i) => checkAgents(f, `frame ${i}`));
+    for (const f of frames) maxSpeed = Math.max(maxSpeed, prepareFrame(f, state));
+    // Overlaps per frame object (frames can be dropped in live mode).
+    return { network, frames, maxSpeed, overlapCache: new WeakMap() };
+  }
+
+  function prepareNetwork(network) {
+    if ((network.schema_version | 0) > SUPPORTED_SCHEMA)
+      throw new Error(`schema version ${network.schema_version} is newer than this viewer (${SUPPORTED_SCHEMA})`);
+    for (const k of ["lanes", "junctions", "stops", "signals", "conflicts", "signs", "buildings"]) network[k] = network[k] || [];
+  }
+
+  // Index one frame: signal states (carried forward in `state`) and agents by
+  // id. Returns the highest agent speed.
+  function prepareFrame(f, state) {
+    f.agents = f.agents || [];
+    let maxSpeed = 0;
+    for (const s of f.signals || []) state.set(s.id, s.state);
+    f.signalState = new Map(state);
+    f.byId = new Map();
+    for (const a of f.agents) { f.byId.set(a.id, a); if (a.speed > maxSpeed) maxSpeed = a.speed; }
+    return maxSpeed;
   }
 
   function load(text, name) {
@@ -108,17 +120,7 @@
       alertBox(`Cannot read ${name || "recording"}: ${e.message}`);
       return;
     }
-    $("drop").classList.add("hidden");
-    cur = rec.frames[0].t;
-    follow = null;
-    hover = null;
-    pin = null;
-    lastPanelIdx = -1;
-    $("tip").style.display = "none";
-    playing = false; syncPlay();
-    $("scrub").max = rec.frames.length - 1;
-    $("scanResult").textContent = "";
-    $("overlapList").innerHTML = "";
+    resetView();
     const n = rec.network, f = rec.frames;
     const dur = f[f.length - 1].t - f[0].t;
     const dt = f.length > 1 ? dur / (f.length - 1) : 0;
@@ -129,6 +131,68 @@
     fit();
     buildLegend();
     draw();
+  }
+
+  function resetView() {
+    $("drop").classList.add("hidden");
+    cur = rec.frames[0].t;
+    follow = null;
+    hover = null;
+    pin = null;
+    lastPanelFrame = null;
+    $("tip").style.display = "none";
+    playing = false; syncPlay();
+    $("scrub").max = rec.frames.length - 1;
+    $("scanResult").textContent = "";
+    $("overlapList").innerHTML = "";
+  }
+
+  // ---------------------------------------------------------------- live
+  // Live mode: a page that runs the simulation itself (for example the core
+  // as WebAssembly) starts with the network and a first frame, then pushes
+  // each new frame. The viewer keeps the last `keep` frames (default 600),
+  // so the scrub bar can go back over them. The page moves the time with
+  // seek(t); the viewer's own playback is not used. Throws on bad input.
+  function liveStart(network, firstFrame, name, opts) {
+    if (!network || typeof network !== "object") throw new Error("live: no network");
+    prepareNetwork(network);
+    const keep = Math.max(2, ((opts && opts.keep) | 0) || 600);
+    rec = { network, frames: [], maxSpeed: 1, overlapCache: new WeakMap(), live: { keep, state: new Map(), name: name || "live" } };
+    livePush(firstFrame);
+    resetView();
+    $("recInfo").innerHTML = `${escapeHtml(rec.live.name)} (live)<br>${network.lanes.length} lanes, ${network.junctions.length} junctions, ` +
+      `${network.stops.length} stops, ${network.signals.length} signals`;
+    fit();
+    buildLegend();
+    draw();
+  }
+
+  function livePush(frame) {
+    if (!rec || !rec.live) throw new Error("live: call liveStart first");
+    const f = rec.frames;
+    if (!frame || typeof frame.t !== "number" || !Number.isFinite(frame.t)) throw new Error("live: frame time is not a number");
+    if (f.length && !(frame.t >= f[f.length - 1].t)) throw new Error(`live: frame time ${frame.t} goes backwards`);
+    checkAgents(frame, `t ${frame.t}`);
+    rec.maxSpeed = Math.max(rec.maxSpeed, prepareFrame(frame, rec.live.state));
+    f.push(frame);
+    const drop = f.length - rec.live.keep;
+    if (drop > 0) {
+      f.splice(0, drop);
+      if (pin) { pin.idx -= drop; if (pin.idx < 0) pin = null; }
+    }
+    $("scrub").max = f.length - 1;
+    if (!playing) $("scrub").value = frameIndexAt(cur);
+  }
+
+  // Agent fields that go into page text or geometry must be numbers.
+  function checkAgents(frame, where) {
+    if (frame.agents == null) return;
+    if (!Array.isArray(frame.agents)) throw new Error(`${where}: agents is not a list`);
+    const num = (v) => typeof v === "number" && Number.isFinite(v);
+    for (const a of frame.agents) {
+      if (!a || !num(a.id) || !num(a.x) || !num(a.y) || !num(a.heading))
+        throw new Error(`${where}: agent ${String(a && a.id).slice(0, 40)} has an id, x, y or heading that is not a number`);
+    }
   }
 
   function alertBox(msg) {
@@ -209,14 +273,17 @@
   }
 
   function overlapsOf(index) {
-    let o = rec.overlapCache.get(index);
-    if (!o) { o = findOverlaps(rec.frames[index]); rec.overlapCache.set(index, o); }
+    return overlapsOfFrame(rec.frames[index]);
+  }
+  function overlapsOfFrame(frame) {
+    let o = rec.overlapCache.get(frame);
+    if (!o) { o = findOverlaps(frame); rec.overlapCache.set(frame, o); }
     return o;
   }
 
   // ---------------------------------------------------------------- time
   function frameIndexAt(t) {
-    if (pin && pin.t === t) return pin.idx;
+    if (pin && pin.t === t && pin.idx < rec.frames.length) return pin.idx;
     const f = rec.frames;
     let lo = 0, hi = f.length - 1;
     if (t <= f[0].t) return 0;
@@ -275,7 +342,7 @@
     for (const l of rec.network.lanes) l.points.forEach(add);
     for (const j of rec.network.junctions) j.polygon.forEach(add);
     for (const s of rec.network.stops) add(s.position);
-    if (!isFinite(x0)) for (const a of rec.frames[0].agents) add([a.x, a.y]);
+    if (!isFinite(x0) && rec.frames.length) for (const a of rec.frames[0].agents) add([a.x, a.y]);
     if (!isFinite(x0)) { x0 = y0 = -50; x1 = y1 = 50; }
     const w = canvas.width / dpr, h = canvas.height / dpr;
     cam.x = (x0 + x1) / 2; cam.y = (y0 + y1) / 2;
@@ -634,12 +701,12 @@
     }
   }
 
-  let lastPanelIdx = -1;
+  let lastPanelFrame = null;
   function updatePanel(idx, frame, ov) {
     $("time").textContent = `t = ${cur.toFixed(1)} s`;
     $("scrub").value = idx;
-    if (idx !== lastPanelIdx) {
-      lastPanelIdx = idx;
+    if (frame !== lastPanelFrame) {
+      lastPanelFrame = frame;
       const counts = {};
       let sum = 0, nveh = 0, waiting = 0;
       for (const a of frame.agents) {
@@ -706,11 +773,11 @@
     btn.disabled = true;
     const hits = [];
     let i = 0;
-    const f = rec.frames;
+    const f = rec.frames.slice(); // live frames can be dropped during the scan
     function chunk() {
       if (rec !== r) { btn.disabled = false; return; }
       const end = Math.min(f.length, i + 200);
-      for (; i < end; i++) { const o = overlapsOf(i); if (o.length) hits.push([i, o]); }
+      for (; i < end; i++) { const o = overlapsOfFrame(f[i]); if (o.length) hits.push([i, o]); }
       $("scanResult").textContent = `Scanning… ${Math.round((100 * i) / f.length)}%`;
       if (i < f.length) { setTimeout(chunk, 0); return; }
       btn.disabled = false;
@@ -721,7 +788,12 @@
       for (const [k, o] of hits.slice(0, 500)) {
         const b = document.createElement("button");
         b.textContent = `t = ${f[k].t.toFixed(2)} s — ${o.map(([a, c]) => a + "↔" + c).slice(0, 3).join(", ")}${o.length > 3 ? " …" : ""}`;
-        b.onclick = () => { if (rec === r) { playing = false; syncPlay(); setFrame(k); } };
+        b.onclick = () => {
+          if (rec !== r) return;
+          const j = rec.frames.indexOf(f[k]);
+          if (j < 0) { $("scanResult").textContent = `The frame at t = ${f[k].t.toFixed(2)} s is no longer kept.`; return; }
+          playing = false; syncPlay(); setFrame(j);
+        };
         $("overlapList").appendChild(b);
       }
     }
@@ -902,7 +974,7 @@
 
   // For tests and the browser console.
   window.trafficViewer = {
-    load, findOverlaps, overlap, footprint,
+    load, findOverlaps, overlap, footprint, liveStart, livePush,
     get recording() { return rec; },
     seek(t) { cur = t; draw(); },
     lookAt(x, y, scale) { follow = null; cam.x = x; cam.y = y; if (scale) cam.scale = scale; draw(); },

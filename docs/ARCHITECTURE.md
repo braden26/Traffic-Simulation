@@ -36,7 +36,7 @@ values not re-read, [D] are design choices.
 ## 2. Step order (dt = 0.25 s)
 
 1. Demand: spawn requests from flows and transit dispatch.
-2. Time-gap drift of car drivers (Ornstein-Uhlenbeck).
+2. Time-gap and desired-speed drift of car drivers (Ornstein-Uhlenbeck).
 3. Occupancy index per lane (main entries, lane-change shadows, tails, diverge copies).
 4. Route plans: next connector per vehicle; stranded vehicles re-route.
 5. Crossing occupancy, signal detection and controller update, pedestrians.
@@ -67,13 +67,30 @@ part treats s0 as free space and would overshoot with a large s0).
 
 Calibration (pass 7 registry asks to calibrate T and a): city car T mean 1.0 s,
 a mean 1.6 m/s^2. Results with the pass 7 changes: saturation flow
-1,837 veh/h/ln (1.96 s headway, `signal_saturation_flow`), first-vehicle mean
+1,837 veh/h/ln (1.96 s headway, `signal_saturation_flow`; 1,849 veh/h/ln
+with the speed spread below, `examples/calibrate.rs`), first-vehicle mean
 acceleration 0-40 km/h 1.47 m/s^2 (field data 1.44-1.53,
 `queue_start_acceleration_matches_field_data`).
 
 Driver types (cars): normal / timid / aggressive 70/15/15 with the ratios of
 the "Agents" (2008) sets. Time-gap drift: OU process around the driver's mean
 T, tau 30 s, SD 0.15 s, range 0.5-1.9 s (Jiang et al. 2014; tau and SD [D]).
+
+Desired speed (cars): v0 = min(limit x v0_factor, v_max). v0_factor is drawn
+per driver from N(1.04, 0.19) truncated to 0.6-1.6 (resampled, not clamped),
+times the type factor (timid 0.9, aggressive 1.1). Fitted to free-flow speed
+surveys on US arterials: NHTSA NTSS 2009 (DOT HS 811 638) and NTSS III 2015
+give 56-60 % of drivers above the limit, 31-37 % more than 5 mph above and
+13-19 % more than 10 mph above; NHTSA HS 810 849 gives an SD of 6.5-8.9 mph
+on 35 mph streets. The fit gives 58 % / 33 % / 14 % and an SD of 7.7 mph at
+a 40 mph limit [V, fitted]. A driver's factor also drifts slowly about its
+own mean (`Params.speed_drift`: OU, tau 60 s, SD 0.03, within 3 SD) [D].
+
+Demand: `Simulation::set_demand_scale(k)` multiplies all flow rates
+(`add_flow`, `add_ped_flow`) from the next step, also while the run goes on
+(live density control in a game). Scheduled trips, transit timetables and
+stop passenger demand do not change. `base_demand_at(t)` gives the
+generated demand before the scale.
 
 ## 4. Lane changes
 
@@ -241,6 +258,10 @@ a subway loop, cars, bicycles, e-scooters, pedestrians).
 (`manhattan::midtown_scaled`, arguments: seconds, warm-up, frame interval,
 demand scale) and checks every frame with `find_overlaps`. Demand levels
 for the demo page: 0.4 light, 0.7 moderate, 1.0 normal, 1.2 rush hour.
+`crates/traffic-live` runs the demo city and Midtown in the browser
+(WebAssembly, plain C ABI `tl_*`) for the live demo pages;
+`scripts/build_pages.py` builds both pages from `pages/` and the repository
+viewer, which has a live mode (`trafficViewer.liveStart`, `livePush`).
 `NetworkBuilder::set_end_offsets` shifts a link's reference line at its
 end nodes so that the lanes of joining links line up (lane add or drop,
 ramps); `Network::map_pos` maps a position to a neighbouring lane by

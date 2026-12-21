@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<meta name="claude:search" content="{{SEARCH}}">
+<style>
+  :root {
+    --bg: #1b1d21; --panel: #24272c; --line: #3a3e45; --text: #e4e6ea;
+    --muted: #9aa0a8; --accent: #5aa9ff; --bad: #ff5a5a;
+  }
+  * { box-sizing: border-box; min-width: 0; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+  header { flex: none; padding: 14px 16px 10px; background: #14161a; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0 0 6px; font-size: 22px; line-height: 1.15; font-weight: 650; }
+  header p { margin: 6px 0 0; color: var(--muted); max-width: 980px; font-size: 14px; }
+  #dens { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+  #dens label { font-weight: 600; font-size: 15px; display: flex; gap: 8px; align-items: center; flex: 1 1 320px; max-width: 560px; }
+  #scale { flex: 1; min-width: 140px; accent-color: var(--accent); height: 28px; }
+  #scaleOut { font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; }
+  #presets { display: flex; gap: 6px; flex-wrap: wrap; }
+  #presets button { min-height: 40px; padding: 6px 12px; font-size: 14px; }
+  #presets button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
+  #dinfo { color: var(--muted); font-size: 13px; margin-top: 4px; min-height: 1.4em; }
+  #app { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 300px; grid-template-rows: minmax(0, 1fr) auto; }
+  #stage { position: relative; overflow: hidden; grid-row: 1; grid-column: 1; }
+  canvas#view { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  canvas#view.dragging { cursor: grabbing; }
+  #side { grid-row: 1 / span 2; grid-column: 2; background: var(--panel); border-left: 1px solid var(--line); padding: 12px; overflow-y: auto; }
+  #bar { grid-row: 2; grid-column: 1; display: flex; gap: 8px; align-items: center; padding: 8px 10px;
+    background: var(--panel); border-top: 1px solid var(--line); flex-wrap: wrap; }
+  button, select { background: #2f333a; color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+    padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #bar button, #bar select { min-height: 40px; }
+  #scrub { flex: 1; min-width: 140px; }
+  #time { font-variant-numeric: tabular-nums; min-width: 90px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 6px; }
+  h2:first-child { margin-top: 0; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 2px 0; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  .chart { width: 100%; height: 64px; display: block; background: #1d2024; border-radius: 4px; margin: 2px 0 8px; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .bad { color: var(--bad); }
+  .muted { color: var(--muted); }
+  #drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 10px; text-align: center; color: var(--muted); padding: 24px; background: rgba(27,29,33,.85); }
+  #drop.hidden { display: none; }
+  #tip { position: absolute; pointer-events: none; background: rgba(20,22,26,.95); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: pre; display: none; }
+  #overlapList { max-height: 160px; overflow-y: auto; }
+  #overlapList button { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 2px 6px; }
+  label { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  kbd { background: #2f333a; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-size: 11px; }
+  #zoom { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  #zoom button { width: 44px; height: 44px; font-size: 20px; padding: 0; background: rgba(36,39,44,.9); }
+  @media (max-width: 760px) {
+    body { display: block; height: auto; }
+    #app { display: flex; flex-direction: column; height: auto; }
+    #stage { height: 62vh; min-height: 320px; flex: none; }
+    #side { border-left: 0; border-top: 1px solid var(--line); }
+    header h1 { font-size: 19px; }
+    header p { font-size: 13px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>{{TITLE}}</h1>
+  <div id="dens">
+    <label for="scale">Traffic <input id="scale" type="range" min="0" max="2" step="0.05" value="1"> <span id="scaleOut">1.00 ×</span></label>
+    <div id="presets" role="group" aria-label="Traffic presets"></div>
+  </div>
+  <div id="dinfo"></div>
+  <p>{{INTRO}}</p>
+</header>
+<div id="app">
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div id="drop">
+      <div style="font-size:16px;color:var(--text)">Starting the live simulation</div>
+      <div id="prog" class="muted">Starting…</div>
+      <div style="display:none"><button id="openBtn">Open recording…</button></div>
+    </div>
+    <div id="tip"></div>
+    <div id="zoom"><button id="zin" title="Zoom in" aria-label="Zoom in">+</button><button id="zout" title="Zoom out" aria-label="Zoom out">−</button></div>
+  </div>
+  <div id="bar">
+    <button id="playBtn" title="Play / pause (Space)">Pause</button>
+    <button id="stepBack" title="Previous frame (,)" aria-label="Previous frame">◀</button>
+    <button id="stepFwd" title="Next frame (.)" aria-label="Next frame">▶</button>
+    <span id="time">t = 0.0 s</span>
+    <input id="scrub" type="range" min="0" max="0" step="1" value="0" aria-label="Go back over the last 5 minutes">
+    <button id="goLive" title="Jump to the newest frame">Live</button>
+    <select id="liveRate" title="Simulation speed" aria-label="Simulation speed">
+      <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>
+      <option value="4">4×</option><option value="8">8×</option><option value="16">16×</option>
+    </select>
+    <span id="liveState" class="muted">live</span>
+    <button id="fitBtn" title="Fit view (F)">Fit</button>
+    <button id="restart" title="Start again with other random draws">Restart</button>
+    <input id="file" type="file" hidden>
+  </div>
+  <div id="side">
+    <h2>Live statistics</h2>
+    <table id="liveStats"></table>
+    <div class="muted" style="margin-top:8px">Vehicles on the streets, last 10 minutes (grey: traffic setting)</div>
+    <canvas id="chartVeh" class="chart"></canvas>
+    <div class="muted">Mean car speed, last 10 minutes</div>
+    <canvas id="chartSpeed" class="chart"></canvas>
+    <div id="faults" class="muted"></div>
+    <div class="muted" style="margin-top:4px">Random seed <span id="seed"></span></div>
+
+    <h2>Display</h2>
+    <label>Style <select id="styleMode">
+      <option value="detailed" selected>detailed</option>
+      <option value="debug">debug</option>
+    </select></label>
+    <label>Markings <select id="markStyle">
+      {{MARKINGS}}
+    </select></label>
+    <label>Colour <select id="colourMode">
+      <option value="kind">by agent kind</option>
+      <option value="speed">by speed</option>
+    </select></label>
+    <label><input type="checkbox" id="optInterp" checked> Smooth between frames</label>
+    <label><input type="checkbox" id="optIds"> Show agent ids</label>
+    <label><input type="checkbox" id="optUnder" checked> Show underground</label>
+    <label><input type="checkbox" id="optDecor" checked> Trees, lights, shelters, varied people</label>
+    <label><input type="checkbox" id="optConflicts"> Show conflict points and paths</label>
+    <div id="legend"></div>
+
+    <h2>Frame</h2>
+    <table id="stats"></table>
+
+    <h2>Checks</h2>
+    <div id="overlapNow" class="muted"></div>
+    <div style="margin-top:6px"><button id="scanBtn">Scan the kept frames for overlaps</button></div>
+    <div id="scanResult" class="muted" style="margin-top:6px"></div>
+    <div id="overlapList"></div>
+
+    <h2>Run</h2>
+    <div id="recInfo" class="muted">None</div>
+
+    <h2>Keys</h2>
+    <div class="muted"><kbd>Space</kbd> play · <kbd>,</kbd> <kbd>.</kbd> step · <kbd>F</kbd> fit ·
+      <kbd>C</kbd> colour · wheel zoom · drag pan · click a road user to follow it, <kbd>Esc</kbd> stop</div>
+  </div>
+</div>
+<script>window.LIVE_CONFIG = {{CONFIG}};</script>
+<script src="live-wasm.js"></script>
+<script src="detailed.js"></script>
+<script src="viewer.js"></script>
+<script src="live.js"></script>
+</body>
+</html>

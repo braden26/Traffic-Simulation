@@ -87,6 +87,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "traffic-live"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "traffic-view-api",
+ "traffic_sim",
+]
+
+[[package]]
 name = "traffic-scenario"
 version = "0.1.0"
 dependencies = [

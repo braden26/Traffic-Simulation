@@ -81,6 +81,10 @@ pub struct Driver {
     pub coolness: f64,
     pub max_decel: f64,
     pub v0_factor: f64,
+    /// The driver's own mean v0 factor (`v0_factor` drifts around it for
+    /// cars; see `SpeedDriftParams`).
+    #[serde(default)]
+    pub v0_factor_mean: f64,
     pub v_max: f64,
     pub politeness: f64,
     pub length: f64,
@@ -126,7 +130,7 @@ impl Driver {
         } else {
             c.time_gap.sample(rng) * f.time_gap * w.time_gap_factor
         };
-        Driver {
+        let mut d = Driver {
             dtype,
             idm_t: t,
             idm_t_mean: t,
@@ -138,6 +142,7 @@ impl Driver {
             coolness: c.coolness,
             max_decel: c.max_decel,
             v0_factor: c.v0_factor.sample(rng) * f.v0 * w.free_speed_factor,
+            v0_factor_mean: 0.0,
             v_max: c.v_max.sample(rng),
             politeness: c.politeness.sample(rng),
             length: c.length.sample(rng),
@@ -149,7 +154,9 @@ impl Driver {
             heavy: c.heavy,
             // Drawn last, so that the draws above are as before.
             climb_power: class.climb(p).map_or(0.0, |cp| cp.power_per_mass.sample(rng)),
-        }
+        };
+        d.v0_factor_mean = d.v0_factor;
+        d
     }
 
     pub fn idm(&self) -> Idm {

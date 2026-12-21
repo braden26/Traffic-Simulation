@@ -102,6 +102,7 @@ pub mod stream {
     pub const MODE_CHOICE: u64 = 10;
     pub const TIME_GAP_DRIFT: u64 = 11;
     pub const STOP_SIGN: u64 = 12;
+    pub const SPEED_DRIFT: u64 = 13;
 }
 
 /// Small sequential generator (SplitMix64). Good statistical quality for
