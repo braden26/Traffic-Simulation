@@ -24,6 +24,14 @@
   #presets { display: flex; gap: 6px; flex-wrap: wrap; }
   #presets button { min-height: 40px; padding: 6px 12px; font-size: 14px; }
   #presets button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
+  #incBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+  #incBox button { min-height: 40px; }
+  #incBox button[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
+  #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #stage.placing canvas#view { cursor: crosshair; }
+  #incHint { color: #ffb000; }
+  #todBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+  #todBox select { min-height: 40px; }
   #dinfo { color: var(--muted); font-size: 13px; margin-top: 4px; min-height: 1.4em; }
   #app { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 300px; grid-template-rows: minmax(0, 1fr) auto; }
   #stage { position: relative; overflow: hidden; grid-row: 1; grid-column: 1; }
@@ -77,8 +85,21 @@
   <div id="dens">
     <label for="scale">Traffic <input id="scale" type="range" min="0" max="2" step="0.05" value="1"> <span id="scaleOut">1.00 ×</span></label>
     <div id="presets" role="group" aria-label="Traffic presets"></div>
+    <span id="incBox">Incident
+      <button id="incLane" aria-pressed="false" title="Then tap a lane: a broken-down car blocks it">Block a lane</button>
+      <button id="incStreet" aria-pressed="false" title="Then tap a street: every lane of that direction is blocked">Close a street</button>
+      <button id="incClear" title="Remove all incidents">Clear</button>
+      <span id="incCount" class="muted"></span></span>
+    <span id="todBox">Time of day
+      <select id="tod" aria-label="Time of day">
+        <option value="off" selected>off: constant demand</option>
+        <option value="real">real time</option>
+        <option value="fast">fast: 1 day in 24 minutes</option>
+      </select>
+      from <select id="todStart" aria-label="Start time"></select></span>
   </div>
   <div id="dinfo"></div>
+  <div id="incHint" aria-live="polite"></div>
   <p>{{INTRO}}</p>
 </header>
 <div id="app">
@@ -89,6 +110,7 @@
       <div id="prog" class="muted">Starting…</div>
       <div style="display:none"><button id="openBtn">Open recording…</button></div>
     </div>
+    <canvas id="overlay"></canvas>
     <div id="tip"></div>
     <div id="zoom"><button id="zin" title="Zoom in" aria-label="Zoom in">+</button><button id="zout" title="Zoom out" aria-label="Zoom out">−</button></div>
   </div>
@@ -115,6 +137,10 @@
     <canvas id="chartVeh" class="chart"></canvas>
     <div class="muted">Mean car speed, last 10 minutes</div>
     <canvas id="chartSpeed" class="chart"></canvas>
+    <div id="dayBox" hidden>
+      <div class="muted">Demand over the day (NYC DOT counts of all crossings into Manhattan, 2005), now in orange</div>
+      <canvas id="chartDay" class="chart"></canvas>
+    </div>
     <div id="faults" class="muted"></div>
     <div class="muted" style="margin-top:4px">Random seed <span id="seed"></span></div>
 

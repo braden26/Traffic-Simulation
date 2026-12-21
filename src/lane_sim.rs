@@ -83,7 +83,7 @@ impl Simulation {
         let mut courtesy = Vec::new();
         for id in 0..self.vehicles.len() {
             let v = &self.vehicles[id];
-            if !v.alive || !v.class.can_change_lane() || v.lc_from.is_some() || v.committed.is_some() {
+            if !v.alive || v.disabled || !v.class.can_change_lane() || v.lc_from.is_some() || v.committed.is_some() {
                 continue;
             }
             if v.transit.as_ref().is_some_and(|t| t.dwell.is_some()) {

@@ -583,3 +583,44 @@ fn demand_scale_changes_flows_while_running() {
     assert!(after_a < 10, "scale 0 stops new demand at once ({after_a})");
     assert_eq!(after_a, after_b);
 }
+
+/// Time-of-day demand: with the Manhattan profile, the generated flow at
+/// 03:00 and at 17:00 follows the profile factors; with a fast clock, one
+/// game day of flow matches the profile's daily mean; without a profile the
+/// run is the same as before.
+#[test]
+fn demand_profile_follows_the_clock() {
+    use traffic_sim::demand::DemandProfile;
+    let p = DemandProfile::manhattan();
+    let spawned = |clock: Option<(f64, f64)>, seconds: f64| {
+        let mut city = scenarios::demo_city(Params::default(), 11, 1e6);
+        if let Some((c, rate)) = clock {
+            city.sim.set_demand_profile(Some(DemandProfile::manhattan()));
+            city.sim.set_clock(c, rate);
+        }
+        city.sim.run_for(seconds);
+        (city.sim.stats.spawned as f64, city.sim.state_hash())
+    };
+    let (base, base_hash) = spawned(None, 900.0);
+    let (night, _) = spawned(Some((3.0 * 3600.0, 1.0)), 900.0);
+    let (evening, _) = spawned(Some((17.0 * 3600.0, 1.0)), 900.0);
+    // Over 03:00-03:15 the factor is about 0.24-0.25; over 17:00-17:15, 1.40-1.41.
+    let f_night = (p.factor_at(3.0 * 3600.0) + p.factor_at(3.25 * 3600.0)) / 2.0;
+    let f_eve = (p.factor_at(17.0 * 3600.0) + p.factor_at(17.25 * 3600.0)) / 2.0;
+    for (got, f, what) in [(night, f_night, "03:00"), (evening, f_eve, "17:00")] {
+        let r = got / (base * f);
+        assert!((0.85..1.15).contains(&r), "{what}: spawned {got}, expected about {:.0} (ratio {r:.2})", base * f);
+    }
+    // One game day in 1,440 s (clock 60 x).
+    let (day, _) = spawned(Some((0.0, 60.0)), 1440.0);
+    let (base_day, _) = spawned(None, 1440.0);
+    let r = day / (base_day * p.mean());
+    assert!((0.85..1.15).contains(&r), "one fast day: ratio {r:.2}");
+    // A constant profile of 1.0 gives the same run as no profile.
+    let mut city = scenarios::demo_city(Params::default(), 11, 1e6);
+    city.sim.set_demand_profile(Some(DemandProfile { hourly: [1.0; 24] }));
+    city.sim.set_clock(8.0 * 3600.0, 1.0);
+    city.sim.run_for(900.0);
+    assert_eq!(city.sim.state_hash(), base_hash);
+    assert_eq!(traffic_sim::demand::clock_text(city.sim.clock()), "08:15");
+}
