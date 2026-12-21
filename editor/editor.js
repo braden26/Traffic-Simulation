@@ -36,7 +36,7 @@
   };
   const TOOLS = [
     { id: "select", key: "v", icon: "↖", name: "Select", hint: "Click to select. Drag a node, a bend point or an agent to move it. Drag empty space to pan." },
-    { id: "road", key: "r", icon: "═", name: "Road", hint: "Draw roads. Click an existing road or node to join it. Esc, Enter or double-click finishes. G switches grid snap and free form." },
+    { id: "road", key: "r", icon: "═", name: "Road", hint: "Click a node to start a street, then click where it ends. Drag to move the camera. Esc cancels. G switches grid snap and free form." },
     { id: "vehicle", key: "c", icon: "🚗", name: "Vehicle", hint: "Click a lane to place a vehicle (front at the click point, facing the lane direction)." },
     { id: "flow", key: "d", icon: "⇢", name: "Flow", hint: "Click the lane side where vehicles enter, then the lane side where they leave." },
     { id: "ped", key: "p", icon: "🚶", name: "Walk", hint: "Click a start point near a sidewalk, then an end point. Pedestrians walk between them." },
@@ -46,6 +46,7 @@
     { id: "station", key: "t", icon: "◉", name: "Station", hint: "Click on a rail line to add a station." },
   ];
   const STORE_KEY = "traffic-scenario-editor-v1";
+  const BACKUP_KEY = STORE_KEY + "-unreadable"; // saved text that could not be opened
 
   // ------------------------------------------------------------ state
   const $ = (id) => document.getElementById(id);
@@ -61,6 +62,7 @@
   const undoStack = [];
   const redoStack = [];
   let problems = [];
+  let problemsText = null; // the scenario (JSON) that `problems` are for
   let built = null; // view network from the core (optional)
   const opt = {
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
@@ -80,9 +82,44 @@
       stops: [], lines: [], rail_lines: [],
     };
   }
+  // Make a parsed file safe for the editor: fill the defaults of the format
+  // (also in nested objects), map class aliases, and throw an Error that
+  // names the field when the structure is wrong (the drawing code would
+  // fail on it). The core checks the values later.
+  const CLASS_ALIAS = { e_scooter: "escooter" };
   function normalise(s) {
-    const e = emptyScenario();
-    for (const k of Object.keys(e)) if (s[k] === undefined) s[k] = e[k];
+    const isObj = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
+    const fail = (path, msg) => { throw new Error(`${path} ${msg}`); };
+    const num = (v, path) => { if (typeof v !== "number" || !isFinite(v)) fail(path, "must be a number"); };
+    const pt = (v, path) => { if (!Array.isArray(v) || v.length !== 2) fail(path, "must be a point [x, y]"); num(v[0], path + "[0]"); num(v[1], path + "[1]"); };
+    const list = (o, k, path) => { if (o[k] === undefined || o[k] === null) o[k] = []; if (!Array.isArray(o[k])) fail(path + "." + k, "must be a list"); return o[k]; };
+    const str = (v, path) => { if (typeof v !== "string") fail(path, "must be text"); };
+    const ref = (r, path) => {
+      if (!isObj(r)) fail(path, "must be a road reference {road, dir}");
+      str(r.road, path + ".road");
+      if (r.dir !== undefined && r.dir !== "forward" && r.dir !== "backward") fail(path + ".dir", 'must be "forward" or "backward"');
+    };
+    const cls = (o) => { if (o.class && CLASS_ALIAS[o.class]) o.class = CLASS_ALIAS[o.class]; };
+    if (!isObj(s)) fail("the file", "must be a JSON object");
+    // The defaults of the file format (format.rs), not those of a new scenario.
+    const e = { ...emptyScenario(), name: "", warm_up: 0 };
+    for (const k of Object.keys(e)) if (s[k] === undefined) s[k] = Array.isArray(e[k]) ? [] : e[k];
+    const each = (k, fn) => list(s, k, "").forEach((o, i) => { const path = `${k}[${i}]`; if (!isObj(o)) fail(path, "must be an object"); fn(o, path); });
+    each("nodes", (n, p) => { str(n.id, p + ".id"); num(n.x, p + ".x"); num(n.y, p + ".y"); });
+    each("roads", (r, p) => {
+      str(r.id, p + ".id"); str(r.from, p + ".from"); str(r.to, p + ".to");
+      for (const side of ["forward", "backward"]) list(r, side, p).forEach((l, k) => { if (!isObj(l)) fail(`${p}.${side}[${k}]`, "must be a lane object"); });
+      if (r.shape !== undefined) list(r, "shape", p).forEach((q, k) => pt(q, `${p}.shape[${k}]`));
+    });
+    for (const k of ["flows", "trips"]) each(k, (f, p) => { cls(f); ref(f.from, p + ".from"); ref(f.to, p + ".to"); });
+    each("vehicles", (v, p) => { cls(v); ref(v.at, p + ".at"); if (v.to !== undefined && v.to !== null) ref(v.to, p + ".to"); else delete v.to; num(v.pos, p + ".pos"); });
+    for (const k of ["pedestrian_flows", "pedestrian_trips"]) each(k, (f, p) => { pt(f.from, p + ".from"); pt(f.to, p + ".to"); });
+    each("stops", (st, p) => { str(st.id, p + ".id"); ref(st.at, p + ".at"); num(st.pos, p + ".pos"); });
+    each("lines", (l, p) => { cls(l); list(l, "route", p).forEach((r, k) => ref(r, `${p}.route[${k}]`)); list(l, "stops", p).forEach((x, k) => str(x, `${p}.stops[${k}]`)); });
+    each("rail_lines", (r, p) => {
+      list(r, "points", p).forEach((q, k) => pt(q, `${p}.points[${k}]`));
+      list(r, "stations", p).forEach((st, k) => { if (!isObj(st)) fail(`${p}.stations[${k}]`, "must be an object"); num(st.pos, `${p}.stations[${k}].pos`); });
+    });
     return s;
   }
 
@@ -117,7 +154,11 @@
   }
   let checkTimer = null;
   function changed() {
-    try { localStorage.setItem(STORE_KEY, snapshot()); } catch (e) { /* private mode */ }
+    geoGen++;
+    const text = snapshot();
+    try { localStorage.setItem(STORE_KEY, text); } catch (e) { /* private mode */ }
+    // The problems shown are for an older scenario until the next check ends.
+    $("problems").classList.toggle("stale", problems.length > 0 && text !== problemsText);
     $("undoBtn").disabled = !undoStack.length;
     $("redoBtn").disabled = !redoStack.length;
     if (sel && !objectOf(sel)) sel = null;
@@ -142,14 +183,31 @@
     while (used.has(prefix + n)) n++;
     return prefix + n;
   }
-  const nodeById = (id) => S.nodes.find((n) => n.id === id);
-  const roadIndex = (id) => S.roads.findIndex((r) => r.id === id);
-  const roadById = (id) => S.roads.find((r) => r.id === id);
+  // Id -> index maps. An entry is used only if the list still holds that id
+  // at that index; otherwise the map is made again (edits change lists in place).
+  function indexer(list) {
+    let arr = null, map = null;
+    const make = () => { arr = list(); map = new Map(); arr.forEach((o, i) => { if (!map.has(o.id)) map.set(o.id, i); }); };
+    return (id) => {
+      if (!map || arr !== list()) make();
+      let i = map.get(id);
+      if (i !== undefined && arr[i] && arr[i].id === id) return i;
+      make(); // a miss or a moved entry: the list changed
+      i = map.get(id);
+      return i === undefined ? -1 : i;
+    };
+  }
+  const nodeIndex = indexer(() => S.nodes);
+  const roadIndex = indexer(() => S.roads);
+  const nodeById = (id) => S.nodes[nodeIndex(id)];
+  const roadById = (id) => S.roads[roadIndex(id)];
+  // Selection type -> scenario list.
+  const LIST_OF = { node: "nodes", road: "roads", vehicle: "vehicles", flow: "flows", trip: "trips", pedflow: "pedestrian_flows",
+    pedtrip: "pedestrian_trips", stop: "stops", line: "lines", rail: "rail_lines" };
+  const listOf = (type) => (LIST_OF[type] ? S[LIST_OF[type]] : null);
   function objectOf(s) {
-    if (!s) return null;
-    const lists = { node: S.nodes, road: S.roads, vehicle: S.vehicles, flow: S.flows, trip: S.trips, pedflow: S.pedestrian_flows,
-      pedtrip: S.pedestrian_trips, stop: S.stops, line: S.lines, rail: S.rail_lines };
-    return lists[s.type] ? lists[s.type][s.i] : null;
+    const list = s && listOf(s.type);
+    return list ? list[s.i] : null;
   }
   const refEq = (a, b) => a.road === b.road && (a.dir || "forward") === (b.dir || "forward");
   const dirOf = (ref) => ref.dir || "forward";
@@ -183,11 +241,35 @@
   const dist = (a, b) => len(sub(a, b));
   const P = (arr) => V(arr[0], arr[1]);
 
-  function roadPts(r) {
+  // Road geometry cache. An entry is used again only while the road's end
+  // nodes, shape and the edit generation are the same (changed() and drags
+  // start a new generation, so lane edits also clear it).
+  let geoGen = 0;
+  const geoCache = new WeakMap();
+  function geo(r) {
     const a = nodeById(r.from), b = nodeById(r.to);
-    if (!a || !b) return [];
-    return [V(a.x, a.y), ...(r.shape || []).map(P), V(b.x, b.y)];
+    if (!a || !b) return null;
+    const key = `${geoGen}|${r.from}|${r.to}|${a.x},${a.y}|${b.x},${b.y}|${r.shape ? JSON.stringify(r.shape) : ""}`;
+    let g = geoCache.get(r);
+    if (g && g.key === key) return g;
+    const pts = [V(a.x, a.y), ...(r.shape || []).map(P), V(b.x, b.y)];
+    const bands = computeBands(r);
+    let right = 0, left = 0;
+    for (const x of bands) { right = Math.max(right, x.off + x.w / 2); left = Math.max(left, -(x.off - x.w / 2)); }
+    const m = Math.max(right, left) + (r.sidewalk || 0);
+    const box = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const p of pts) { box.x0 = Math.min(box.x0, p.x - m); box.y0 = Math.min(box.y0, p.y - m); box.x1 = Math.max(box.x1, p.x + m); box.y1 = Math.max(box.y1, p.y + m); }
+    g = { key, pts, L: polyLen(pts), bands, ext: { right, left }, box, snaps: null, snapStep: 0, lanePts: null, walks: null, mid: null };
+    geoCache.set(r, g);
+    return g;
   }
+  // Distance from p to a box (0 inside).
+  const boxDist = (b, p) => Math.hypot(Math.max(b.x0 - p.x, 0, p.x - b.x1), Math.max(b.y0 - p.y, 0, p.y - b.y1));
+  const boxesMeet = (a, b) => a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+  // Callers must not change the returned arrays.
+  function roadPts(r) { const g = geo(r); return g ? g.pts : []; }
+  // Centre line of each lane band (same order as bands).
+  function lanePts(g) { return g.lanePts || (g.lanePts = g.bands.map((b) => offsetPts(g.pts, -b.off))); }
   function polyLen(pts) { let s = 0; for (let i = 1; i < pts.length; i++) s += dist(pts[i - 1], pts[i]); return s; }
   function pointAt(pts, s) {
     for (let i = 1; i < pts.length; i++) {
@@ -218,9 +300,13 @@
     }
     return best;
   }
-  // Offset to the left by d (negative = right), mitred like the core.
+  // Offset to the left by d (negative = right), mitred like the core. Repeated
+  // points are dropped first, as the core does (a zero-length segment has no
+  // normal).
   function offsetPts(pts, d) {
     if (!d) return pts.slice();
+    pts = pts.filter((p, i) => i === 0 || dist(p, pts[i - 1]) > 1e-6);
+    if (pts.length < 2) return pts.slice();
     const n = pts.length, out = [];
     const sn = (i) => perpL(norm(sub(pts[i + 1], pts[i])));
     for (let i = 0; i < n; i++) {
@@ -235,7 +321,8 @@
     return out;
   }
   // Lane bands of a road, as offsets to the RIGHT of the from -> to line.
-  function laneBands(r) {
+  function laneBands(r) { const g = geo(r); return g ? g.bands : computeBands(r); }
+  function computeBands(r) {
     const out = [];
     const two = r.backward && r.backward.length > 0;
     const band = (lanes, sign, dir, shift) => {
@@ -250,18 +337,14 @@
     else { const tot = r.forward.reduce((a, l) => a + laneWidth(l), 0); band(r.forward, 1, "forward", -tot / 2); }
     return out;
   }
-  function roadExtent(r) {
-    const b = laneBands(r);
-    let right = 0, left = 0;
-    for (const x of b) { right = Math.max(right, x.off + x.w / 2); left = Math.max(left, -(x.off - x.w / 2)); }
-    return { right, left };
-  }
+  function roadExtent(r) { const g = geo(r); return g ? g.ext : { right: 0, left: 0 }; }
   // Point and heading for a fraction `pos` of a road direction (in travel direction) on lane k.
   function refPose(ref, k, pos) {
     const r = roadById(ref.road);
     if (!r) return null;
-    const pts = roadPts(r);
-    const L = polyLen(pts);
+    const g = geo(r);
+    if (!g) return null;
+    const pts = g.pts, L = g.L;
     const fwd = dirOf(ref) === "forward";
     const s = (fwd ? pos : 1 - pos) * L;
     const { p, dir } = pointAt(pts, s);
@@ -283,12 +366,13 @@
   const END_CLEAR = 12;
   // Snap points along a road: every `snapCells` grid cells from its start.
   function roadSnapPoints(r) {
-    const pts = roadPts(r);
-    if (pts.length < 2) return [];
-    const L = polyLen(pts);
+    const g = geo(r);
+    if (!g) return [];
     const step = Math.max(1, opt.snapCells) * CELL;
+    if (g.snaps && g.snapStep === step) return g.snaps;
     const out = [];
-    for (let s = step; s <= L - END_CLEAR + 1e-6; s += step) if (s >= END_CLEAR - 1e-6) out.push(pointAt(pts, s).p);
+    for (let s = step; s <= g.L - END_CLEAR + 1e-6; s += step) if (s >= END_CLEAR - 1e-6) out.push(pointAt(g.pts, s).p);
+    g.snaps = out; g.snapStep = step;
     return out;
   }
   // Nearest road snap point within tolPx: { i, p }.
@@ -296,6 +380,8 @@
     let best = null, bd = PX(tolPx);
     S.roads.forEach((r, i) => {
       if (only >= 0 && i !== only) return;
+      const g = geo(r);
+      if (!g || boxDist(g.box, w) > bd) return;
       for (const p of roadSnapPoints(r)) { const d = dist(w, p); if (d < bd) { bd = d; best = { i, p }; } }
     });
     return best;
@@ -313,16 +399,22 @@
     if (h) {
       if (opt.drawMode === "grid") {
         const rs = nearestRoadSnap(w, 1e6, h.i);
-        if (rs) return { split: h.i, p: rs.p };
+        if (rs) return { split: h.i, road: S.roads[h.i].id, p: rs.p };
       }
-      return { split: h.i, p: w };
+      return { split: h.i, road: h.road.id, p: w };
     }
     return { point: snapPt(w), p: snapPt(w) };
   }
   // Apply a road target: returns the node (existing, made by a split, or new).
+  // A split target names its road by id too, so it still works after another
+  // split moved the road in the list.
   function targetNode(t) {
     if (t.node) return t.node;
-    if (t.split != null) { const n = splitRoad(t.split, t.p); if (n) return n; }
+    if (t.split != null) {
+      const i = t.road && (!S.roads[t.split] || S.roads[t.split].id !== t.road) ? roadIndex(t.road) : t.split;
+      const n = i >= 0 ? splitRoad(i, t.p) : null;
+      if (n) return n;
+    }
     return addNode(t.p);
   }
   function fit() {
@@ -353,22 +445,24 @@
   // The road side (direction and lane) under a point.
   function hitSide(p, tolPx = 6) {
     let best = null;
+    const tol = PX(tolPx);
     S.roads.forEach((r, i) => {
-      const pts = roadPts(r);
-      if (pts.length < 2) return;
+      const g = geo(r);
+      if (!g || boxDist(g.box, p) > tol) return;
+      const pts = g.pts, ext = g.ext;
       const pr = project(pts, p);
-      const ext = roadExtent(r);
       const right = -pr.lat;
       const out = Math.max(0, right - ext.right, -right - ext.left);
-      if (out > PX(tolPx)) return;
+      if (out > tol) return;
       const score = out * 1000 + pr.d;
       if (best && best.score <= score) return;
       let band = null, bd = Infinity;
-      for (const b of laneBands(r)) {
+      for (const b of g.bands) {
         const d = Math.abs(right - b.off) - b.w / 2;
         if (d < bd) { bd = d; band = b; }
       }
-      const L = polyLen(pts);
+      if (!band) return; // no lanes (the check reports it)
+      const L = g.L;
       const f = L > 0 ? pr.s / L : 0;
       best = { score, i, road: r, ref: { road: r.id, dir: band.dir }, lane: band.k, pos: band.dir === "forward" ? f : 1 - f, s: pr.s, L };
     });
@@ -464,14 +558,18 @@
     S.roads.push(r);
     return r;
   }
-  // Split road i at point p with a new node. Fixes every reference.
+  // Split road i at point p with a new node. Fixes every reference, and the
+  // selection. A point within SPLIT_CLEAR of a road end gives that end node
+  // (no split): a split there would make a road too short for its junctions.
+  const SPLIT_CLEAR = 6;
   function splitRoad(i, p) {
     const r = S.roads[i];
     const pts = roadPts(r);
     const pr = project(pts, p);
     const L = polyLen(pts);
     const t = pr.s / L;
-    if (pr.s < 6 || L - pr.s < 6) return null;
+    if (pr.s < SPLIT_CLEAR) return nodeById(r.from) || null;
+    if (L - pr.s < SPLIT_CLEAR) return nodeById(r.to) || null;
     const at = pointAt(pts, pr.s).p;
     const n = addNode(at);
     const shape = r.shape || [];
@@ -483,6 +581,7 @@
     if (!r.shape.length) delete r.shape;
     if (!b.shape.length) delete b.shape;
     S.roads.splice(i + 1, 0, b);
+    if (sel && sel.type === "road" && sel.i > i) sel = { type: "road", i: sel.i + 1 };
     const A = r.id, B = b.id;
     const startRef = (ref) => { if (ref.road !== A) return ref; return dirOf(ref) === "forward" ? { road: A, dir: "forward" } : { road: B, dir: "backward" }; };
     const endRef = (ref) => { if (ref.road !== A) return ref; return dirOf(ref) === "forward" ? { road: B, dir: "forward" } : { road: A, dir: "backward" }; };
@@ -495,7 +594,13 @@
       else { o.at = { road: A, dir: "backward" }; o.pos = round4((o.pos - (1 - t)) / t); }
     };
     for (const f of [...S.flows, ...S.trips]) { f.from = startRef(f.from); f.to = endRef(f.to); }
-    for (const v of S.vehicles) { posRef(v); if (v.to) v.to = endRef(v.to); }
+    for (const v of S.vehicles) {
+      // No destination means "the end of its own road": keep that end.
+      if (v.to) v.to = endRef(v.to);
+      else if (v.at.road === A) v.to = endRef(v.at);
+      posRef(v);
+      if (v.to && refEq(v.to, v.at)) delete v.to;
+    }
     for (const st of S.stops) posRef(st);
     for (const l of S.lines) {
       const out = [];
@@ -546,56 +651,79 @@
           S.stops.splice(sel.i, 1);
           for (const l of S.lines) l.stops = l.stops.filter((s) => s !== o.id);
           break;
-        default: {
-          const lists = { vehicle: S.vehicles, flow: S.flows, trip: S.trips, pedflow: S.pedestrian_flows, pedtrip: S.pedestrian_trips, line: S.lines, rail: S.rail_lines };
-          lists[sel.type].splice(sel.i, 1);
-        }
+        default: listOf(sel.type).splice(sel.i, 1);
       }
       sel = null;
     });
     if (msgs.length) toast("Also deleted: " + msgs.join(", "));
   }
 
-  // Shortest chain of road directions from the end of `a` to the start of `b` for a class.
-  function routeBetween(a, b, cls) {
-    const refs = [];
+  // Road directions that a class can use, by the node where they start.
+  function refGraph(cls) {
+    const out = new Map();
     for (const r of S.roads) {
-      refs.push({ road: r.id, dir: "forward" });
-      if (r.backward && r.backward.length) refs.push({ road: r.id, dir: "backward" });
-    }
-    const key = (r) => r.road + "|" + dirOf(r);
-    const lenOf = (r) => polyLen(roadPts(roadById(r.road)));
-    const distTo = new Map([[key(a), 0]]);
-    const prev = new Map();
-    const open = [a];
-    while (open.length) {
-      open.sort((x, y) => distTo.get(key(x)) - distTo.get(key(y)));
-      const cur = open.shift();
-      if (refEq(cur, b)) break;
-      const endNode = refEnd(cur);
-      for (const nx of refs) {
-        if (refStart(nx) !== endNode || nx.road === cur.road || !refAllows(nx, cls)) continue;
-        const d = distTo.get(key(cur)) + lenOf(nx);
-        if (d < (distTo.has(key(nx)) ? distTo.get(key(nx)) : Infinity)) {
-          distTo.set(key(nx), d); prev.set(key(nx), cur); open.push(nx);
-        }
+      const L = polyLen(roadPts(r));
+      for (const dir of ["forward", "backward"]) {
+        const ref = { road: r.id, dir };
+        if (!lanesOf(ref).length || !refAllows(ref, cls)) continue;
+        const start = dir === "forward" ? r.from : r.to;
+        if (!out.has(start)) out.set(start, []);
+        out.get(start).push({ ref, len: L });
       }
     }
-    if (!distTo.has(key(b))) return null;
+    return out;
+  }
+  const refKey = (r) => r.road + "|" + dirOf(r);
+  // Shortest chains of road directions (by length) from the end of `a` to
+  // every road direction a class can reach: Dijkstra with a binary heap.
+  function routesFrom(a, cls, graph = refGraph(cls)) {
+    const distTo = new Map([[refKey(a), 0]]), prev = new Map(), done = new Set();
+    const heap = [[0, a]];
+    const up = (i) => { while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+    const down = (i) => {
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1;
+        let m = i;
+        if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+        if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+        if (m === i) return;
+        [heap[m], heap[i]] = [heap[i], heap[m]]; i = m;
+      }
+    };
+    while (heap.length) {
+      const [d, cur] = heap[0];
+      const last = heap.pop();
+      if (heap.length) { heap[0] = last; down(0); }
+      const k = refKey(cur);
+      if (done.has(k) || !roadById(cur.road)) continue;
+      done.add(k);
+      for (const { ref: nx, len } of graph.get(refEnd(cur)) || []) {
+        if (nx.road === cur.road) continue; // no U-turn onto the same road
+        const nk = refKey(nx), nd = d + len;
+        if (nd < (distTo.has(nk) ? distTo.get(nk) : Infinity)) { distTo.set(nk, nd); prev.set(nk, cur); heap.push([nd, nx]); up(heap.length - 1); }
+      }
+    }
+    return { distTo, prev };
+  }
+  // Shortest chain of road directions from the end of `a` to the start of `b` for a class.
+  function routeBetween(a, b, cls) {
+    const { distTo, prev } = routesFrom(a, cls);
+    if (!distTo.has(refKey(b))) return null;
     const path = [b];
     let c = b;
-    while (!refEq(c, a)) { c = prev.get(key(c)); path.push(c); }
+    while (!refEq(c, a)) { c = prev.get(refKey(c)); path.push(c); }
     return path.reverse();
   }
+  // Stops on a route, in the order a vehicle reaches them. A route that uses
+  // a road direction more than once (a loop) serves its stops each time.
   function stopsOnRoute(route, cls) {
-    const found = [];
-    S.stops.forEach((st) => {
-      const k = route.findIndex((r) => refEq(r, st.at));
-      const lane = lanesOf(st.at)[st.lane || 0];
-      if (k >= 0 && lane && allows(lane, cls)) found.push([k, st.pos, st.id]);
+    const out = [];
+    route.forEach((ref) => {
+      const here = S.stops.filter((st) => { const lane = lanesOf(st.at)[st.lane || 0]; return refEq(ref, st.at) && lane && allows(lane, cls); });
+      here.sort((x, y) => x.pos - y.pos);
+      for (const st of here) if (out[out.length - 1] !== st.id) out.push(st.id);
     });
-    found.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-    return found.map((x) => x[2]);
+    return out;
   }
   // Road ends at boundary nodes (nodes with one road): entries and exits.
   function boundaryRefs() {
@@ -612,10 +740,12 @@
   function autoDemand(cls, perEntry) {
     const { entries, exits } = boundaryRefs();
     let made = 0;
+    const graph = refGraph(cls);
     edit(() => {
       for (const e of entries) {
         if (!refAllows(e, cls)) continue;
-        const targets = exits.filter((x) => x.road !== e.road && refAllows(x, cls) && routeBetween(e, x, cls));
+        const { distTo } = routesFrom(e, cls, graph); // one search per entry
+        const targets = exits.filter((x) => x.road !== e.road && refAllows(x, cls) && distTo.has(refKey(x)));
         for (const x of targets) {
           S.flows.push({ class: cls, from: { ...e }, to: { ...x }, per_hour: Math.round((perEntry / targets.length) * 10) / 10 });
           made++;
@@ -627,6 +757,7 @@
 
   // ------------------------------------------------------------ tools: pointer
   let ptr = null; // active pointer gesture
+  const DRAGS = ["dragNode", "dragShape", "dragPed", "dragVehicle"];
   const pointers = new Map();
   let pinch = null;
   function localXY(e) { const r = canvas.getBoundingClientRect(); return V(e.clientX - r.left, e.clientY - r.top); }
@@ -639,6 +770,8 @@
       const [a, b] = [...pointers.values()];
       const mid = V((a.x + b.x) / 2, (a.y + b.y) / 2);
       pinch = { dist: Math.max(1, dist(a, b)), scale: cam.scale, world: toWorld(mid.x, mid.y) };
+      // A second finger ends a drag: keep what the first finger moved (undoable).
+      if (ptr && ptr.moved && DRAGS.includes(ptr.kind)) commit(ptr.before);
       ptr = null;
       return;
     }
@@ -674,9 +807,12 @@
     if (ptr) {
       if (dist(sp, ptr.start) > 4) ptr.moved = true;
       if (!ptr.moved) return;
-      if (ptr.kind === "click" && tool === "road" && opt.drawMode === "free" && !(draft && draft.shape && draft.shape.length)) { ptr.kind = "sketch"; ptr.pts = [ptr.world]; }
-      if (ptr.kind === "click" && tool === "select") ptr.kind = "pan";
-      if (ptr.kind === "click" && e.pointerType === "touch") ptr.kind = "pan";
+      // Free form: a drag that starts on a node or a road draws a curved road.
+      if (ptr.kind === "click" && tool === "road" && opt.drawMode === "free" && !(draft && draft.shape && draft.shape.length) && !roadTarget(ptr.world).point) {
+        ptr.kind = "sketch"; ptr.pts = [ptr.world];
+      }
+      // Any other drag moves the camera, in every tool.
+      if (ptr.kind === "click") ptr.kind = "pan";
       switch (ptr.kind) {
         case "sketch": if (dist(hover, ptr.pts[ptr.pts.length - 1]) >= Math.max(1, PX(6))) ptr.pts.push(hover); break;
         case "pan": cam.x = ptr.cx - (sp.x - ptr.start.x) / cam.scale; cam.y = ptr.cy + (sp.y - ptr.start.y) / cam.scale; break;
@@ -699,7 +835,7 @@
     if (!ptr) return;
     const g = ptr;
     ptr = null;
-    if (["dragNode", "dragShape", "dragPed", "dragVehicle"].includes(g.kind)) { if (g.moved) commit(g.before); else draw(); return; }
+    if (DRAGS.includes(g.kind)) { if (g.moved) commit(g.before); else draw(); return; }
     if (g.kind === "sketch") { if (e.type !== "pointercancel") { g.pts.push(hover || g.pts[g.pts.length - 1]); sketchRoad(g.pts); } return; }
     if (g.kind === "pan" || g.moved) return;
     if (e.type === "pointercancel") return;
@@ -762,14 +898,35 @@
       const shape = draft.shape || [];
       if (polyLen([V(a.x, a.y), ...shape.map(P), t.p]) < END_CLEAR) { toast("Too short: a road must be at least 12 m long. Junction areas need room."); return; }
       const n = targetNode(t);
+      // A click near a road end gives that end node: it can be the start.
+      if (n.id === a.id) { toast("A road must end at a different point from where it starts."); return; }
       const r = makeRoad(a, n, shape);
       if (r) sel = { type: "road", i: S.roads.indexOf(r) };
-      draft = { tool: "road", from: n.id, shape: [] };
+      // The street is done: drag to move the camera, then click a node for the next one.
+      draft = null;
     } else {
-      draft = { tool: "road", from: targetNode(t).id, shape: [] };
+      // `before`: the scenario before the first click (a split or a new
+      // node), so that Esc can take the whole street back.
+      draft = { tool: "road", from: targetNode(t).id, shape: [], before };
     }
     commit(before);
     renderSide();
+  }
+  // Esc on a street: take back what its first click did (a split or a new
+  // node), unless other edits came after it (then those stay, and Undo can
+  // take back the click).
+  function cancelRoad() {
+    const d = draft;
+    draft = null;
+    if (d && d.before && undoStack[undoStack.length - 1] === d.before) {
+      undoStack.pop();
+      S = JSON.parse(d.before);
+      if (sel && !objectOf(sel)) sel = null;
+      changed();
+    } else {
+      renderSide();
+      draw();
+    }
   }
   function makeRoad(a, n, shape) {
     const r = addRoad(a, n, shape.length > 0);
@@ -790,14 +947,29 @@
     if (polyLen(pts) < END_CLEAR) { toast("Too short: a road must be at least 12 m long."); draw(); return; }
     const t0 = roadTarget(pts[0]), t1 = roadTarget(pts[pts.length - 1]);
     if (t0.node && t1.node && t0.node.id === t1.node.id) { toast("A road must end at a different point from where it starts."); draw(); return; }
-    edit(() => {
-      const a = targetNode(t0);
-      const b = targetNode(t1);
-      const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
-      const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
-      if (r) sel = { type: "road", i: S.roads.indexOf(r) };
-      draft = { tool: "road", from: b.id, shape: [] };
-    });
+    const before = snapshot();
+    const oldIds = new Set(S.roads.map((r) => r.id));
+    const a = targetNode(t0);
+    // The split for the start can cut the road of the end in two: the end
+    // then joins the half that holds its point.
+    if (t1.split != null && t0.split != null && t0.road === t1.road) {
+      const halves = S.roads.filter((r) => r.id === t1.road || !oldIds.has(r.id));
+      let best = null, bd = Infinity;
+      for (const r of halves) { const d = project(roadPts(r), t1.p).d; if (d < bd) { bd = d; best = r; } }
+      if (best) t1.road = best.id;
+    }
+    const b = targetNode(t1);
+    if (a.id === b.id) {
+      S = JSON.parse(before);
+      toast("A road must end at a different point from where it starts.");
+      draw();
+      return;
+    }
+    const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
+    const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
+    if (r) sel = { type: "road", i: S.roads.indexOf(r) };
+    draft = null;
+    commit(before);
   }
   function clickVehicle(w) {
     const h = hitSide(w, 3);
@@ -863,7 +1035,9 @@
   function clickRail(w) {
     const p = snapPt(w);
     if (!draft || draft.tool !== "rail") draft = { tool: "rail", points: [] };
-    draft.points.push([round(p.x), round(p.y)]);
+    const q = [round(p.x), round(p.y)], last = draft.points[draft.points.length - 1];
+    // A double-click gives two clicks on one point: keep one.
+    if (!last || dist(P(last), P(q)) > 0.5) draft.points.push(q);
     renderSide();
     draw();
   }
@@ -927,7 +1101,12 @@
     const bad = badObjects();
     if (built && $("optBuilt").checked) drawBuilt();
     for (const r of S.rail_lines) drawRail(r, false);
-    S.roads.forEach((r, i) => drawRoad(r, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i)));
+    const a = toWorld(0, H), b = toWorld(W, 0);
+    const view = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
+    S.roads.forEach((r, i) => {
+      const g = geo(r);
+      if (g && boxesMeet(g.box, view)) drawRoad(r, g, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i));
+    });
     S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i));
     S.rail_lines.forEach((r, i) => drawRail(r, sel && sel.type === "rail" && sel.i === i, bad.has("rail_lines:" + i)));
     S.nodes.forEach((n, i) => drawNode(n, sel && sel.type === "node" && sel.i === i, bad.has("nodes:" + i)));
@@ -937,7 +1116,7 @@
     S.pedestrian_flows.forEach((f, i) => drawPed(f, sel && sel.type === "pedflow" && sel.i === i, bad.has("pedestrian_flows:" + i), `${f.per_hour}/h`));
     S.pedestrian_trips.forEach((f, i) => drawPed(f, sel && sel.type === "pedtrip" && sel.i === i, bad.has("pedestrian_trips:" + i), `t=${f.depart || 0}s`));
     S.vehicles.forEach((v, i) => drawVehicle(v, sel && sel.type === "vehicle" && sel.i === i, bad.has("vehicles:" + i)));
-    if (tool === "road") drawSnapPoints();
+    if (tool === "road") drawSnapPoints(view);
     drawDraft();
     drawHover();
   }
@@ -978,22 +1157,55 @@
     }
     ctx.restore();
   }
-  function drawRoad(r, selected, bad) {
-    const pts = roadPts(r);
-    if (pts.length < 2) return;
-    const ext = roadExtent(r);
+  function drawRoad(r, g, selected, bad) {
+    const pts = g.pts, ext = g.ext;
     const sw = r.sidewalk || 0;
     ctx.lineCap = "butt"; ctx.lineJoin = "round";
-    if (sw > 0) {
-      for (const off of [ext.right + sw / 2, -(ext.left + sw / 2)]) {
+    if (cam.scale < 0.5) {
+      // Far away: lanes are under 2 px, so draw the road as one band.
+      const c = (ext.right - ext.left) / 2;
+      path(Math.abs(c) < 0.5 ? pts : (g.mid || (g.mid = offsetPts(pts, -c))));
+      if (sw > 0) { ctx.lineWidth = Math.max(1, (ext.right + ext.left + 2 * sw) * cam.scale); ctx.strokeStyle = "#5c6068"; ctx.stroke(); }
+      ctx.lineWidth = Math.max(1.5, (ext.right + ext.left) * cam.scale - 0.5);
+      ctx.strokeStyle = LANE_TYPES.road.fill;
+      ctx.stroke();
+    } else drawLanes(r, g, sw);
+    if (selected || bad) {
+      for (const off of [ext.right + sw, -(ext.left + sw)]) {
         path(offsetPts(pts, -off));
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = bad ? "#ff5a5a" : "#5aa9ff";
+        ctx.stroke();
+      }
+    }
+    if (selected) {
+      for (const q of r.shape || []) { const s = toScreen(P(q)); ctx.fillStyle = "#5aa9ff"; ctx.fillRect(s.x - 4, s.y - 4, 8, 8); }
+    }
+    if (cam.scale > 0.8) {
+      const { p } = pointAt(pts, g.L / 2);
+      const s = toScreen(p);
+      ctx.fillStyle = "rgba(20,22,26,.8)";
+      ctx.font = "11px system-ui";
+      const tw = ctx.measureText(r.id).width;
+      ctx.fillRect(s.x - tw / 2 - 3, s.y - 7, tw + 6, 14);
+      ctx.fillStyle = "#c9ced6";
+      ctx.fillText(r.id, s.x - tw / 2, s.y + 4);
+    }
+  }
+  function drawLanes(r, g, sw) {
+    const pts = g.pts, ext = g.ext;
+    if (sw > 0) {
+      g.walks = g.walks || [ext.right + sw / 2, -(ext.left + sw / 2)].map((off) => offsetPts(pts, -off));
+      for (const wp of g.walks) {
+        path(wp);
         ctx.lineWidth = Math.max(1, sw * cam.scale);
         ctx.strokeStyle = "#5c6068";
         ctx.stroke();
       }
     }
-    for (const b of laneBands(r)) {
-      const lp = offsetPts(pts, -b.off);
+    const lanes = lanePts(g);
+    g.bands.forEach((b, bi) => {
+      const lp = lanes[bi];
       path(lp);
       ctx.lineWidth = Math.max(1.5, b.w * cam.scale - 0.5);
       ctx.strokeStyle = laneType(b.lane).fill;
@@ -1007,7 +1219,7 @@
         }
       }
       if (cam.scale > 1.2) drawArrows(b.dir === "forward" ? lp : lp.slice().reverse());
-    }
+    });
     // Centre line of two-way roads.
     if (r.backward && r.backward.length && cam.scale > 0.6) {
       path(pts);
@@ -1016,28 +1228,6 @@
       ctx.strokeStyle = "#d9d9d9";
       ctx.stroke();
       ctx.setLineDash([]);
-    }
-    if (selected || bad) {
-      for (const off of [ext.right + sw, -(ext.left + sw)]) {
-        path(offsetPts(pts, -off));
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = bad ? "#ff5a5a" : "#5aa9ff";
-        ctx.stroke();
-      }
-    }
-    if (selected) {
-      for (const q of r.shape || []) { const s = toScreen(P(q)); ctx.fillStyle = "#5aa9ff"; ctx.fillRect(s.x - 4, s.y - 4, 8, 8); }
-    }
-    if (cam.scale > 0.8) {
-      const L = polyLen(pts);
-      const { p } = pointAt(pts, L / 2);
-      const s = toScreen(p);
-      ctx.fillStyle = "rgba(20,22,26,.8)";
-      ctx.font = "11px system-ui";
-      const tw = ctx.measureText(r.id).width;
-      ctx.fillRect(s.x - tw / 2 - 3, s.y - 7, tw + 6, 14);
-      ctx.fillStyle = "#c9ced6";
-      ctx.fillText(r.id, s.x - tw / 2, s.y + 4);
     }
   }
   function drawArrows(pts) {
@@ -1177,14 +1367,18 @@
       if (t) { const s = toScreen(t.p); ctx.strokeStyle = "#ffffff"; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(s.x, s.y); ctx.stroke(); ctx.setLineDash([]); }
     }
   }
-  function drawSnapPoints() {
+  function drawSnapPoints(view) {
     if (opt.drawMode !== "grid" || cam.scale < 0.4) return;
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = "rgba(255,255,255,.75)";
     ctx.fillStyle = "rgba(30,32,36,.85)";
-    for (const r of S.roads) for (const p of roadSnapPoints(r)) {
-      const s = toScreen(p);
-      ctx.beginPath(); ctx.arc(s.x, s.y, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    for (const r of S.roads) {
+      const g = geo(r);
+      if (!g || !boxesMeet(g.box, view)) continue;
+      for (const p of roadSnapPoints(r)) {
+        const s = toScreen(p);
+        ctx.beginPath(); ctx.arc(s.x, s.y, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
     }
     if (hover && !(ptr && ptr.moved)) {
       const t = roadTarget(hover);
@@ -1236,14 +1430,23 @@
       }
     }
     if (tool === "road") { const n = hitNode(hover); if (n) txt = `node ${n.id} (${n.control || "priority"})`; }
-    if (!txt && tool === "road") txt = opt.drawMode === "free"
-      ? "Free form: drag to draw a curved road, or click to add curve points. Click a node or a road, or press Enter, to end it."
-      : "Grid snap: click to place nodes on the grid, on nodes, or on the dots along roads (a dot makes a junction).";
+    if (!txt && tool === "road") {
+      const building = draft && draft.tool === "road";
+      txt = !building
+        ? (opt.drawMode === "free"
+          ? "Click a node to start a street, or drag from a node or road to draw a curved one. Drag empty ground to move the camera."
+          : "Click a node to start a street (or click empty ground or a road dot for a new node). Drag to move the camera.")
+        : opt.drawMode === "free"
+          ? "Click empty ground to add curve points. Click a node or a road, or press Enter, to end the street. Esc cancels."
+          : "Click where the street ends: a grid point, a node or a dot on a road (a dot makes a junction). Drag to move the camera. Esc cancels.";
+    }
     $("hint").textContent = txt || (TOOLS.find((t) => t.id === tool) || {}).hint || "";
   }
 
   // ------------------------------------------------------------ check (wasm)
-  let wasm = null; // { x: exports, bytes }
+  // The core runs in Web Workers made from a Blob (so they work from file://).
+  // Checks use one long-lived worker, so a slow check does not stop drawing.
+  let wasm = null; // { module } compiled once, shared with the workers
   let wasmError = null;
   function wasmBytes() {
     const b64 = window.TRAFFIC_WASM_BASE64;
@@ -1257,47 +1460,105 @@
     const bytes = wasmBytes();
     if (!bytes) return;
     try {
-      const { instance } = await WebAssembly.instantiate(bytes, {});
-      wasm = { x: instance.exports, bytes };
+      wasm = { module: await WebAssembly.compile(bytes) };
     } catch (e) {
       console.error(e);
       wasm = null;
       wasmError = String((e && e.message) || e);
     }
   }
-  function wcall(fn, text) {
-    const x = wasm.x;
-    const b = new TextEncoder().encode(text);
-    const p = x.tw_alloc(b.length);
-    new Uint8Array(x.memory.buffer, p, b.length).set(b);
-    const code = x[fn](p, b.length);
-    const out = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len()));
-    return { code, out };
+  // Shared by both workers: call an exported function on a UTF-8 string.
+  const WORKER_LIB = `
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const out = (x) => dec.decode(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len()));
+    // After a trap: the core's panic message (file, line and text), if any.
+    function fault(x, e) {
+      let m = "";
+      try { if (x && x.tw_panic_len) m = dec.decode(new Uint8Array(x.memory.buffer, x.tw_panic_ptr(), x.tw_panic_len())); } catch (_) { /* no message */ }
+      return m || String(e && e.message || e);
+    }
+    function call(x, fn, text) {
+      const b = enc.encode(text);
+      const p = x.tw_alloc(b.length);
+      new Uint8Array(x.memory.buffer, p, b.length).set(b);
+      const code = x[fn](p, b.length);
+      return { code, out: out(x) };
+    }`;
+  function makeWorker(body) {
+    const url = URL.createObjectURL(new Blob([WORKER_LIB + body], { type: "text/javascript" }));
+    try { return new Worker(url); } finally { URL.revokeObjectURL(url); }
   }
-  async function runCheck() {
+  function checkWorkerSource() {
+    return `
+    let x = null;
+    onmessage = async (ev) => {
+      const { seq, module, text, network } = ev.data;
+      try {
+        // A trap leaves an instance unusable, so make a new one after an error.
+        if (!x) x = (await WebAssembly.instantiate(module, {})).exports;
+        const report = JSON.parse(call(x, "tw_check", text).out);
+        let net = null;
+        if (network && report.ok) { const n = call(x, "tw_network", text); if (n.code === 0) net = JSON.parse(n.out); }
+        postMessage({ seq, report, network: net });
+      } catch (e) { postMessage({ seq, error: fault(x, e) }); x = null; }
+    };`;
+  }
+  // One check at a time; while one runs, only the newest request waits.
+  const chk = { worker: null, busy: false, seq: 0, waiting: null, lastKey: null, resolvers: [] };
+  function runCheck() {
     const st = $("checkState");
     if (!wasm) {
       $("runBtn").disabled = true;
       st.innerHTML = window.TRAFFIC_WASM_MISSING
         ? 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.'
         : wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
-      return;
+      return Promise.resolve();
     }
-    const text = snapshot();
-    try {
-      const r = JSON.parse(wcall("tw_check", text).out);
-      problems = r.problems;
-      if ($("optBuilt").checked && r.ok) {
-        const n = wcall("tw_network", text);
-        built = n.code === 0 ? JSON.parse(n.out) : null;
-      } else built = null;
-    } catch (e) {
-      // A trap leaves the instance unusable: make a new one.
-      problems = [{ severity: "error", path: "", message: "The core stopped with an internal error: " + e.message + ". This is a core fault; please report the scenario file." }];
-      await initWasm();
+    const network = $("optBuilt").checked;
+    const req = { text: snapshot(), network };
+    req.key = (network ? "n" : "c") + req.text;
+    // Same scenario as the last finished check: nothing to do.
+    if (req.key === chk.lastKey && !chk.busy) return Promise.resolve();
+    const done = new Promise((res) => chk.resolvers.push(res));
+    // The check that runs now is for this scenario: wait for it.
+    if (chk.busy && req.key === chk.current.key) { chk.waiting = null; return done; }
+    chk.waiting = req;
+    if (!chk.busy) sendCheck();
+    else st.innerHTML = '<span class="muted">Checking…</span>';
+    return done;
+  }
+  function sendCheck() {
+    const req = chk.waiting;
+    chk.waiting = null;
+    if (!chk.worker) {
+      chk.worker = makeWorker(checkWorkerSource());
+      chk.worker.onmessage = (ev) => checkDone(ev.data);
+      chk.worker.onerror = (e) => { e.preventDefault(); chk.worker.terminate(); chk.worker = null; checkDone({ seq: chk.seq, error: e.message || "worker error" }); };
+    }
+    chk.busy = true;
+    chk.seq++;
+    chk.current = req;
+    chk.worker.postMessage({ seq: chk.seq, module: wasm.module, text: req.text, network: req.network });
+  }
+  function checkDone(m) {
+    if (m.seq !== chk.seq) return;
+    chk.busy = false;
+    const req = chk.current;
+    if (chk.waiting) { sendCheck(); return; } // the scenario changed: this result is old
+    if (m.error) {
+      problems = [{ severity: "error", path: "", message: "The core stopped with an internal error: " + m.error + ". This is a core fault; please report the scenario file." }];
+      problemsText = req.text;
+      chk.lastKey = null;
+    } else {
+      problems = m.report.problems;
+      problemsText = req.text;
+      built = m.network;
+      chk.lastKey = req.key;
     }
     renderProblems();
     draw();
+    const rs = chk.resolvers.splice(0);
+    for (const r of rs) r();
   }
   function renderProblems() {
     const st = $("checkState");
@@ -1307,6 +1568,7 @@
       : warns ? `<span class="ok">Runs.</span> <span class="warn">${warns} warning(s)</span>` : '<span class="ok">No problems found. The scenario runs.</span>';
     const box = $("problems");
     box.innerHTML = "";
+    box.classList.toggle("stale", problems.length > 0 && problemsText !== snapshot());
     for (const p of problems) {
       const b = document.createElement("button");
       b.className = p.severity === "error" ? "bad" : "warn";
@@ -1344,8 +1606,8 @@
       case "vehicle": case "stop": { const q = refPose(o.at, o.lane || 0, o.pos); return q && q.p; }
       case "flow": case "trip": { const q = flowCurve(o); return q && bez(q, 0.5); }
       case "pedflow": case "pedtrip": return mul(add(P(o.from), P(o.to)), 0.5);
-      case "line": { const r = roadById(o.route[0] && o.route[0].road); return r ? V(nodeById(r.from).x, nodeById(r.from).y) : null; }
-      case "rail": return P(o.points[0]);
+      case "line": { const r = roadById(o.route[0] && o.route[0].road); const n = r && nodeById(r.from); return n ? V(n.x, n.y) : null; }
+      case "rail": return o.points.length ? P(o.points[0]) : null;
     }
     return null;
   }
@@ -1390,6 +1652,12 @@
     return out;
   };
   const parseRef = (v) => { if (!v) return null; const [road, dir] = v.split("|"); return { road, dir }; };
+  // Options plus the current reference when the list lacks it (a class that
+  // cannot use it, or a road that is gone), so that the field shows the truth.
+  const withRef = (opts, ref) => {
+    const v = ref.road + "|" + dirOf(ref);
+    return opts.some((o) => o[0] === v) ? opts : [...opts, [v, refName(ref) + " (not usable)"]];
+  };
   const classOptions = (list = CLASSES) => list.map((c) => [c, c]);
 
   function renderSide() {
@@ -1418,7 +1686,8 @@
         } else {
           out.push(h("div", { class: "muted" }, "Drag to draw a curved road. Or click to start, click empty ground to add curve points, and click a node or a road (or press Enter) to end it. No grid snap."));
         }
-        if (draft) out.push(h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Esc)"));
+        if (draft && draft.tool === "road") out.push(h("div", { class: "row" }, h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Enter)"),
+          h("button", { onclick: cancelRoad }, "Cancel (Esc)")));
         break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
@@ -1455,7 +1724,7 @@
     return [
       h("h2", {}, "Scenario"),
       row("Name", text(S.name, (v) => (S.name = v))),
-      row("Seed", num(S.seed, (v) => (S.seed = Math.max(0, Math.round(v || 0))), { step: 1, min: 0 })),
+      row("Seed", num(S.seed, (v) => (S.seed = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(v || 0)))), { step: 1, min: 0, max: Number.MAX_SAFE_INTEGER })),
       row("Record (s)", num(S.duration, (v) => (S.duration = v || 0), { min: 1 })),
       row("Warm-up (s)", num(S.warm_up, (v) => (S.warm_up = v || 0), { min: 0 })),
       row("Frame step (s)", num(S.frame_interval, (v) => (S.frame_interval = v || 0.5), { min: 0.25 })),
@@ -1499,7 +1768,7 @@
       case "road": {
         const two = o.backward && o.backward.length > 0;
         return [h("h2", {}, `Road ${o.id}`), h("div", { class: "muted" }, `${o.from} → ${o.to}, ${polyLen(roadPts(o)).toFixed(0)} m. ${two ? "Two-way." : "One-way."}`),
-          row("Apply type", selectEl("", [["", "choose…"], ...Object.entries(TEMPLATES).map(([k, v]) => [k, v.label])], (v) => { if (!v) return; edit(() => { const t = templateLanes(v); o.forward = t.forward; o.backward = t.backward; o.sidewalk = t.sidewalk; }); })),
+          row("Apply type", selectEl("", [["", "choose…"], ...Object.entries(TEMPLATES).map(([k, v]) => [k, v.label])], (v) => { if (!v) return; edit(() => { const t = templateLanes(v); o.forward = t.forward; o.backward = t.backward; o.sidewalk = t.sidewalk; o.priority = t.priority; }); })),
           h("div", { class: "muted" }, `Forward lanes (${o.from} → ${o.to}): type, km/h, width`), ...laneEditor(o, "forward"),
           h("div", { class: "muted" }, `Backward lanes (${o.to} → ${o.from})${two ? "" : ": none, so the road is one-way"}`), ...laneEditor(o, "backward"),
           row("Sidewalk m", num(o.sidewalk || 0, (v) => (o.sidewalk = Math.max(0, v || 0)), { min: 0, step: 0.5 })),
@@ -1518,13 +1787,13 @@
           row("On", h("span", {}, `${refName(o.at)}, lane ${o.lane || 0}`)),
           row("Position", num(o.pos, (v) => (o.pos = Math.min(1, Math.max(0, v || 0))), { min: 0, max: 1, step: 0.01 })),
           row("Speed km/h", num(o.speed_kmh || 0, (v) => (o.speed_kmh = Math.max(0, v || 0)), { min: 0 })),
-          row("Goes to", selectEl(o.to ? o.to.road + "|" + dirOf(o.to) : "", refOptions(o.class || "car"), (v) => edit(() => { const r = parseRef(v); if (r) o.to = r; else delete o.to; }))),
+          row("Goes to", selectEl(o.to ? o.to.road + "|" + dirOf(o.to) : "", o.to ? withRef(refOptions(o.class || "car"), o.to) : refOptions(o.class || "car"), (v) => edit(() => { const r = parseRef(v); if (r) o.to = r; else delete o.to; }))),
           h("div", { class: "muted" }, "Drag the vehicle to move it."), del];
       case "flow": case "trip":
         return [h("h2", {}, s.type === "flow" ? `Flow ${s.i + 1}` : `Trip ${s.i + 1}`),
           row("Class", selectEl(o.class || "car", classOptions(), (v) => edit(() => (o.class = v)))),
-          row("From", selectEl(o.from.road + "|" + dirOf(o.from), refOptions(o.class || "car").slice(1), (v) => edit(() => (o.from = parseRef(v))))),
-          row("To", selectEl(o.to.road + "|" + dirOf(o.to), refOptions(o.class || "car").slice(1), (v) => edit(() => (o.to = parseRef(v))))),
+          row("From", selectEl(o.from.road + "|" + dirOf(o.from), withRef(refOptions(o.class || "car").slice(1), o.from), (v) => edit(() => (o.from = parseRef(v))))),
+          row("To", selectEl(o.to.road + "|" + dirOf(o.to), withRef(refOptions(o.class || "car").slice(1), o.to), (v) => edit(() => (o.to = parseRef(v))))),
           s.type === "flow" ? row("Vehicles/h", num(o.per_hour, (v) => (o.per_hour = Math.max(0, v || 0)), { min: 0 })) : row("Depart s", num(o.depart || 0, (v) => (o.depart = Math.max(0, v || 0)))),
           s.type === "flow" ? row("Start, end s", num(o.start || 0, (v) => (o.start = Math.max(0, v || 0))), num(o.end, (v) => { if (v == null) delete o.end; else o.end = v; }, { placeholder: "run end" })) : null,
           del];
@@ -1633,46 +1902,47 @@
   function openText(t, name) {
     let s;
     try { s = JSON.parse(t); } catch (e) { toast(`Cannot read ${name}: ${e.message}`, 5000); return; }
-    if (s.format && s.format !== "traffic-scenario") { toast(`${name} is not a scenario file.`, 5000); return; }
+    if (s && s.format && s.format !== "traffic-scenario") { toast(`${name} is not a scenario file.`, 5000); return; }
+    try { s = normalise(s); } catch (e) { toast(`Cannot open ${name}: ${e.message}.`, 8000); return; }
     const before = snapshot();
-    S = normalise(s);
+    S = s;
     sel = null; draft = null;
     commit(before);
     fit();
+    // JavaScript numbers keep integers exactly only up to 2^53 - 1.
+    if (!Number.isSafeInteger(S.seed)) toast(`The seed of ${name} is larger than the editor can keep exactly (2^53 - 1); it changes when you save.`, 8000);
   }
 
   // ------------------------------------------------------------ run and play
   let worker = null;
   let lastRecording = null;
-  function workerSource() {
-    // Runs in a Web Worker (made from a Blob, so it works from file://).
-    return `onmessage = async (ev) => {
-      const { bytes, text } = ev.data;
+  function runWorkerSource() {
+    return `
+    onmessage = async (ev) => {
+      const { module, text } = ev.data;
+      let x = null;
       try {
-        const { instance } = await WebAssembly.instantiate(bytes, {});
-        const x = instance.exports;
-        const enc = new TextEncoder(), dec = new TextDecoder();
-        const out = () => dec.decode(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len()));
-        const b = enc.encode(text);
-        const p = x.tw_alloc(b.length);
-        new Uint8Array(x.memory.buffer, p, b.length).set(b);
-        if (x.tw_start(p, b.length) !== 0) { postMessage({ kind: "problems", report: JSON.parse(out()) }); return; }
+        x = (await WebAssembly.instantiate(module, {})).exports;
+        const start = call(x, "tw_start", text);
+        if (start.code !== 0) { postMessage({ kind: "problems", report: JSON.parse(start.out) }); return; }
         const end = x.tw_end_time();
         let t = 0;
-        while (t < end - 1e-9) { t = x.tw_advance(5); postMessage({ kind: "progress", t, end }); }
-        x.tw_finish();
-        const rec = out();
+        while (t < end - 1e-9) {
+          t = x.tw_advance(5);
+          if (!(t >= 0)) throw new Error("the run stopped (tw_advance returned " + t + ")");
+          postMessage({ kind: "progress", t, end });
+        }
+        if (x.tw_finish() !== 0) throw new Error(out(x));
+        const rec = out(x);
         x.tw_summary();
-        postMessage({ kind: "done", recording: rec, summary: JSON.parse(out()) });
-      } catch (e) { postMessage({ kind: "error", message: String(e && e.message || e) }); }
+        postMessage({ kind: "done", recording: rec, summary: JSON.parse(out(x)) });
+      } catch (e) { postMessage({ kind: "error", message: fault(x, e) }); }
     };`;
   }
   function run() {
     if (!wasm) return toast("The core is not built: run editor/build.sh.", 5000);
     if (worker) worker.terminate();
-    const url = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" }));
-    worker = new Worker(url);
-    URL.revokeObjectURL(url);
+    worker = makeWorker(runWorkerSource());
     $("runBox").style.display = "flex";
     $("runText").textContent = "Starting…";
     $("runProg").value = 0;
@@ -1681,7 +1951,7 @@
       const m = ev.data;
       if (m.kind === "progress") { $("runProg").value = m.t / m.end; $("runText").textContent = `Simulating ${m.t.toFixed(0)} of ${m.end.toFixed(0)} s…`; return; }
       stopWorker();
-      if (m.kind === "problems") { problems = m.report.problems; renderProblems(); draw(); toast("The scenario has errors. See Check."); return; }
+      if (m.kind === "problems") { problems = m.report.problems; problemsText = text; renderProblems(); draw(); toast("The scenario has errors. See Check."); return; }
       if (m.kind === "error") { toast("The core stopped with an internal error: " + m.message, 8000); return; }
       lastRecording = m.recording;
       const s = m.summary;
@@ -1691,7 +1961,8 @@
       window.trafficViewer.load(lastRecording, fileName() + ".jsonl");
     };
     worker.onerror = (e) => { stopWorker(); toast("Run failed: " + e.message, 8000); };
-    worker.postMessage({ bytes: wasm.bytes, text: snapshot() });
+    const text = snapshot();
+    worker.postMessage({ module: wasm.module, text });
   }
   function stopWorker() {
     if (worker) worker.terminate();
@@ -1750,13 +2021,16 @@
   window.addEventListener("keydown", (e) => {
     if (playing()) return;
     e.stopImmediatePropagation();
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     const k = e.key.toLowerCase();
+    // Save also from a field (else the browser saves the page); the field's
+    // change event comes first.
+    if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); if (e.target.blur) e.target.blur(); $("saveBtn").click(); return; }
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
-    if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); $("saveBtn").click(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (k === "escape") { if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
+    // Esc cancels a street; it finishes a line or a rail line (as Enter does).
+    if (k === "escape") { if (draft && draft.tool === "road") cancelRoad(); else if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
     if (k === "enter") { finishDraft(); return; }
     if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSelection(); return; }
     if (k === "f") { fit(); return; }
@@ -1771,7 +2045,15 @@
   try {
     const saved = localStorage.getItem(STORE_KEY);
     if (saved) S = normalise(JSON.parse(saved));
-  } catch (e) { S = emptyScenario(); }
+  } catch (e) {
+    // Keep the unreadable text (the next change overwrites STORE_KEY), so
+    // that no work is lost: scenarioEditor.backup gives it back.
+    try { localStorage.setItem(BACKUP_KEY, localStorage.getItem(STORE_KEY)); } catch (e2) { /* no storage */ }
+    S = emptyScenario();
+    setTimeout(() => toast("The scenario saved in this browser could not be read (" + e.message + "). It is kept as a backup " +
+      "(in the browser console: copy(scenarioEditor.backup)). " +
+      (window.TRAFFIC_EXAMPLES && window.TRAFFIC_EXAMPLES.length ? "The editor opens an example." : "The editor starts empty."), 12000), 0);
+  }
   if (!S.nodes.length && !S.rail_lines.length && window.TRAFFIC_EXAMPLES && window.TRAFFIC_EXAMPLES.length) {
     S = normalise(JSON.parse(JSON.stringify(window.TRAFFIC_EXAMPLES[0].scenario)));
   }
@@ -1784,9 +2066,12 @@
   // For tests and the browser console.
   window.scenarioEditor = {
     get scenario() { return S; },
-    set scenario(s) { S = normalise(s); changed(); },
+    set scenario(s) { S = normalise(s); sel = null; draft = null; changed(); },
+    open: (text, name = "test.json") => openText(text, name),
     get problems() { return problems; },
     get ready() { return !!wasm; },
+    // A saved scenario that could not be read at start (text), or null.
+    get backup() { try { return localStorage.getItem(BACKUP_KEY); } catch (e) { return null; } },
     setTool, click: (x, y) => click(V(x, y)), finishDraft, undo, redo, run, fit, runCheck, toScreen: (x, y) => toScreen(V(x, y)),
     lookAt(x, y, scale) { cam.x = x; cam.y = y; if (scale) cam.scale = scale; draw(); },
     select(type, i) { sel = { type, i }; renderSide(); draw(); },
@@ -1794,5 +2079,7 @@
     set: (k, v) => { opt[k] = v; renderSide(); },
     setDrawMode: (v) => setDrawMode(v),
     get draft() { return draft; },
+    // Internals for editor/test/editor.test.js.
+    internals: { LANE_TYPES, CLASSES, normalise, splitRoad, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();

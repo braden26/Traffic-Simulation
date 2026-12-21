@@ -13,8 +13,15 @@
 //!
 //! Status codes: 0 = done, 1 = the scenario has errors (output = problems
 //! JSON), 2 = no run is active.
+//!
+//! A panic in the core stops the module with a trap (wasm has no unwinding).
+//! The panic message is kept: after a trap the page reads it with
+//! `tw_panic_ptr()` / `tw_panic_len()` (empty if there was no panic), so that
+//! the editor can show where the core failed. Make a new instance after a
+//! trap.
 
 use std::cell::RefCell;
+use std::sync::Once;
 
 use traffic_scenario::{load, parse, Problem, Recorder, RunSummary, Severity};
 use traffic_sim::view::ViewBridge;
@@ -29,6 +36,26 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    /// The message of the last panic (kept apart from STATE, which can be
+    /// borrowed when the panic happens).
+    static PANIC: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep panic messages for `tw_panic_ptr` (once per instance).
+fn keep_panics() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.to_string().into_bytes();
+            let _ = PANIC.try_with(|p| {
+                if let Ok(mut p) = p.try_borrow_mut() {
+                    *p = msg;
+                }
+            });
+            default(info);
+        }));
+    });
 }
 
 #[derive(serde::Serialize)]
@@ -50,8 +77,8 @@ fn report(ok: bool, problems: &[Problem]) {
 /// # Safety
 /// `ptr` and `len` must come from one `tw_alloc(len)` call that was not freed.
 unsafe fn take_input(ptr: *mut u8, len: usize) -> String {
-    let v = Vec::from_raw_parts(ptr, len, len);
-    String::from_utf8_lossy(&v).into_owned()
+    let b = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
+    String::from_utf8_lossy(&b).into_owned()
 }
 
 /// Check scenario text; Ok has the loaded run and the warnings.
@@ -60,12 +87,13 @@ pub fn check_text(text: &str) -> Result<traffic_scenario::Loaded, Vec<Problem>> 
     load(&s, Params::default())
 }
 
+/// A buffer of `len` bytes for the input of the next call. (A boxed slice,
+/// so that its allocation has exactly `len` bytes and `take_input` can free
+/// it with the same layout.)
 #[no_mangle]
 pub extern "C" fn tw_alloc(len: usize) -> *mut u8 {
-    let mut v = vec![0u8; len];
-    let p = v.as_mut_ptr();
-    std::mem::forget(v);
-    p
+    keep_panics();
+    Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
 }
 
 /// Free a buffer from `tw_alloc` that was not passed to another call.
@@ -74,7 +102,18 @@ pub extern "C" fn tw_alloc(len: usize) -> *mut u8 {
 /// `ptr` and `len` must come from one `tw_alloc(len)` call that was not freed.
 #[no_mangle]
 pub unsafe extern "C" fn tw_free(ptr: *mut u8, len: usize) {
-    drop(Vec::from_raw_parts(ptr, len, len));
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+}
+
+/// The message of the last panic (UTF-8, `tw_panic_len()` bytes).
+#[no_mangle]
+pub extern "C" fn tw_panic_ptr() -> *const u8 {
+    PANIC.with(|p| p.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn tw_panic_len() -> usize {
+    PANIC.with(|p| p.borrow().len())
 }
 
 #[no_mangle]
@@ -224,6 +263,26 @@ mod tests {
     }
 
     const SAMPLE: &str = include_str!("../../../scenarios/crossroads.json");
+
+    #[test]
+    fn panic_message_is_kept() {
+        unsafe { tw_free(tw_alloc(4), 4) };
+        let r = std::panic::catch_unwind(|| panic!("test fault 42"));
+        assert!(r.is_err());
+        let (p, n) = (tw_panic_ptr(), tw_panic_len());
+        let msg = String::from_utf8(unsafe { std::slice::from_raw_parts(p, n) }.to_vec()).unwrap();
+        assert!(
+            msg.contains("test fault 42") && msg.contains("lib.rs"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn empty_input_is_an_error_not_a_fault() {
+        let (code, o) = call(tw_check, "");
+        assert_eq!(code, 0);
+        assert!(o.contains("not a valid scenario file"), "{o}");
+    }
 
     #[test]
     fn check_reports_errors_as_json() {

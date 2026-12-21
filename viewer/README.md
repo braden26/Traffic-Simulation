@@ -53,6 +53,19 @@ metre, agents use the simple debug shapes so a whole city stays readable.
   trams and trains in car sections; cyclists and e-scooter riders.
 - People: walking adults, children, people with bags, with prams, and in
   wheelchairs.
+- Structures (from lane `elevation`): bridges (deck, parapets, shadow),
+  embankments (earth slopes with hatching), cuttings with retaining walls,
+  tunnel portals, grade labels with an uphill arrow. Agents on a bridge are
+  drawn above the agents below it.
+- Railways at ground level or on bridges: ballast, sleepers, rails; level
+  crossings with crossing panels, gates and flashing lights (down when a
+  train is near), crossbucks, stop lines and RXR markings; station
+  platforms with a tactile edge and a canopy. Subway stations get a stair
+  entrance beside the nearest sidewalk.
+- Buildings (network `buildings`): houses with gable or hip roofs, shops
+  with awnings, apartments, offices, industry, civic buildings, stations,
+  car parks and parking garages, with shadows. Where the recording has no
+  buildings, decorative ones are placed along the sidewalks.
 
 **Markings** selects the region style:
 
@@ -114,6 +127,18 @@ Optional fields (added in schema version 1, old files stay valid):
   speed limit in m/s.
 - `lane.turn` on connectors: `straight`, `left`, `right` or `u_turn`.
   Without it, the viewer uses the connector geometry.
+- `lane.elevation`: height of the lane surface above the local ground at
+  each point, metres (negative = below ground). Without it a lane is at
+  ground level, except a `rail` lane, which is then a subway (old files).
+  Bands: 3 m and more = bridge, 0.5 to 3 m = embankment, -0.5 to -4 m =
+  cutting, below -4 m = tunnel.
+- `agent.z`: agent height, metres. `find_overlaps` and the viewer scan
+  ignore pairs whose `z` differs by `LEVEL_SEPARATION` (2.5 m) or more.
+- `network.buildings`: `{id, kind, footprint, height, roof, name}`. `kind`
+  is `house`, `shop`, `apartment`, `office`, `industrial`, `civic`,
+  `station`, `parking` (or `other`); `roof` is `flat`, `gable` or `hip`.
+- Sign kind `railway_crossing` (crossbuck). Where a recording has none, the
+  viewer adds them at the level crossings it finds.
 
 ## For the simulation core
 

@@ -56,6 +56,8 @@
   .list button.item { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 3px 6px; }
   .list button.item.sel { border-color: var(--accent); }
   #problems { max-height: 220px; overflow-y: auto; }
+  #problems.stale { opacity: .5; }
+  #problems.stale::before { content: "Out of date: checking the new version…"; display: block; color: var(--muted); }
   #problems button { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 3px 6px; white-space: normal; }
   .danger { border-color: #7a3434; }
   .danger:hover { border-color: var(--bad) !important; }

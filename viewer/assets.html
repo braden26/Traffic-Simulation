@@ -30,6 +30,15 @@
   <div class="grid" id="scene"></div>
   <h2>Markings, close up</h2>
   <div class="grid" id="marks"></div>
+  <h2>Bridges, railways, inclines and tunnels</h2>
+  <p class="note">From <code>buildStructures()</code> in <code>assets-scene.js</code>. Lanes carry an <code>elevation</code> (metres above the ground at each point).
+    The viewer draws 3 m and more as a bridge (deck, parapets, shadow), 0.5 to 3 m as an embankment (earth slopes 1.5 to 1), -0.5 to -4 m as a cutting between retaining walls,
+    and lower as a tunnel. The labels show the grade and point uphill. Agents on a bridge are drawn above the agents below it.</p>
+  <div class="grid" id="structs"></div>
+  <h2>Buildings</h2>
+  <p class="note">From the network <code>buildings</code> list. Where a recording has no buildings, the viewer places decorative ones along the sidewalks: houses on quiet streets;
+    shops, apartments, offices and car parks near transit stops; industry near railways.</p>
+  <div class="grid" id="buildings"></div>
   <h2>Signs</h2>
   <p class="note">Faces at true size (MUTCD Table 2B-1, single-lane roads). In the viewer a face is never drawn smaller than 18 pixels, so it can be read when zoomed out.</p>
   <div class="grid" id="signs"></div>
@@ -111,6 +120,54 @@
   }
   panel("scene", "US (MUTCD): double yellow centre line, yellow left edge on the one-way street, stop bars, yield line, BUS ONLY, bike symbols, 3-lamp signals, STOP, YIELD, SPEED LIMIT 25.", 1180, 640, -22, -2, 9.5, scene("us"));
   panel("scene", "International: white centre line, km/h speed limit, Vienna-convention signs.", 1180, 640, -22, -2, 9.5, scene("intl"));
+
+  // Structures scene.
+  const S = window.TrafficAssetScene.buildStructures();
+  const sprep = D.prepare(S.network);
+  function structAgents(t, trainNear) {
+    const out = [
+      { id: 21, kind: "car", x: 1.65, y: -8 + ((t * 9) % 30), heading: Math.PI / 2, length: 4.6, width: 1.85, speed: 9, flags: 0, z: 6 },
+      { id: 22, kind: "truck", x: -1.65, y: 14, heading: -Math.PI / 2, length: 9, width: 2.5, speed: 8, flags: 0, z: 6 },
+      { id: 23, kind: "car", x: -6 + ((t * 8) % 14), y: -1.65, heading: 0, length: 4.4, width: 1.8, speed: 8, flags: 0 },
+      { id: 24, kind: "bus", x: 12, y: 1.65, heading: Math.PI, length: 12, width: 2.55, speed: 7, flags: 0 },
+      { id: 25, kind: "car", x: 91.65, y: -71.5, heading: Math.PI / 2, length: 4.5, width: 1.8, speed: 0, flags: 2 | 1 },
+      { id: 26, kind: "car", x: -110, y: -1.65, heading: 0, length: 4.5, width: 1.8, speed: 10, flags: 0, z: -2.0 },
+    ];
+    if (trainNear) out.push({ id: 27, kind: "train", x: 55, y: -62, heading: 0, length: 60, width: 3.0, speed: 12, flags: 0 });
+    for (let i = 0; i < 4; i++) out.push({ id: 2 ** 40 + 200 + i, kind: "pedestrian", x: -40 + i * 13, y: (i % 2 ? 1 : -1) * 4.55, heading: i % 2 ? Math.PI : 0, length: 0.5, width: 0.5, speed: 1.3, flags: 0 });
+    return out;
+  }
+  const structScene = (region, trainNear) => (ctx, o) => {
+    const opt = Object.assign({}, o, { region, showUnder: true, showGuides: false });
+    const ag = structAgents(o.t, trainNear);
+    const ao = { leftHand: false, t: o.t, now: o.now, decor: o.decor };
+    D.drawNetwork(ctx, S.network, sprep, opt);
+    D.drawSigns(ctx, S.network, opt, sprep);
+    for (const a of ag) if ((a.z || 0) < 0.5) D.drawAgent(ctx, (a.z || 0) < -4 ? Object.assign({}, a, { flags: a.flags | 32 }) : a, ao);
+    D.drawCrossingGates(ctx, sprep, ag, opt);
+    D.drawUpper(ctx, S.network, sprep, opt);
+    for (const a of ag) if ((a.z || 0) >= 0.5) D.drawAgent(ctx, a, ao);
+  };
+  panel("structs", "Overview: overpass on embankments (left of centre), railway with a station and a level crossing, road tunnel (far left), buildings.", 1180, 620, -5, -40, 3.6, structScene("us", true), 20);
+  panel("structs", "Overpass: 6 m deck over road A, parapets, shadow on the road below. A car and a truck on the deck, a car and a bus below.", 580, 420, 0, 0, 14, structScene("us", true), 5);
+  panel("structs", "Ramp on an embankment: slope hatching, grade 5 % (arrow uphill).", 580, 420, 0, -95, 9, structScene("us", true), 5);
+  panel("structs", "Level crossing, train near: gates down, lights flash, crossbucks (R15-1), stop lines 20 ft before the rail, RXR marking.", 580, 420, 90, -62, 11, structScene("us", true), 5);
+  panel("structs", "Level crossing, no train: gates up. International crossbuck (white with red border).", 580, 420, 90, -62, 11, structScene("intl", false), 5);
+  panel("structs", "Road tunnel: cutting with retaining walls (grade 7.5 %), portal at 4 m depth. The tunnel is drawn as an outline.", 580, 420, -112, 0, 9, structScene("us", true), 5);
+  panel("structs", "Station: 200 m platform with a 24 in tactile edge and a canopy, station building. Ballast, sleepers every 0.5 m, rails at 1.435 m gauge.", 580, 420, -60, -68, 9, structScene("us", true), 5);
+
+  // Buildings one by one.
+  const bkinds = [
+    ["house", "gable", 11, 9, 7], ["house", "hip", 12, 10, 7], ["shop", "flat", 12, 15, 5], ["apartment", "flat", 24, 14, 18],
+    ["office", "flat", 26, 20, 40], ["industrial", "flat", 36, 24, 9], ["civic", "flat", 30, 22, 12], ["station", "flat", 36, 10, 8],
+    ["parking", "flat", 28, 22, 12], ["parking", "flat", 26, 22, 0],
+  ];
+  bkinds.forEach(([kind, roof, w, d, h], i) => {
+    const b = D.makeBuilding({ id: 50 + i, kind, roof, height: h, footprint: [[-w / 2, -d / 2], [w / 2, -d / 2], [w / 2, d / 2], [-w / 2, d / 2]], front: [0, -1] });
+    const scale = Math.min(9, 200 / Math.max(w, d));
+    const cap = kind === "parking" ? (h > 0 ? `Parking garage, ${h} m` : "Surface car park, 2.7 x 5.5 m stalls") : `${kind}, ${roof} roof, ${h} m`;
+    panel("buildings", cap, 280, 240, 2, -2, scale, (ctx, o) => D.drawBuildings(ctx, { buildings: [b] }, o), 5);
+  });
 
   // Close-ups.
   const close = (region) => (ctx, o) => D.drawNetwork(ctx, net, prep, Object.assign({}, o, { region, showUnder: true, showGuides: false }));

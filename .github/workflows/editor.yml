@@ -32,7 +32,10 @@ jobs:
                 if (x.tw_start(p, b.length) !== 0) throw new Error(f + " does not load");
                 const end = x.tw_end_time();
                 let t = 0;
-                while (t < end - 1e-9) t = x.tw_advance(30);
+                while (t < end - 1e-9) {
+                  t = x.tw_advance(30);
+                  if (!(t >= 0)) throw new Error(f + ": the run stopped");
+                }
                 x.tw_finish();
                 x.tw_summary();
                 const s = JSON.parse(Buffer.from(new Uint8Array(x.memory.buffer, x.tw_out_ptr(), x.tw_out_len())).toString());
@@ -40,3 +43,5 @@ jobs:
                 if (s.overlap_faults !== 0) throw new Error(f + ": overlap faults");
               }
             });'
+      - name: Editor logic tests (with the WebAssembly core)
+        run: node editor/test/editor.test.js

@@ -48,7 +48,7 @@
 <body>
 <div id="app">
   <div id="stage">
-    <canvas id="view"></canvas>
+    <canvas id="view" role="img" aria-label="Traffic simulation view. Drag to pan, wheel to zoom."></canvas>
     <div id="drop">
       <div style="font-size:16px;color:var(--text)">Traffic debug viewer</div>
       <div>Drop a recording (.jsonl) here, or</div>
@@ -56,21 +56,21 @@
       <div class="muted" style="max-width:420px">Make a test recording with:<br>
         <code>cargo run --example demo_recording -p traffic-view-api &gt; demo.jsonl</code></div>
     </div>
-    <div id="tip"></div>
+    <div id="tip" role="tooltip"></div>
   </div>
   <div id="bar">
-    <button id="playBtn" title="Play / pause (Space)">Play</button>
-    <button id="stepBack" title="Previous frame (,)">◀</button>
-    <button id="stepFwd" title="Next frame (.)">▶</button>
+    <button id="playBtn" title="Play / pause (Space)" aria-label="Play or pause">Play</button>
+    <button id="stepBack" title="Previous frame (,)" aria-label="Previous frame">◀</button>
+    <button id="stepFwd" title="Next frame (.)" aria-label="Next frame">▶</button>
     <span id="time">t = 0.0 s</span>
-    <input id="scrub" type="range" min="0" max="0" step="1" value="0">
-    <select id="rate" title="Playback speed">
+    <input id="scrub" type="range" aria-label="Frame" min="0" max="0" step="1" value="0">
+    <select id="rate" title="Playback speed" aria-label="Playback speed">
       <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
       <option value="1" selected>1×</option><option value="2">2×</option>
       <option value="4">4×</option><option value="8">8×</option><option value="16">16×</option>
     </select>
-    <button id="fitBtn" title="Fit view (F)">Fit</button>
-    <button id="open2">Open…</button>
+    <button id="fitBtn" title="Fit view (F)" aria-label="Fit view">Fit</button>
+    <button id="open2" aria-label="Open recording">Open…</button>
     <input id="file" type="file" accept=".jsonl,.json,.txt" hidden>
   </div>
   <div id="side">
@@ -100,7 +100,7 @@
     <h2>Checks</h2>
     <div id="overlapNow" class="muted">No recording</div>
     <div style="margin-top:6px"><button id="scanBtn">Scan all frames for overlaps</button></div>
-    <div id="scanResult" class="muted" style="margin-top:6px"></div>
+    <div id="scanResult" role="status" class="muted" style="margin-top:6px"></div>
     <div id="overlapList"></div>
 
     <h2>Recording</h2>

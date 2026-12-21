@@ -61,6 +61,7 @@
   let lastTs = null;
   let follow = null;        // agent id to follow
   let hover = null;         // agent under pointer
+  let pin = null;           // { t, idx }: frame chosen by step or scrub (frames can share a time)
   const cam = { x: 0, y: 0, scale: 4 }; // world centre + pixels per metre
   let dpr = 1;
 
@@ -110,6 +111,11 @@
     $("drop").classList.add("hidden");
     cur = rec.frames[0].t;
     follow = null;
+    hover = null;
+    pin = null;
+    lastPanelIdx = -1;
+    $("tip").style.display = "none";
+    playing = false; syncPlay();
     $("scrub").max = rec.frames.length - 1;
     $("scanResult").textContent = "";
     $("overlapList").innerHTML = "";
@@ -192,6 +198,8 @@
         const a = ag[cell[p]], b = ag[cell[q]];
         if (a.kind === "pedestrian" && b.kind === "pedestrian") continue;
         if (((a.flags | 0) ^ (b.flags | 0)) & FLAG.UNDERGROUND) continue;
+        // A bridge and the road below it: different levels (traffic_view_api::LEVEL_SEPARATION).
+        if (Math.abs((a.z || 0) - (b.z || 0)) >= 2.5) continue;
         const key = a.id < b.id ? a.id + ":" + b.id : b.id + ":" + a.id;
         if (seen.has(key)) continue;
         if (overlap(a, b)) { seen.add(key); out.push(a.id < b.id ? [a.id, b.id] : [b.id, a.id]); }
@@ -208,6 +216,7 @@
 
   // ---------------------------------------------------------------- time
   function frameIndexAt(t) {
+    if (pin && pin.t === t) return pin.idx;
     const f = rec.frames;
     let lo = 0, hi = f.length - 1;
     if (t <= f[0].t) return 0;
@@ -568,12 +577,25 @@
         for (const c of rec.network.conflicts) { ctx.beginPath(); ctx.arc(c.position[0], c.position[1], 3 / cam.scale, 0, 7); ctx.fill(); }
       }
       window.TrafficDetailed.drawSignals(ctx, rec.network, frame.signalState, o);
-      if (window.TrafficDetailed.drawSigns) window.TrafficDetailed.drawSigns(ctx, rec.network, o);
+      if (window.TrafficDetailed.drawSigns) window.TrafficDetailed.drawSigns(ctx, rec.network, o, rec.detail);
+      // Levels: agents at ground level, crossing gates, then bridges and
+      // the agents on them.
+      const D = window.TrafficDetailed, prep = rec.detail;
+      const lower = [], upper = [];
+      for (const a of agents) {
+        const z = a.z != null ? a.z : prep.zAt && a.lane != null ? prep.zAt(a.lane, a.s) : 0;
+        if (z >= 0.5) upper.push(a);
+        else lower.push(z < -4 && !((a.flags | 0) & FLAG.UNDERGROUND) ? Object.assign({}, a, { flags: (a.flags | 0) | FLAG.UNDERGROUND }) : a);
+      }
+      drawAgents(lower, bad);
+      if (D.drawCrossingGates) D.drawCrossingGates(ctx, prep, agents, o);
+      if (D.drawUpper) D.drawUpper(ctx, rec.network, prep, o);
+      if (upper.length) drawAgents(upper, bad);
     } else {
       drawNetwork();
       drawSignals(frame);
+      drawAgents(agents, bad);
     }
-    drawAgents(agents, bad);
     drawScreenOverlays(frame, agents);
     updatePanel(idx, frame, ov);
   }
@@ -658,12 +680,14 @@
   // ---------------------------------------------------------------- scan
   function scanAll() {
     if (!rec) return;
+    const r = rec; // stop if another recording is loaded during the scan
     const btn = $("scanBtn");
     btn.disabled = true;
     const hits = [];
     let i = 0;
     const f = rec.frames;
     function chunk() {
+      if (rec !== r) { btn.disabled = false; return; }
       const end = Math.min(f.length, i + 200);
       for (; i < end; i++) { const o = overlapsOf(i); if (o.length) hits.push([i, o]); }
       $("scanResult").textContent = `Scanning… ${Math.round((100 * i) / f.length)}%`;
@@ -676,7 +700,7 @@
       for (const [k, o] of hits.slice(0, 500)) {
         const b = document.createElement("button");
         b.textContent = `t = ${f[k].t.toFixed(2)} s — ${o.map(([a, c]) => a + "↔" + c).slice(0, 3).join(", ")}${o.length > 3 ? " …" : ""}`;
-        b.onclick = () => { playing = false; syncPlay(); cur = f[k].t; draw(); };
+        b.onclick = () => { if (rec === r) { playing = false; syncPlay(); setFrame(k); } };
         $("overlapList").appendChild(b);
       }
     }
@@ -702,8 +726,13 @@
   function step(d) {
     if (!rec) return;
     playing = false; syncPlay();
-    const i = Math.max(0, Math.min(rec.frames.length - 1, frameIndexAt(cur + 1e-9) + d));
-    cur = rec.frames[i].t;
+    const base = pin && pin.t === cur ? pin.idx : frameIndexAt(cur + 1e-9);
+    setFrame(Math.max(0, Math.min(rec.frames.length - 1, base + d)));
+  }
+  // Go to one frame by index. The pin keeps the index when frames share a time.
+  function setFrame(i) {
+    pin = { t: rec.frames[i].t, idx: i };
+    cur = pin.t;
     draw();
   }
 
@@ -717,7 +746,7 @@
   };
   $("stepBack").onclick = () => step(-1);
   $("stepFwd").onclick = () => step(1);
-  $("scrub").oninput = (e) => { if (rec) { cur = rec.frames[+e.target.value].t; draw(); } };
+  $("scrub").oninput = (e) => { if (rec) setFrame(+e.target.value); };
   $("fitBtn").onclick = () => { follow = null; fit(); draw(); };
   $("scanBtn").onclick = scanAll;
   $("colourMode").onchange = () => { buildLegend(); draw(); };
@@ -819,7 +848,10 @@
   canvas.addEventListener("pointerleave", () => { hover = null; $("tip").style.display = "none"; });
 
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
+    const tag = e.target.tagName;
+    // Leave keys to text fields, and Space/Enter to focused buttons and lists.
+    if ((tag === "INPUT" && e.target.type !== "range") || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === " " && tag === "BUTTON") return;
     if (e.key === " ") { e.preventDefault(); $("playBtn").click(); }
     else if (e.key === ",") step(-1);
     else if (e.key === ".") step(1);

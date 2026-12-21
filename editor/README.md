@@ -23,13 +23,13 @@ save, but the editor cannot check or run. Rebuild after a change to the core.
 | Tool | Key | Use |
 |---|---|---|
 | Select | V | Select an object to edit it in the side panel. Drag nodes, bend points, vehicles and walking end points. Drag empty space to pan. Del deletes. |
-| Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. Esc, Enter or double-click finishes. |
+| Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. After each street the tool stops building: drag to move the camera, then click a node (or empty ground) to start the next street. In free form, a drag that starts on a node or road draws a curved street; a drag on empty ground moves the camera. Esc cancels a street. |
 | Vehicle | C | Click a lane to place a vehicle at time 0 (front at the click point). Set its destination in the side panel. |
 | Flow | D | Click the lanes where vehicles enter, then the lanes where they leave. **Add flows between all road ends** makes demand for the whole network in one click. |
 | Walk | P | Click a start and an end point near sidewalks. Points snap to the nearest sidewalk end within 40 m. |
 | Stop | S | Click a lane that buses or trams use. |
-| Line | L | Click the road sides of the route in order; gaps fill with the shortest path. Enter finishes. Stops on the route are added in order. The last stop is the terminus (passengers only get off). |
-| Rail | M | Click the points of a metro line; Enter finishes. Trains run out to the last point and back on a second track. |
+| Line | L | Click the road sides of the route in order; gaps fill with the shortest path. Enter (or Esc) finishes. Stops on the route are added in order; a route that goes round a loop more than once serves its stops on each pass. The last stop is the terminus (passengers only get off, and no passengers wait there). |
+| Rail | M | Click the points of a metro line; Enter (or Esc) finishes. Trains run out to the last point and back on a second track. A double-click on a point adds it once. |
 | Station | T | Click a rail line to add a station. |
 
 F fits the view, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+S saves. The editor
@@ -38,18 +38,30 @@ lanes, junction paths and sidewalks exactly as the core builds them.
 
 ## Check
 
-After each change the core checks the scenario. Problems show in the side
+After each change the core checks the scenario in a background worker, so
+you can keep drawing while a check runs (a check of a 30 x 30 block grid
+takes about 8 s; nearly all of it is the core network build). A check that
+is out of date when it ends is dropped. Problems show in the side
 panel with the field they refer to (for example `flows[2].class`); click one
 to select the object. Errors (red) stop a run; warnings (yellow) do not. The
 checks include unknown references, lanes that do not allow a class, routes
 that do not exist, stops off a line route, pedestrians with no sidewalk
-nearby, placed vehicles that overlap, and roads too short for their
-junctions.
+nearby, placed vehicles that overlap, roads too short for their junctions,
+two nodes at one place, rail lines that turn back on themselves or cross
+(all rail lines are on one level), and flows or trips that start after the
+end of the run. While a new check runs, the old problems show dimmed.
+
+If the core itself fails (a fault in the core, not in the scenario), the
+problem list shows "internal error" with the file and line in the core where
+it stopped. Please report the scenario file with it.
 
 ## Files
 
 **Save** downloads a scenario file (JSON). The format is documented in
-`crates/traffic-scenario/src/format.rs`. Examples are in `scenarios/`;
+`crates/traffic-scenario/src/format.rs`. **Open** fills in the defaults of
+the format and refuses a file whose structure is wrong (for example a road
+without a `forward` list), with the field in the message; the scenario on
+screen stays. Seeds above 2^53 - 1 cannot be kept exactly by the editor. Examples are in `scenarios/`;
 `editor/examples.js` is generated from them:
 
 ```
@@ -66,6 +78,18 @@ cargo run --release -p traffic-scenario --bin scenario -- summary my.json       
 
 In Rust: `traffic_scenario::load(&traffic_scenario::parse(&text)?, Params::default())`.
 
+## Tests
+
+```
+node editor/test/editor.test.js      # editor logic in Node (no browser); uses sim-wasm.js when it is built
+cargo test -p traffic-scenario       # loader, including random scenarios that must never panic
+```
+
+The editor test runs `editor.js` with a small stand-in DOM. It edits
+scenarios the way the tools do (split, sketch, reverse, delete, flows for
+all road ends) and checks the results with the real core. It also checks that
+the editor's lane table (classes and widths) matches the core.
+
 ## Known limits
 
 - Right-hand traffic only (the core default).
@@ -76,3 +100,5 @@ In Rust: `traffic_scenario::load(&traffic_scenario::parse(&text)?, Params::defau
   roads a higher priority; there is no roundabout drawing tool yet.
 - Trucks longer than 8 m sweep outside their lane on tight turns (a core
   limit); the check warns about truck flows.
+- All rail lines are on one level: where two lines (or one line and itself)
+  cross, trains that meet overlap. The check warns about crossings.

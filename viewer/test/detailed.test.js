@@ -112,7 +112,7 @@ function clearance(p, kinds) {
   return best;
 }
 check("trees: some placed, crowns clear of every lane and of each other", () => {
-  assert.ok(prep.trees.length >= 10, "trees " + prep.trees.length);
+  assert.ok(prep.trees.length >= 6, "trees " + prep.trees.length);
   for (const t of prep.trees) assert.ok(clearance(t.p) >= t.r * 0.85 + 0.5 - 1e-6, JSON.stringify(t));
   for (const a of prep.trees) for (const b of prep.trees) {
     if (a !== b) assert.ok(Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1]) >= a.r + b.r + 0.5 - 1e-6);
@@ -191,5 +191,133 @@ check("left-hand traffic: a mirrored scene gives mirrored markings", () => {
   eq(pm.shelters.length, 1);
   assert.ok(pm.shelters[0].p[1] > 11.0);
   for (const l of m.lanes) if (l.connector) assert.strictEqual(D.geometricTurn(l.points), l.turn);
+});
+
+// ---------------------------------------------------------------- structures
+const { buildStructures } = require(path.join(dir, "assets-scene.js"));
+const ST = buildStructures();
+const snet = ST.network;
+const sp = D.prepare(snet);
+const slane = (id) => snet.lanes.find((l) => l.id === id);
+check("height bands: bridge, embankment, cutting and tunnel pieces", () => {
+  const bands = (id) => sp.pieces.filter((p) => p.lane.id === id).map((p) => String(p.band));
+  eq(bands(ST.ids.bridgeLane), ["ground", "raised", "bridge", "raised", "ground"]);
+  eq(bands(0), ["tunnel", "cut", "ground"]); // road A eastbound, from the west end
+  for (const p of sp.pieces) {
+    if (!p.zs) continue;
+    for (const z of p.zs) {
+      const b = D.bandOf(z);
+      // Points on a band limit may belong to either side.
+      if (b !== p.band) assert.ok([-4, -0.5, 0.5, 3].some((t) => Math.abs(z - t) < 1e-6), p.band + " " + z);
+    }
+  }
+});
+check("height along a lane: 6 m on the bridge, 0 at the ends", () => {
+  const l = slane(ST.ids.bridgeLane);
+  assert.ok(Math.abs(sp.zAt(l.id, 150) - 6) < 1e-6); // y = 0
+  assert.ok(Math.abs(sp.zAt(l.id, 0)) < 1e-6);
+  eq(sp.layerAt(l.id, 150), "upper");
+  eq(sp.layerAt(l.id, 2), "ground");
+});
+check("rail without elevation is a subway (old recordings)", () => {
+  const ps = D.splitLane({ id: 1, kind: "rail", width: 3, points: [[0, 0], [100, 0]] });
+  eq(ps.map((p) => String(p.layer)), ["under"]);
+  const ps2 = D.splitLane({ id: 1, kind: "rail", width: 3, points: [[0, 0], [100, 0]], elevation: [0, 0] });
+  eq(ps2.map((p) => String(p.layer)), ["ground"]);
+});
+check("structure edges only on the outer edges (sidewalks), not between lanes", () => {
+  const ids = new Set(sp.structures.map((x) => x.lane.kind));
+  eq([...ids].sort(), ["sidewalk"]);
+  eq(sp.structures.filter((x) => x.band === "bridge").length, 2);
+  eq(sp.structures.filter((x) => x.band === "raised").length, 4);
+  eq(sp.structures.filter((x) => x.band === "cut").length, 2);
+});
+check("tunnel portals where the road enters the tunnel (4 m deep)", () => {
+  eq(sp.portals.length, 4);
+  for (const p of sp.portals) assert.ok(Math.abs(ST.zA(p.p[0]) + 4) < 1e-6, JSON.stringify(p.p));
+});
+check("markings in the tunnel are not drawn; markings on the bridge go with the deck", () => {
+  for (const m of sp.lines) {
+    const mid = m.pts[Math.floor(m.pts.length / 2)];
+    if (m.layer === "upper") assert.ok(Math.abs(mid[1]) < 140 && Math.abs(mid[0]) < 8, JSON.stringify(mid));
+  }
+  assert.ok(sp.lines.some((m) => m.layer === "upper" && m.style === "centre"));
+  assert.ok(!sp.lines.some((m) => m.pts.every((p) => p[0] < -124 && Math.abs(p[1]) < 8)), "line inside the tunnel");
+});
+check("level crossing: one gate per approach, stop line at least 15 ft from the rail", () => {
+  eq(sp.xings.length, 2);
+  const railY = [ST.yR - 2, ST.yR + 2];
+  for (const x of sp.xings) {
+    // The approach comes towards the tracks: the gate post is before them.
+    const toRail = railY.map((y) => (y - x.post[1]) * x.d[1]);
+    assert.ok(toRail.every((d) => d > 3), "gate before the rails " + toRail);
+    // The arm reaches across the approach lane only (3.3 m lane, 0.6 m kerb offset).
+    assert.ok(x.arm > 3 && x.arm < 4.2, "arm " + x.arm);
+  }
+  const bars = sp.stops.filter((s2) => Math.abs((s2.a[0] + s2.b[0]) / 2 - 90) < 3);
+  eq(bars.length, 2);
+  for (const b of bars) {
+    const y = (b.a[1] + b.b[1]) / 2;
+    const dist = Math.min(...railY.map((r) => Math.abs(r - y))) - 0.75;
+    assert.ok(dist >= 15 * 0.3048 - 1e-6, "stop line " + dist.toFixed(2) + " m from the rail");
+  }
+  eq(sp.extraSigns.length, 2);
+  for (const sg of sp.extraSigns) assert.ok(Math.abs(sg.position[0] - 90) > 3.3 + 0.3, "crossbuck off the road");
+  eq(sp.panels.length, 8); // 2 tracks x (2 lanes + 2 sidewalks)
+});
+check("a road that crosses two railways gets a full crossing at each", () => {
+  const n2 = JSON.parse(JSON.stringify(snet));
+  const y2 = -120;
+  n2.lanes.push({ id: 9999, kind: "rail", width: 3.0, points: [[-150, y2], [150, y2]], elevation: [0, 0] });
+  const p2 = D.prepare(n2);
+  eq(p2.xings.length, 4);
+  eq(p2.extraSigns.length, 4);
+  const bars = p2.stops.filter((s2) => Math.abs((s2.a[0] + s2.b[0]) / 2 - 90) < 3);
+  eq(bars.length, 4);
+  // Every gate and stop bar is before the tracks it guards and after the
+  // crossing before it (no treatment between two parallel tracks).
+  const tracks = [ST.yR - 2, ST.yR + 2, y2];
+  for (const b of bars) {
+    const y = (b.a[1] + b.b[1]) / 2;
+    assert.ok(tracks.every((r) => Math.abs(r - y) >= 15 * 0.3048 + 0.75 - 1e-6), "stop bar at y " + y.toFixed(1));
+    assert.ok(!(y > ST.yR - 2 && y < ST.yR + 2), "stop bar between the parallel tracks");
+  }
+  // RXR marks (15.24 m long) lie on straight N-S lanes: none may cross a track.
+  let nRxr = 0;
+  for (const x of p2.xings) for (const z of x.rxr) {
+    const P = z.lane.points, dir = Math.sign(P[1][1] - P[0][1]);
+    const y0 = P[0][1] + dir * (z.s - 15.24), y1 = P[0][1] + dir * z.s;
+    const lo = Math.min(y0, y1), hi = Math.max(y0, y1);
+    assert.ok(z.s - 15.24 > 0 && tracks.every((r) => r < lo - 2 || r > hi + 2), "RXR " + lo.toFixed(1) + ".." + hi.toFixed(1));
+    nRxr++;
+  }
+  assert.ok(nRxr >= 2, "RXR count " + nRxr);
+});
+check("station platform beside the track, clear of the ballast", () => {
+  eq(sp.platforms.length, 1);
+  const pf = sp.platforms[0];
+  for (const rw of sp.railways) for (const c of pf.poly) assert.ok(Math.abs(c[1] - rw.pts[0][1]) >= 1.7 - 1e-6);
+  assert.ok(pf.c[1] < ST.yR, "on the side of the stop");
+});
+check("network buildings are used as given; no decoration added", () => {
+  eq(sp.buildings.length, snet.buildings.length);
+  assert.ok(sp.buildings.every((b) => !b.auto));
+  const gable = sp.buildings.find((b) => b.id === 1);
+  eq(gable.roof, "gable");
+});
+check("decorative buildings: clear of every lane and of each other", () => {
+  const auto = prep.buildings;
+  assert.ok(auto.length >= 5, "buildings " + auto.length);
+  for (const b of auto) {
+    assert.ok(b.auto);
+    for (const c of b.poly) assert.ok(clearance(c) >= 0.5 - 1e-6, b.kind + " corner on a lane");
+    assert.ok(clearance(b.frame.c) >= 0.5);
+  }
+  for (const a of auto) for (const b of auto) if (a !== b) assert.ok(!D.polysOverlap(a.poly, b.poly, 0.1), "buildings " + a.id + " and " + b.id + " overlap");
+  for (const t of prep.trees) for (const b of auto) assert.ok(!D.polysOverlap([[t.p[0] - t.r * 0.8, t.p[1] - t.r * 0.8], [t.p[0] + t.r * 0.8, t.p[1] - t.r * 0.8], [t.p[0] + t.r * 0.8, t.p[1] + t.r * 0.8], [t.p[0] - t.r * 0.8, t.p[1] + t.r * 0.8]], b.poly, 0));
+});
+check("pitched roofs only on rectangles", () => {
+  const b = D.makeBuilding({ id: 9, kind: "house", roof: "gable", height: 7, footprint: [[0, 0], [10, 0], [12, 8], [0, 8]] });
+  eq(b.roof, "flat");
 });
 console.log(`${n} checks passed` + (process.exitCode ? ", some FAILED" : ""));

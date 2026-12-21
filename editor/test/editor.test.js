@@ -1,0 +1,482 @@
+// Checks of the scenario editor logic (editor.js) without a browser: the
+// page runs in a Node vm with a small stand-in DOM. With editor/sim-wasm.js
+// (made by editor/build.sh) the edited scenarios are also checked by the
+// real core; without it those checks are skipped.
+// Run: node editor/test/editor.test.js  (no dependencies)
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const dir = path.join(__dirname, "..");
+const root = path.join(dir, "..");
+
+// ------------------------------------------------------------ stand-in DOM
+function classList() {
+  const s = new Set();
+  return {
+    add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c),
+    toggle: (c, on) => { if (on === undefined) on = !s.has(c); if (on) s.add(c); else s.delete(c); return on; },
+  };
+}
+function element(tag) {
+  const listeners = {};
+  const e = {
+    tagName: tag.toUpperCase(), children: [], style: {}, attrs: {}, classList: classList(), listeners,
+    textContent: "", value: "", checked: false, disabled: false, files: [],
+    clientWidth: 800, clientHeight: 600, width: 0, height: 0,
+    _html: "",
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = v; this.children = []; },
+    append(...kids) { this.children.push(...kids); },
+    appendChild(k) { this.children.push(k); return k; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    setAttribute(k, v) { this.attrs[k] = v; if (k === "value") this.value = v; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    getContext: () => ctx2d,
+    setPointerCapture() {}, click() {}, remove() {}, blur() {},
+  };
+  return e;
+}
+// A 2D context that accepts every call.
+const ctx2d = new Proxy({}, {
+  get: (t, k) => (k in t ? t[k] : k === "measureText" ? () => ({ width: 10 }) : () => {}),
+  set: (t, k, v) => { t[k] = v; return true; },
+});
+const byId = new Map();
+const document = {
+  getElementById(id) { if (!byId.has(id)) byId.set(id, element(id === "canvas" ? "canvas" : "div")); return byId.get(id); },
+  createElement: element,
+  body: element("body"),
+  addEventListener() {},
+};
+const winListeners = {};
+const store = new Map();
+const toasts = [];
+const window = {
+  devicePixelRatio: 1,
+  addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+  dispatchEvent() {},
+  TRAFFIC_WASM_MISSING: true,
+};
+const sandbox = {
+  window, document, console, Math, Number, Map, Set, Object, Array, String, JSON, Promise, Error, isFinite,
+  localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
+  navigator: {},
+  performance: { now: () => Date.now() },
+  // Timers: only zero-delay calls run (the start-up message); the debounced
+  // check and the toast timers are not needed here.
+  setTimeout: (fn, ms) => { if (!ms) fn(); return 0; },
+  clearTimeout() {},
+  atob: (b) => Buffer.from(b, "base64").toString("binary"),
+  WebAssembly,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(dir, "examples.js"), "utf8"), sandbox);
+function start(saved) {
+  // A fresh page: a new run of editor.js, with this saved scenario (or none).
+  store.clear();
+  if (saved !== undefined) store.set("traffic-scenario-editor-v1", saved);
+  byId.clear();
+  for (const k of Object.keys(winListeners)) delete winListeners[k];
+  const toastEl = document.getElementById("toast");
+  Object.defineProperty(toastEl, "textContent", { set(v) { toasts.push(v); }, get() { return toasts[toasts.length - 1] || ""; }, configurable: true });
+  vm.runInContext(fs.readFileSync(path.join(dir, "editor.js"), "utf8"), sandbox);
+  return window.scenarioEditor;
+}
+const key = (k) => { for (const f of winListeners.keydown || []) f({ key: k, target: { tagName: "BODY" }, preventDefault() {}, stopImmediatePropagation() {} }); };
+function pointer(E, type, x, y) {
+  const s = E.toScreen(x, y);
+  for (const f of document.getElementById("canvas").listeners[type] || []) f({ pointerId: 1, clientX: s.x, clientY: s.y, button: 0, pointerType: "mouse", type });
+}
+function drag(E, pts) {
+  pointer(E, "pointerdown", pts[0][0], pts[0][1]);
+  for (const p of pts.slice(1)) pointer(E, "pointermove", p[0], p[1]);
+  const l = pts[pts.length - 1];
+  pointer(E, "pointerup", l[0], l[1]);
+}
+const example = (file) => JSON.parse(JSON.stringify(window.TRAFFIC_EXAMPLES.find((x) => x.file === file).scenario));
+
+// ------------------------------------------------------------ the real core (optional)
+let core = null;
+const wasmJs = path.join(dir, "sim-wasm.js");
+if (fs.existsSync(wasmJs)) {
+  const b64 = fs.readFileSync(wasmJs, "utf8").match(/"([A-Za-z0-9+/=]+)"/)[1];
+  const mod = new WebAssembly.Module(Buffer.from(b64, "base64"));
+  let x = new WebAssembly.Instance(mod, {}).exports;
+  const text = (p, n) => Buffer.from(new Uint8Array(x.memory.buffer, p, n)).toString();
+  const call = (fn, input) => {
+    const b = Buffer.from(input);
+    const p = x.tw_alloc(b.length);
+    new Uint8Array(x.memory.buffer, p, b.length).set(b);
+    try {
+      const code = x[fn](p, b.length);
+      return { code, out: text(x.tw_out_ptr(), x.tw_out_len()) };
+    } catch (e) {
+      // A trap: the core panicked. Report its message; use a new instance next time.
+      const msg = text(x.tw_panic_ptr(), x.tw_panic_len()) || e.message;
+      x = new WebAssembly.Instance(mod, {}).exports;
+      throw new Error("the core panicked: " + msg);
+    }
+  };
+  core = {
+    check: (s) => JSON.parse(call("tw_check", JSON.stringify(s)).out),
+    network: (s) => { const r = call("tw_network", JSON.stringify(s)); return r.code === 0 ? JSON.parse(r.out) : null; },
+  };
+} else {
+  console.log("note: editor/sim-wasm.js is missing (run editor/build.sh); checks with the core are skipped");
+}
+const errorsOf = (s) => core.check(s).problems.filter((p) => p.severity === "error");
+function coreClean(s, what) {
+  if (!core) return;
+  const e = errorsOf(s);
+  assert.strictEqual(e.length, 0, `${what}: the core finds errors: ${JSON.stringify(e)}`);
+}
+
+// ------------------------------------------------------------ harness
+// Objects from the page come from another vm realm: compare them as JSON.
+const eq = (a, b, msg) => assert.strictEqual(JSON.stringify(a), JSON.stringify(b), msg);
+let n = 0;
+function check(name, fn) {
+  try { fn(); n++; console.log("ok   " + name); } catch (e) { console.log("FAIL " + name + "\n     " + (e.stack || e.message).split("\n").slice(0, 3).join("\n     ")); process.exitCode = 1; }
+}
+const twoRoads = () => ({
+  nodes: [{ id: "a", x: 0, y: 0 }, { id: "b", x: 200, y: 0 }, { id: "c", x: 0, y: 100 }, { id: "d", x: 200, y: 100 }],
+  roads: [
+    { id: "r1", from: "a", to: "b", forward: [{ type: "road" }], backward: [{ type: "road" }], sidewalk: 2 },
+    { id: "r2", from: "c", to: "d", forward: [{ type: "road" }], backward: [{ type: "road" }], sidewalk: 2 },
+  ],
+});
+
+// ------------------------------------------------------------ tests
+check("the page starts with the first example and draws without errors", () => {
+  const E = start();
+  assert.ok(E.scenario.nodes.length > 0);
+});
+
+check("open: a file without warm_up or name keeps the format defaults (0 and empty)", () => {
+  const E = start();
+  E.open(JSON.stringify({ nodes: [{ id: "a", x: 0, y: 0 }] }));
+  assert.strictEqual(E.scenario.warm_up, 0);
+  assert.strictEqual(E.scenario.name, "");
+  assert.strictEqual(E.scenario.duration, 300);
+});
+
+check("open: nested lists get their defaults (line stops, rail stations, backward lanes)", () => {
+  const E = start();
+  E.open(JSON.stringify({
+    ...twoRoads(),
+    roads: [{ id: "r1", from: "a", to: "b", forward: [{}] }],
+    lines: [{ class: "bus", route: [{ road: "r1" }], headway: 60 }],
+    rail_lines: [{ points: [[0, -50], [600, -50]] }],
+  }));
+  eq(E.scenario.lines[0].stops, []);
+  eq(E.scenario.rail_lines[0].stations, []);
+  eq(E.scenario.roads[0].backward, []);
+  E.select("line", 0); E.select("rail", 0); E.select("road", 0); // panels render
+  E.setTool("select");
+});
+
+check("open: the class alias e_scooter becomes escooter", () => {
+  const E = start();
+  E.open(JSON.stringify({ ...twoRoads(), vehicles: [{ class: "e_scooter", at: { road: "r1" }, lane: 0, pos: 0.5 }] }));
+  assert.strictEqual(E.scenario.vehicles[0].class, "escooter");
+});
+
+check("open: a file with a wrong structure is refused with the field name, and the old scenario stays", () => {
+  const E = start();
+  const before = JSON.stringify(E.scenario);
+  toasts.length = 0;
+  E.open(JSON.stringify({ nodes: [{ id: "a", x: 0, y: 0 }], roads: [{ id: "r", from: "a", to: "a", forward: 3 }] }), "bad.json");
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+  assert.ok(toasts.some((t) => t.includes("roads[0].forward")), toasts.join(" | "));
+  E.open("[1, 2]", "list.json");
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+  E.open(JSON.stringify({ nodes: [{ id: "a", x: "0", y: 0 }] }), "text.json");
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
+check("start: a saved scenario that cannot be read is kept as a backup, and the page works", () => {
+  toasts.length = 0;
+  const bad = JSON.stringify({ roads: [{ id: "r", from: "a", to: "b" }], nodes: 5 });
+  const E = start(bad);
+  assert.ok(E.scenario.nodes.length > 0, "the first example opens");
+  assert.ok(toasts.some((t) => t.includes("could not be read") && t.includes("backup") && t.includes("example")), toasts.join(" | "));
+  // The example now is the saved scenario, but the old text is not lost.
+  assert.strictEqual(E.backup, bad);
+});
+
+check("open: a seed above 2^53 - 1 gives a message", () => {
+  const E = start();
+  toasts.length = 0;
+  E.open('{"seed": 18446744073709551615, "nodes": []}', "big.json");
+  assert.ok(toasts.some((t) => t.includes("seed")), toasts.join(" | "));
+});
+
+check("split: the selection stays on the same road when a road before it is split (review E2)", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.select("road", 1);
+  const I = E.internals;
+  I.edit(() => I.splitRoad(0, { x: 100, y: 0 }));
+  assert.strictEqual(E.scenario.roads.length, 3);
+  assert.strictEqual(E.scenario.roads[E.selection.i].id, "r2");
+});
+
+check("split: a point near a road end gives that end node and no new node", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  const I = E.internals;
+  let node;
+  I.edit(() => { node = I.splitRoad(0, { x: 3, y: 0 }); });
+  assert.strictEqual(node.id, "a");
+  assert.strictEqual(E.scenario.nodes.length, 4);
+  assert.strictEqual(E.scenario.roads.length, 2);
+});
+
+check("split: references move to the right half, and a vehicle with no destination keeps its old one", () => {
+  const E = start();
+  const s = example("small-town.json");
+  E.scenario = s;
+  const I = E.internals;
+  const i = E.scenario.roads.findIndex((r) => r.id === "main2");
+  const v = E.scenario.vehicles.find((x) => x.at.road === "main2" && !x.to);
+  assert.ok(v, "the example has a vehicle on main2 with no destination");
+  I.edit(() => I.splitRoad(i, { x: 225, y: 0 }));
+  const S = E.scenario;
+  const v2 = S.vehicles[S.vehicles.indexOf(v)];
+  assert.ok(v2.to, "the vehicle gets the end of the old road as its destination");
+  assert.strictEqual(v2.to.dir, "backward");
+  // main2 backward runs j20 -> j10: its end is the first half (main2) now.
+  assert.strictEqual(v2.to.road, "main2");
+  coreClean(S, "small-town after a split");
+});
+
+for (const [name, ys] of [["down", [100, 80, 50, 20, 0]], ["up", [0, 20, 50, 80, 100]]]) {
+  check(`free-form sketch between two roads joins both (${name}; review E1)`, () => {
+    const E = start();
+    E.scenario = twoRoads();
+    E.setTool("road");
+    E.setDrawMode("free");
+    E.lookAt(100, 50, 3);
+    drag(E, ys.map((y) => [60, y]));
+    const S = E.scenario;
+    assert.strictEqual(S.roads.length, 5, JSON.stringify(S.roads.map((r) => r.id)));
+    const made = S.roads[E.selection.i];
+    const at = (id) => S.nodes.find((x) => x.id === id);
+    const a = at(made.from), b = at(made.to);
+    assert.ok(Math.abs(a.y - ys[0]) < 0.5 && Math.abs(b.y - ys[ys.length - 1]) < 0.5, JSON.stringify([a, b]));
+    // Each old road is split once, and its two halves meet at the new node.
+    for (const node of [a, b]) {
+      const halves = S.roads.filter((r) => r !== made && (r.from === node.id || r.to === node.id));
+      assert.strictEqual(halves.length, 2, JSON.stringify(S.roads.map((r) => [r.id, r.from, r.to])));
+    }
+    E.setDrawMode("grid");
+    coreClean(S, "sketch between two roads");
+  });
+}
+
+check("free-form sketch from one road to another point on the same road", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.setTool("road");
+  E.setDrawMode("free");
+  E.lookAt(100, 50, 3);
+  drag(E, [[40, 0], [60, 30], [100, 40], [140, 30], [160, 0]]);
+  const S = E.scenario;
+  assert.strictEqual(S.roads.length, 5, JSON.stringify(S.roads.map((r) => [r.id, r.from, r.to])));
+  const made = S.roads[E.selection.i];
+  const at = (id) => S.nodes.find((x) => x.id === id);
+  const a = at(made.from), b = at(made.to);
+  assert.ok(Math.abs(a.y) < 0.5 && Math.abs(b.y) < 0.5 && Math.abs(a.x - 40) < 2 && Math.abs(b.x - 160) < 2, JSON.stringify([a, b]));
+  // The old road r1 is now three roads in a chain a -> n -> m -> b.
+  const chain = S.roads.filter((r) => r !== made && [r.from, r.to].some((x) => x === a.id || x === b.id));
+  assert.strictEqual(chain.length, 3, JSON.stringify(chain.map((r) => [r.id, r.from, r.to])));
+  E.setDrawMode("grid");
+});
+
+check("road tool: Esc cancels a street, with the node or the split of its first click", () => {
+  for (const mode of ["free", "grid"]) {
+    const E = start();
+    E.scenario = twoRoads();
+    const before = JSON.stringify(E.scenario);
+    E.setTool("road");
+    E.setDrawMode(mode);
+    E.lookAt(100, 50, 3);
+    // First click on empty ground: a new node.
+    E.click(300, 300);
+    if (mode === "free") E.click(320, 330);
+    assert.ok(E.draft);
+    key("Escape");
+    assert.strictEqual(E.draft, null);
+    assert.strictEqual(JSON.stringify(E.scenario), before, mode + ": a lone node stays");
+    // First click on a road: a split.
+    E.click(100, 0);
+    assert.strictEqual(E.scenario.roads.length, 3);
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), before, mode + ": the split stays");
+    // First click on a node: nothing to take back.
+    E.click(0, 0);
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), before, mode);
+  }
+  window.scenarioEditor.setDrawMode("grid");
+});
+
+check("road tool: a street that ends on its own start node gives a message", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.setTool("road");
+  E.setDrawMode("free");
+  E.lookAt(100, 50, 3);
+  E.click(0, 0); // node a, the start of r1
+  E.click(-10, 40); // curve points, so that the street is long enough
+  E.click(20, 40);
+  toasts.length = 0;
+  E.click(4, 0.5); // on r1, 4 m from its end: that is node a
+  assert.ok(toasts.some((t) => t.includes("different point")), toasts.join(" | "));
+  assert.strictEqual(E.scenario.roads.length, 2);
+  E.setDrawMode("grid");
+});
+
+check("rail tool: a double-click does not make a repeated point (review E5)", () => {
+  const E = start();
+  E.scenario = { nodes: [], roads: [] };
+  E.setTool("rail");
+  E.click(0, -50);
+  E.click(300, -50);
+  E.click(600, -50);
+  E.click(600, -50); // the two clicks of a double-click
+  E.finishDraft();
+  eq(E.scenario.rail_lines[0].points, [[0, -50], [300, -50], [600, -50]]);
+});
+
+check("offsets drop repeated points (no spike in the drawing)", () => {
+  const E = start();
+  const o = E.internals.offsetPts([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 0 }], 2);
+  assert.strictEqual(o.length, 2);
+  assert.ok(o.every((p) => Math.abs(p.y - 2) < 1e-9), JSON.stringify(o));
+});
+
+check("stops on a loop route are listed for each pass, in order (review E6)", () => {
+  const E = start();
+  // A square loop a-b-c-d-a of two-way roads, with a short road out of
+  // each corner; the route goes round twice.
+  const sq = {
+    nodes: [{ id: "a", x: 0, y: 0 }, { id: "b", x: 200, y: 0 }, { id: "c", x: 200, y: 200 }, { id: "d", x: 0, y: 200 },
+      { id: "a2", x: -60, y: -60 }, { id: "b2", x: 260, y: -60 }, { id: "c2", x: 260, y: 260 }, { id: "d2", x: -60, y: 260 }],
+    roads: [["ab", "a", "b"], ["bc", "b", "c"], ["cd", "c", "d"], ["da", "d", "a"], ["a2", "a2", "a"], ["b2", "b2", "b"], ["c2", "c2", "c"], ["d2", "d2", "d"]]
+      .map(([id, from, to]) => ({ id, from, to, forward: [{ type: "road" }], backward: [{ type: "road" }] })),
+    stops: [{ id: "s1", at: { road: "ab" }, lane: 0, pos: 0.5 }, { id: "s2", at: { road: "cd" }, lane: 0, pos: 0.5 }],
+  };
+  E.scenario = sq;
+  const ref = (road) => ({ road, dir: "forward" });
+  const route = ["ab", "bc", "cd", "da", "ab", "bc", "cd"].map(ref);
+  eq(E.internals.stopsOnRoute(route, "bus"), ["s1", "s2", "s1", "s2"]);
+  if (core) {
+    const s = { ...E.scenario, lines: [{ class: "bus", route, stops: ["s1", "s2", "s1", "s2"], headway: 60 }] };
+    const ps = core.check(s).problems;
+    assert.ok(!ps.some((p) => p.message.includes("not in route order")), JSON.stringify(ps));
+  }
+});
+
+check("route search: shortest chain, class lanes respected, none when cut off", () => {
+  const E = start();
+  E.scenario = example("crossroads.json");
+  const I = E.internals;
+  const r = I.routeBetween({ road: "west", dir: "forward" }, { road: "east", dir: "forward" }, "car");
+  eq(r.map((x) => x.road), ["west", "east"]);
+  assert.strictEqual(I.routeBetween({ road: "west", dir: "forward" }, { road: "west", dir: "backward" }, "car"), null);
+});
+
+check("flows between all road ends: fast on a 12 x 12 grid, and the core accepts them", () => {
+  const E = start();
+  const g = { nodes: [], roads: [] };
+  const N = 12, step = 100;
+  const id = (i, j) => `n${i}_${j}`;
+  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) g.nodes.push({ id: id(i, j), x: i * step, y: j * step, control: "all_way_stop" });
+  // Boundary stubs so that the grid has entries and exits.
+  for (let k = 0; k < N; k++) for (const [x, y, to] of [[-100, k * step, id(0, k)], [N * step, k * step, id(N - 1, k)], [k * step, -100, id(k, 0)], [k * step, N * step, id(k, N - 1)]]) {
+    const b = `b${g.nodes.length}`;
+    g.nodes.push({ id: b, x, y });
+    g.roads.push({ id: `s${g.roads.length}`, from: b, to, forward: [{}], backward: [{}] });
+  }
+  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+    if (i + 1 < N) g.roads.push({ id: `h${i}_${j}`, from: id(i, j), to: id(i + 1, j), forward: [{}], backward: [{}] });
+    if (j + 1 < N) g.roads.push({ id: `v${i}_${j}`, from: id(i, j), to: id(i, j + 1), forward: [{}], backward: [{}] });
+  }
+  E.scenario = g;
+  const t0 = Date.now();
+  E.internals.autoDemand("car", 300);
+  const ms = Date.now() - t0;
+  const entries = 4 * N;
+  assert.strictEqual(E.scenario.flows.length, entries * (entries - 1));
+  assert.ok(ms < 3000, `took ${ms} ms`);
+});
+
+check("reverse a two-way road: references flip with the lanes, and the core accepts the result", () => {
+  const E = start();
+  E.scenario = example("crossroads.json");
+  const S = E.scenario;
+  const before = JSON.stringify(S.flows.filter((f) => f.from.road === "west" || f.to.road === "west"));
+  E.internals.edit(() => E.internals.reverseRoad(S.roads.find((r) => r.id === "west")));
+  const flipped = E.scenario.flows.filter((f) => f.from.road === "west" || f.to.road === "west");
+  assert.notStrictEqual(JSON.stringify(flipped), before);
+  coreClean(E.scenario, "crossroads after reversing a road");
+  E.undo();
+  assert.strictEqual(JSON.stringify(E.scenario.flows.filter((f) => f.from.road === "west" || f.to.road === "west")), before);
+});
+
+check("delete a node: its roads and everything on them go, and the rest still loads", () => {
+  const E = start();
+  E.scenario = example("small-town.json");
+  const i = E.scenario.nodes.findIndex((x) => x.id === "b_mw");
+  E.select("node", i);
+  key("Delete");
+  const S = E.scenario;
+  assert.ok(!S.nodes.some((x) => x.id === "b_mw"));
+  assert.ok(!S.roads.some((r) => r.from === "b_mw" || r.to === "b_mw"));
+  // Walking flows are not tied to roads: one whose sidewalk is gone is
+  // reported by the check (and stays, so that the person can move it).
+  if (core) {
+    const e = errorsOf(S).filter((p) => !(p.path.startsWith("pedestrian_") && p.message.includes("no sidewalk")));
+    assert.strictEqual(e.length, 0, JSON.stringify(e));
+  }
+});
+
+check("lane types: the editor's class table matches the core", () => {
+  if (!core) return;
+  const E = start();
+  const { LANE_TYPES, CLASSES } = E.internals;
+  for (const [type, t] of Object.entries(LANE_TYPES)) {
+    for (const cls of CLASSES) {
+      const s = { nodes: [{ id: "a", x: 0, y: 0 }, { id: "b", x: 200, y: 0 }], roads: [{ id: "r", from: "a", to: "b", forward: [{ type }] }],
+        vehicles: [{ class: cls, at: { road: "r" }, lane: 0, pos: 0.5 }] };
+      const coreSays = !errorsOf(s).some((p) => p.path === "vehicles[0].lane");
+      assert.strictEqual(t.classes.includes(cls), coreSays, `${cls} on a ${type} lane`);
+    }
+  }
+});
+
+check("lane types: the editor's default widths match the core", () => {
+  if (!core) return;
+  const E = start();
+  for (const [type, t] of Object.entries(E.internals.LANE_TYPES)) {
+    const net = core.network({ nodes: [{ id: "a", x: 0, y: 0 }, { id: "b", x: 200, y: 0 }], roads: [{ id: "r", from: "a", to: "b", forward: [{ type }] }] });
+    const lane = net.lanes.find((l) => !l.connector && l.kind !== "sidewalk");
+    assert.ok(Math.abs(lane.width - t.w) < 1e-6, `${type}: core ${lane.width}, editor ${t.w}`);
+  }
+});
+
+check("the examples load clean in the core (as the editor opens them)", () => {
+  if (!core) return;
+  for (const ex of window.TRAFFIC_EXAMPLES) {
+    const E = start();
+    E.open(JSON.stringify(ex.scenario), ex.file);
+    coreClean(E.scenario, ex.file);
+  }
+});
+
+console.log(`${n} checks passed${process.exitCode ? ", some FAILED" : ""}`);
