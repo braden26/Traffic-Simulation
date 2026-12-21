@@ -1533,8 +1533,9 @@
     const network = $("optBuilt").checked;
     const req = { text: snapshot(), network };
     req.key = (network ? "n" : "c") + req.text;
-    // Same scenario as the last finished check: nothing to do.
-    if (req.key === chk.lastKey && !chk.busy) return Promise.resolve();
+    // Same scenario as the last finished check: no new check, but draw, because
+    // the result can be shown again (built lanes turned off and on).
+    if (req.key === chk.lastKey && !chk.busy) { draw(); return Promise.resolve(); }
     const done = new Promise((res) => chk.resolvers.push(res));
     // The check that runs now is for this scenario: wait for it.
     if (chk.busy && req.key === chk.current.key) { chk.waiting = null; return done; }

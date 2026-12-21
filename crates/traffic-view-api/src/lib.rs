@@ -539,45 +539,56 @@ fn invalid(msg: String) -> io::Error {
 }
 
 fn check_network(n: &NetworkView) -> io::Result<()> {
+    // Every number in the network: JSON has no NaN or infinity (serde_json
+    // writes null, which cannot be read back).
+    fn pt(p: &Point) -> bool {
+        p[0].is_finite() && p[1].is_finite()
+    }
+    fn opt(v: Option<f64>) -> bool {
+        v.is_none_or(f64::is_finite)
+    }
+    let bad = |what: &str, id: u32| Err(invalid(format!("{what} {id} has a non-finite number")));
     for l in &n.lanes {
-        let finite = l
-            .points
-            .iter()
-            .all(|p| p[0].is_finite() && p[1].is_finite())
+        if !(l.points.iter().all(pt)
             && l.elevation.iter().flatten().all(|z| z.is_finite())
             && l.width.is_finite()
-            && l.speed_limit.is_none_or(f64::is_finite);
-        if !finite {
-            return Err(invalid(format!("lane {} has a non-finite number", l.id)));
+            && opt(l.speed_limit))
+        {
+            return bad("lane", l.id);
         }
     }
-    let zs = n
-        .signs
-        .iter()
-        .map(|x| x.z)
-        .chain(n.stops.iter().map(|x| x.z))
-        .chain(n.signals.iter().map(|x| x.z));
-    if !zs.flatten().all(f64::is_finite)
-        || !n
-            .plan_crossings
-            .iter()
-            .all(|p| p[0].is_finite() && p[1].is_finite())
-    {
-        return Err(invalid(
-            "a sign, stop, signal or plan crossing has a non-finite number".into(),
-        ));
+    for j in &n.junctions {
+        if !j.polygon.iter().all(pt) {
+            return bad("junction", j.id);
+        }
+    }
+    for s in &n.stops {
+        if !(pt(&s.position) && opt(s.z)) {
+            return bad("stop", s.id);
+        }
+    }
+    for s in &n.signals {
+        if !(pt(&s.position) && s.heading.is_finite() && opt(s.z)) {
+            return bad("signal", s.id);
+        }
+    }
+    for c in &n.conflicts {
+        if !pt(&c.position) {
+            return bad("conflict", c.id);
+        }
+    }
+    for s in &n.signs {
+        if !(pt(&s.position) && s.heading.is_finite() && opt(s.value) && opt(s.z)) {
+            return bad("sign", s.id);
+        }
     }
     for b in &n.buildings {
-        if !(b.height.is_finite()
-            && b.footprint
-                .iter()
-                .all(|p| p[0].is_finite() && p[1].is_finite()))
-        {
-            return Err(invalid(format!(
-                "building {} has a non-finite number",
-                b.id
-            )));
+        if !(b.height.is_finite() && b.footprint.iter().all(pt)) {
+            return bad("building", b.id);
         }
+    }
+    if !n.plan_crossings.iter().all(pt) {
+        return Err(invalid("a plan crossing has a non-finite number".into()));
     }
     Ok(())
 }
@@ -1137,6 +1148,65 @@ mod tests {
             structure: None,
         });
         assert!(RecordingWriter::new(Vec::new(), &net).is_err());
+        // Every other network number is checked too.
+        let cases: [fn(&mut NetworkView); 7] = [
+            |n| {
+                n.junctions.push(JunctionView {
+                    id: 1,
+                    polygon: vec![[0.0, f64::NAN]],
+                })
+            },
+            |n| {
+                n.stops.push(StopView {
+                    id: 1,
+                    kind: StopKind::Bus,
+                    position: [f64::NAN, 0.0],
+                    name: None,
+                    z: None,
+                })
+            },
+            |n| {
+                n.stops.push(StopView {
+                    id: 1,
+                    kind: StopKind::Bus,
+                    position: [0.0, 0.0],
+                    name: None,
+                    z: Some(f64::NAN),
+                })
+            },
+            |n| {
+                n.signals.push(SignalView {
+                    id: 1,
+                    position: [0.0, 0.0],
+                    heading: f64::NAN,
+                    controls: SignalTarget::Vehicle,
+                    z: None,
+                })
+            },
+            |n| {
+                n.conflicts.push(ConflictView {
+                    id: 1,
+                    position: [f64::INFINITY, 0.0],
+                })
+            },
+            |n| {
+                n.signs.push(SignView {
+                    id: 1,
+                    kind: SignKind::SpeedLimit,
+                    position: [0.0, 0.0],
+                    heading: 0.0,
+                    lane: None,
+                    value: Some(f64::NAN),
+                    z: None,
+                })
+            },
+            |n| n.plan_crossings.push([f64::NAN, 0.0]),
+        ];
+        for (i, add) in cases.iter().enumerate() {
+            let mut n = NetworkView::default();
+            add(&mut n);
+            assert!(RecordingWriter::new(Vec::new(), &n).is_err(), "case {i}");
+        }
     }
 
     #[test]

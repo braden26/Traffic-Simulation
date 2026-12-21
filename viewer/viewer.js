@@ -732,7 +732,7 @@
       $("stats").innerHTML = rows;
       $("overlapNow").innerHTML = ov.length
         ? `<span class="bad">${ov.length} overlap${ov.length > 1 ? "s" : ""} in this frame:</span> ` +
-          ov.slice(0, 6).map(([a, b]) => `${a}↔${b}`).join(", ") + (ov.length > 6 ? " …" : "")
+          escapeHtml(ov.slice(0, 6).map(([a, b]) => `${a}↔${b}`).join(", ")) + (ov.length > 6 ? " …" : "")
         : "No overlaps in this frame.";
     }
     if (hover) showTip(hover);
