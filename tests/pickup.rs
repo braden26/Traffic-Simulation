@@ -100,3 +100,32 @@ fn a_person_lands_near_the_tap() {
     }
     assert!(placed >= 20, "only {placed} put down");
 }
+
+/// Review: a put-down at the end of the trip made the road user arrive (and
+/// go from the map) on the next step. It is refused now.
+#[test]
+fn no_put_down_at_the_destination() {
+    let mut city = scenarios::demo_city(Params::default(), 1, 3600.0);
+    let sim = &mut city.sim;
+    sim.run_for(200.0);
+    let mut refused = 0;
+    let keys: Vec<u64> = sim.peds.iter().filter(|p| p.alive).map(|p| p.key).take(20).collect();
+    for key in keys {
+        let Some(p) = sim.peds.iter().find(|p| p.alive && p.key == key) else { continue };
+        let dest = sim.net.walk_nodes[p.dest].pos;
+        let id = PED_ID_BASE + key;
+        sim.pick_up(id).unwrap();
+        match sim.put_down(id, dest) {
+            Err(_) => {
+                refused += 1;
+                sim.put_back(id).unwrap();
+            }
+            Ok(()) => {
+                // Put down near (not at) the destination: still on the map.
+                sim.run_for(0.5);
+                assert!(sim.peds.iter().any(|q| q.alive && q.key == key), "the person went from the map at once");
+            }
+        }
+    }
+    assert!(refused > 0);
+}

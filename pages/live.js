@@ -123,7 +123,7 @@
     linkLanes = null; heat = null; heatPending = false; heatAt = -1e9;
     trip = null; tripId = null; tripPending = false; tripAt = -1e9; $("tripCard").classList.add("hidden");
     // The new run has nothing in the hand (a reply that was pending is lost).
-    held = null; pending = false; if (handMode) setHandMode(false);
+    held = null; landing = null; pending = false; if (handMode) setHandMode(false);
     $("drop").classList.remove("hidden");
     $("prog").textContent = "Starting the simulation core…";
     let url;
@@ -238,6 +238,10 @@
   // put it down: it goes on to where it was going. Drag still moves the
   // map. Esc, or the button, puts a held road user back where it was.
   let handMode = false, held = null, pending = false, handPos = null, downAt = null;
+  // Put down, and drawn on the ground at the drop point until a frame that
+  // shows it there is on screen (frames made ahead while it was in the hand
+  // do not have it).
+  let landing = null;
   const LIFTABLE = new Set(["car", "truck", "bike", "e_scooter", "pedestrian"]);
   function handHint(t) { $("incHint").textContent = t; }
   function setHandMode(on) {
@@ -282,9 +286,11 @@
       }
       else { held = null; handHint(`Not picked up: ${m.error}.`); }
     } else if (m.ok) {
+      if (held && held.dropAt) landing = Object.assign({}, held, { wx: held.dropAt[0], wy: held.dropAt[1], since: performance.now() });
       held = null;
       handHint(handMode ? "Put down. It goes on to where it was going. Tap another road user to pick it up." : "");
     } else {
+      if (held) held.dropAt = null;
       handHint(`Not put down here: ${m.error}.`);
     }
   }
@@ -304,6 +310,7 @@
     const [x, y] = worldAt(e);
     if (held) {
       pending = true;
+      held.dropAt = [x, y];
       worker.postMessage({ cmd: "drop", id: held.id, x, y });
       return;
     }
@@ -316,23 +323,42 @@
   }, true);
   // The held road user, drawn at the pointer: lifted (shadow below), and
   // wriggling. A person kicks their legs and waves their arms.
+  function shownFrame() {
+    const rec = TV.recording;
+    if (!rec || !rec.frames.length) return null;
+    let f = rec.frames[0];
+    for (const g of rec.frames) { if (g.t <= TV.time + 1e-6) f = g; else break; }
+    return f;
+  }
   function drawHand(ts) {
-    if (!held || !held.id || !handPos) return;
     const r = $("view").getBoundingClientRect(), g = $("overlay").getContext("2d"), cam = TV.debugCam();
-    const sx = handPos.x - r.left, sy = handPos.y - r.top - 18;
-    const t = (ts - held.since) / 1000;
+    let h, sx, sy, lifted;
+    if (held && held.id && handPos) {
+      h = held; lifted = true;
+      sx = handPos.x - r.left; sy = handPos.y - r.top - 18;
+    } else if (landing) {
+      const f = shownFrame(), age = (ts - landing.since) / 1000;
+      if (age > 10 || (f && (f.agents || []).some((a) => a.id === landing.id))) { landing = null; return; }
+      h = landing; lifted = false;
+      // A short fall from the hand to the ground.
+      const fall = Math.max(0, 1 - age / 0.25);
+      sx = (landing.wx - cam.x) * cam.scale + r.width / 2;
+      sy = (cam.y - landing.wy) * cam.scale + r.height / 2 - 18 * fall;
+    } else return;
+    const t = (ts - h.since) / 1000;
     // Pixels per metre: a little larger than the map, and never too small
     // to see (a person about 40 px tall, a car about 40 px long).
-    const px = Math.max(held.kind === "pedestrian" ? 16 : 9, Math.min(8, cam.scale) * 1.6);
+    // On the ground it has the size of the map.
+    const px = lifted ? Math.max(h.kind === "pedestrian" ? 16 : 9, Math.min(8, cam.scale) * 1.6) : Math.max(2, cam.scale);
     g.save();
     g.translate(sx, sy);
     // Shadow on the ground.
     g.fillStyle = "rgba(0,0,0,0.28)";
-    g.beginPath(); g.ellipse(6, 22, (held.kind === "pedestrian" ? 0.6 : held.length / 2) * px, 0.5 * px + 2, 0, 0, 7); g.fill();
-    const swing = Math.sin(t * 9) * 0.35 + Math.sin(t * 23) * 0.08;
+    if (lifted) { g.beginPath(); g.ellipse(6, 22, (h.kind === "pedestrian" ? 0.6 : h.length / 2) * px, 0.5 * px + 2, 0, 0, 7); g.fill(); }
+    const swing = lifted ? Math.sin(t * 9) * 0.35 + Math.sin(t * 23) * 0.08 : 0;
     g.rotate(swing);
-    if (held.kind === "pedestrian") {
-      const u = px * 0.55, kick = Math.sin(t * 14) * 0.9, wave = Math.sin(t * 11 + 1) * 1.1;
+    if (h.kind === "pedestrian") {
+      const u = px * 0.55, kick = lifted ? Math.sin(t * 14) * 0.9 : 0, wave = lifted ? Math.sin(t * 11 + 1) * 1.1 : 0;
       g.lineCap = "round"; g.strokeStyle = "#1d2433"; g.lineWidth = Math.max(2, u * 0.45);
       // Legs (kicking) and arms (waving).
       for (const [ax, ay, ang, l] of [[-0.35, 1.2, 0.3 + kick, 1.5], [0.35, 1.2, -0.3 - kick, 1.5], [-0.6, -0.2, -0.9 - wave, 1.3], [0.6, -0.2, 0.9 + wave, 1.3]]) {
@@ -345,15 +371,15 @@
       g.beginPath(); g.arc(0, -0.95 * u, 0.13 * u + 0.6, 0, 7); g.fill();
     } else {
       // A vehicle seen from above, nose up, with spinning wheels.
-      const L = held.length * px, W = held.width * px, spin = Math.sin(t * 30) * 0.15 * px;
+      const L = h.length * px, W = h.width * px, spin = lifted ? Math.sin(t * 30) * 0.15 * px : 0;
       g.fillStyle = "#222";
       for (const [wx, wy] of [[-W / 2, -L * 0.3], [W / 2, -L * 0.3], [-W / 2, L * 0.3], [W / 2, L * 0.3]]) {
         g.fillRect(wx - 0.15 * px, wy - 0.35 * px + spin, 0.3 * px, 0.7 * px);
       }
-      g.fillStyle = held.kind === "truck" ? "#d9a13b" : held.kind === "car" ? "#3d7be0" : "#4caf50";
+      g.fillStyle = h.kind === "truck" ? "#d9a13b" : h.kind === "car" ? "#3d7be0" : "#4caf50";
       g.beginPath(); g.roundRect(-W / 2, -L / 2, W, L, Math.min(W, L) * 0.25); g.fill();
       g.fillStyle = "rgba(200,230,255,0.85)";
-      if (held.kind === "car" || held.kind === "truck") { g.fillRect(-W * 0.38, -L * 0.3, W * 0.76, L * 0.16); g.fillRect(-W * 0.38, L * 0.18, W * 0.76, L * 0.1); }
+      if (h.kind === "car" || h.kind === "truck") { g.fillRect(-W * 0.38, -L * 0.3, W * 0.76, L * 0.16); g.fillRect(-W * 0.38, L * 0.18, W * 0.76, L * 0.1); }
       g.strokeStyle = "#111"; g.lineWidth = 1; g.beginPath(); g.roundRect(-W / 2, -L / 2, W, L, Math.min(W, L) * 0.25); g.stroke();
     }
     g.restore();
