@@ -37,3 +37,21 @@ fn two_road_joint_builds_at_every_bend_angle() {
         }
     }
 }
+
+#[test]
+fn one_way_road_that_folds_back_is_an_error_not_a_panic() {
+    // n2 -> n0 -> n1 on one line: the one-way road turns back 180 degrees at
+    // n0 and the lane ends meet head on (scenario editor random test).
+    let p = Params::default();
+    for deg in [0.0f64, 0.1, 1.0] {
+        let th = deg.to_radians();
+        let mut b = NetworkBuilder::new();
+        let n0 = b.add_node(Vec2::new(0.0, 240.0), NodeControl::Priority);
+        let n1 = b.add_node(Vec2::new(160.0 * th.sin(), 240.0 - 160.0 * th.cos()), NodeControl::Priority);
+        let n2 = b.add_node(Vec2::new(0.0, 160.0), NodeControl::Priority);
+        b.add_link(traffic_sim::network::LinkSpec::new(n2, n0, vec![LaneSpec::road()]));
+        b.add_link(traffic_sim::network::LinkSpec::new(n0, n1, vec![LaneSpec::road()]));
+        let e = b.build(&p).err().unwrap_or_else(|| panic!("{deg} deg: fold-back built"));
+        assert!(e.0.contains("no room for a connector"), "{deg} deg: {e}");
+    }
+}

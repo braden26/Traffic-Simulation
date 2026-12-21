@@ -129,7 +129,7 @@ impl LaneSpec {
     pub fn bike() -> Self {
         Self { width: 1.8, modes: modes::MICRO, speed_limit: 30.0 / 3.6 }
     }
-    /// Bus lane (buses and bicycles).
+    /// Bus lane (buses, bicycles and e-scooters).
     pub fn bus() -> Self {
         Self { width: 3.25, modes: modes::BUS | modes::MICRO, speed_limit: 50.0 / 3.6 }
     }
@@ -441,6 +441,9 @@ pub struct Network {
 
 /// Largest move (m) of a sidewalk corner for the swept body of a design vehicle.
 const MAX_SWEPT_CORNER_PUSH: f64 = 1.0;
+
+/// Shortest straight distance (m) between the two lane ends that a connector joins.
+const MIN_CONNECTOR_CHORD: f64 = 0.5;
 
 /// Extra separation (m) before two diverging paths count as apart.
 const DIVERGE_SWING_MARGIN: f64 = 1.0;
@@ -778,6 +781,19 @@ impl Network {
             net.auto_connect(n, &mut pairs);
         }
         for (a, c, m) in pairs {
+            // Lane ends that (nearly) meet head on, for example a one-way
+            // road that folds back on itself at a plain joint, leave no room
+            // for a connector.
+            let (pa, pc) = (net.lanes[a].geom.last(), net.lanes[c].geom.first());
+            if pa.distance(pc) < MIN_CONNECTOR_CHORD {
+                let (il, ol) = (net.lanes[a].link.unwrap(), net.lanes[c].link.unwrap());
+                return Err(BuildError(format!(
+                    "links {il} and {ol} meet at node {} with lane ends {:.2} m apart: no room for a connector \
+                     (a road that folds back on itself needs a bend or a junction)",
+                    net.links[il].to,
+                    pa.distance(pc)
+                )));
+            }
             net.add_connector(a, c, m, &b.links, params);
         }
 
