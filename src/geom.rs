@@ -268,9 +268,31 @@ impl Polyline {
 
     /// Closest point: returns (arc length s, signed lateral offset, positive left).
     pub fn project(&self, p: Vec2) -> (f64, f64) {
-        let mut best = (0.0, 0.0);
+        self.project_in(p, 0.0, f64::INFINITY)
+    }
+
+    /// Closest point among the segments that reach arc lengths within
+    /// `window` of `near`. Use it where the line passes the same place in plan
+    /// more than once (a helix or a loop), and the arc length is known
+    /// roughly. Falls back to `project` if no segment is in the window.
+    pub fn project_near(&self, p: Vec2, near: f64, window: f64) -> (f64, f64) {
+        let r = self.project_in(p, near - window, near + window);
+        if r.0.is_nan() {
+            self.project(p)
+        } else {
+            r
+        }
+    }
+
+    /// Closest point on the segments that overlap arc lengths [lo, hi];
+    /// (NaN, NaN) if none.
+    fn project_in(&self, p: Vec2, lo: f64, hi: f64) -> (f64, f64) {
+        let mut best = (f64::NAN, f64::NAN);
         let mut best_d2 = f64::INFINITY;
         for i in 0..self.pts.len() - 1 {
+            if self.cum[i + 1] < lo || self.cum[i] > hi {
+                continue;
+            }
             let a = self.pts[i];
             let b = self.pts[i + 1];
             let ab = b - a;

@@ -1134,7 +1134,14 @@ impl Simulation {
                         // from the kerb (after a late lane change) waits at the
                         // stop line while someone beside it on the kerb side
                         // could ride on: turning now would cut across them.
-                        if first && lane == v.lane && v.class.is_micro() && self.net.lanes[c].turn == crate::network::Turn::Near {
+                        // A rider that has committed and can no longer stop
+                        // comfortably goes on (holding would brake hard while
+                        // it holds its reservation in the junction).
+                        let d_line = base + l.length;
+                        let can_stop = d_line > 0.5 && v.v * v.v / (2.0 * (d_line - 0.5)) <= v.driver.idm_b;
+                        let hold_ok = v.committed != Some(c) || can_stop;
+                        if first && hold_ok && lane == v.lane && v.class.is_micro() && self.net.lanes[c].turn == crate::network::Turn::Near
+                        {
                             let kerb = self.kerb_lat(lane, v.driver.width);
                             if (lat - kerb).abs() > NEAR_TURN_KERB_TOLERANCE && !self.lat_free(id, kerb) {
                                 emit_stop(base + l.length, 0.5, &mut acc);

@@ -221,7 +221,8 @@ fn riders_climb_at_the_speeds_of_parkin_and_rotheram() {
 #[test]
 fn tunnel_and_flat_networks() {
     // A link marked as a tunnel with elevation: the run works and the
-    // snapshot marks vehicles in it as underground.
+    // snapshot marks vehicles as underground only where they are a full
+    // level below the street (not on the portal ramps).
     let p = Params::default();
     let mut b = NetworkBuilder::new();
     let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
@@ -234,16 +235,46 @@ fn tunnel_and_flat_networks() {
     let net = b.build(&p).unwrap();
     let mut sim = Simulation::new(net, p, 2);
     sim.add_flow(VehicleClass::Car, l, l, 1500.0, 0.0, 300.0);
-    let mut low = false;
+    let (mut low, mut high) = (false, false);
     while sim.time < 400.0 {
         sim.step();
         for a in frame_snapshot(&sim).agents {
-            assert_ne!(a.flags & traffic_sim::snapshot::FLAG_UNDERGROUND, 0);
-            low |= a.z.unwrap() < -LEVEL_SEPARATION;
+            let z = a.z.unwrap();
+            let under = a.flags & traffic_sim::snapshot::FLAG_UNDERGROUND != 0;
+            assert_eq!(under, z <= -LEVEL_SEPARATION, "z {z:.2}");
+            low |= under;
+            high |= !under;
         }
     }
-    assert!(low);
+    assert!(low && high);
     assert_eq!(sim.stats.overlaps, 0);
+    assert!(sim.stats.arrived > 0);
+}
+
+#[test]
+fn flat_tunnel_counts_as_levels() {
+    // A tunnel with no elevation profile: the network still has levels (the
+    // tunnel time gap applies) and its vehicles are underground.
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let c = b.add_node(Vec2::new(400.0, 0.0), NodeControl::Priority);
+    let mut spec = LinkSpec::new(a, c, vec![LaneSpec::motor()]);
+    spec.structure = Structure::Tunnel;
+    let l = b.add_link(spec);
+    let net = b.build(&p).unwrap();
+    assert!(net.has_levels);
+    let mut sim = Simulation::new(net, p, 3);
+    sim.add_flow(VehicleClass::Car, l, l, 900.0, 0.0, 120.0);
+    let mut seen = 0;
+    while sim.time < 200.0 {
+        sim.step();
+        for a in frame_snapshot(&sim).agents {
+            assert_ne!(a.flags & traffic_sim::snapshot::FLAG_UNDERGROUND, 0);
+            seen += 1;
+        }
+    }
+    assert!(seen > 0);
     assert!(sim.stats.arrived > 0);
 }
 
@@ -287,4 +318,47 @@ fn demo_city_overpass_carries_ramp_traffic_over_the_freeway() {
     }
     assert!(high > 1.4, "no vehicle on the overpass (highest {high:.2} m)");
     assert!(low < -3.4, "no vehicle in the freeway cut (lowest {low:.2} m)");
+}
+
+/// A helix ramp (like the Lincoln Tunnel approach) passes the same place in
+/// plan twice at different heights. Every shape point keeps its elevation:
+/// the link and lane profiles rise steadily all the way round.
+#[test]
+fn helix_keeps_all_elevation_knots() {
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    // 1.5 turns in steps of 10 degrees: the points of the second turn lie
+    // exactly above those of the first.
+    let (r, turns, rise) = (40.0, 1.5, 10.0);
+    let n = 53;
+    let at = |k: usize| {
+        let a = turns * std::f64::consts::TAU * k as f64 / (n + 1) as f64;
+        Vec2::new(r * a.sin(), r * (1.0 - a.cos()))
+    };
+    let a = b.add_node(Vec2::new(-150.0, 0.0), NodeControl::Priority);
+    let start = b.add_node(at(0), NodeControl::Priority);
+    let end = b.add_node(at(n + 1), NodeControl::Priority);
+    b.set_node_z(end, rise);
+    let c = b.add_node(at(n + 1) - Vec2::new(150.0, 0.0), NodeControl::Priority);
+    b.set_node_z(c, rise);
+    b.add_link(LinkSpec::new(a, start, vec![LaneSpec::motor()]));
+    let mut spec = LinkSpec::new(start, end, vec![LaneSpec::motor()]);
+    spec.shape = (1..=n).map(at).collect();
+    spec.z = (1..=n).map(|k| rise * k as f64 / (n + 1) as f64).collect();
+    spec.structure = Structure::Bridge;
+    let helix = b.add_link(spec);
+    b.add_link(LinkSpec::new(end, c, vec![LaneSpec::motor()]));
+    let net = b.build(&p).expect("helix builds");
+    let knots = &net.links[helix].z;
+    // Shape points inside the end trims are dropped by design; all others stay.
+    assert!(knots.len() >= n, "{} knots for {n} shape points", knots.len());
+    for w in knots.windows(2) {
+        assert!(w[1].0 > w[0].0 && w[1].1 >= w[0].1 - 1e-9, "profile must rise steadily: {w:?}");
+    }
+    // The lane profile rises steadily too (no jump to the other turn).
+    let lane = net.links[helix].lanes[0];
+    let z = &net.lanes[lane].z;
+    for w in z.windows(2) {
+        assert!(w[1] >= w[0] - 1e-9 && w[1] - w[0] < 1.0, "lane profile jumps: {w:?}");
+    }
 }

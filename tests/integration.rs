@@ -624,3 +624,37 @@ fn demand_profile_follows_the_clock() {
     assert_eq!(city.sim.state_hash(), base_hash);
     assert_eq!(traffic_sim::demand::clock_text(city.sim.clock()), "08:15");
 }
+
+#[test]
+fn committed_near_turn_rider_does_not_hold_when_it_cannot_stop() {
+    // A rider away from the kerb, committed to a near-side turn, 2 m from
+    // the stop line at 3 m/s, with a rider standing beside it at the kerb.
+    // It cannot stop comfortably, so it does not hold for the kerb rider
+    // (holding would brake far past the comfortable rate).
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder, Turn};
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let n0 = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let n1 = b.add_node(Vec2::new(100.0, 0.0), NodeControl::Priority);
+    let n2 = b.add_node(Vec2::new(100.0, -100.0), NodeControl::Priority);
+    let l0 = b.add_link(LinkSpec::new(n0, n1, vec![LaneSpec::road()]));
+    let l1 = b.add_link(LinkSpec::new(n1, n2, vec![LaneSpec::road()]));
+    let net = b.build(&p).unwrap();
+    let lane = net.links[l0].lanes[0];
+    let conn = net.lanes[lane].next[0];
+    assert_eq!(net.lanes[conn].turn, Turn::Near);
+    let len = net.lanes[lane].length;
+    let mut sim = traffic_sim::Simulation::new(net, p, 1);
+    let kerb_rider = sim.spawn_vehicle_at(VehicleClass::Bicycle, vec![l0, l1], lane, len - 2.0, 0.0);
+    let rider = sim.spawn_vehicle_at(VehicleClass::Bicycle, vec![l0, l1], lane, len - 2.0, 3.0);
+    let w = sim.net.lanes[lane].width;
+    let kerb = -w / 2.0 + sim.params.cyclist.kerb_margin + sim.vehicles[kerb_rider].driver.width / 2.0;
+    sim.vehicles[kerb_rider].lat = kerb;
+    sim.vehicles[rider].lat = kerb + 1.2;
+    sim.vehicles[rider].plan_next = Some(conn);
+    sim.vehicles[rider].committed = Some(conn);
+    sim.step();
+    let v = &sim.vehicles[rider];
+    assert!(v.a >= -v.driver.idm_b - 1e-9, "a {:.2} (comfortable {:.2})", v.a, v.driver.idm_b);
+}
