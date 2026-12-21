@@ -38,6 +38,9 @@
 //!    list of lists, by link id); `tl_heat()`: output = per link the mean
 //!    speed of its road users now over its speed limit, or -1 when it is
 //!    empty (JSON list, see [`LiveRun::heat`]).
+//!    `tl_trip(id)`: output = the trip of the road user with snapshot id
+//!    `id` (`TripInfo` JSON: kind, speeds, trip time, path left), for a
+//!    follow camera. Returns 0, or 1 when it is not on the road.
 //!    `tl_weather(kind)`: 0 = clear, 1 = rain, 2 = snow (FHWA presets, see
 //!    `WeatherParams::rain`); the drivers on the road take it at once.
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
@@ -621,6 +624,25 @@ pub extern "C" fn tl_fast_model(on: u32) -> u32 {
             0
         }
         None => 2,
+    })
+}
+
+/// Trip of a road user; see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_trip(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return 1;
+    }
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        match run.city.sim.trip(id as u64) {
+            Some(t) => {
+                s.out = serde_json::to_vec(&t).unwrap();
+                0
+            }
+            None => 1,
+        }
     })
 }
 

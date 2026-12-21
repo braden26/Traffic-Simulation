@@ -35,10 +35,12 @@ mod kerb;
 mod meso;
 mod pickup;
 mod swept;
+mod trip;
 mod weather;
 mod zones;
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
 pub use pickup::{Held, HeldBody, PED_ID_BASE};
+pub use trip::TripInfo;
 
 /// One entry of the per-lane occupancy index.
 #[derive(Clone, Copy, Debug)]

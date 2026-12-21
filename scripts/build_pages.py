@@ -47,7 +47,7 @@ PAGES = {
             "Speed limit: choose a limit and tap a street to make a slow zone. Delay map: colours each street by how fast its traffic moves. "
             "Weather: rain and snow slow the drivers and lower the capacity (FHWA values); at night, headlights light the streets. "
             "The scrub bar goes back over the last 5 minutes. Drag to move "
-            "the map, pinch or use + and − to zoom, tap a road user to follow it."
+            "the map, pinch or use + and − to zoom, tap a road user to follow it: a card shows its trip and a blue line the way it goes."
         ),
         "markings": MARK_INTL_FIRST,
         "config": {
@@ -87,7 +87,8 @@ PAGES = {
             "lift it out of the traffic, then tap a street to put it down. Trucks are about 5 % of the traffic, and "
             "some double-park for a delivery (about 10 minutes, some much longer). Speed limit: choose a limit and tap a "
             "street to make a slow zone. Delay map: colours each street by how fast its traffic moves. Weather: rain lowers the "
-            "capacity by about 10 %, snow by about 15 % (FHWA values); at night, headlights light the streets. A computer is "
+            "capacity by about 10 %, snow by about 15 % (FHWA values); at night, headlights light the streets. Tap a road user to follow it: a card "
+            "shows its trip and a blue line the way it goes. A computer is "
             "best: at 1 × demand 3,000 to 4,000 road users move at once."
         ),
         "markings": MARK_US_FIRST,

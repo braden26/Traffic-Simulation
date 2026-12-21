@@ -161,6 +161,13 @@ and FHVs 36 %), 6.5-10 m box trucks, and 40 % of them double-park
 (`manhattan::TRUCK_SHARE`, `DOUBLE_PARK_SHARE`). Car parking search is not
 modelled. Check: `tests/kerb.rs`.
 
+Follow camera (`src/sim/trip.rs`): `trip(id)` gives a road user's trip for
+a follow card: kind, line and load, speed and desired speed, trip time,
+waiting time, what it does now, and the path that is left (the rest of its
+lane, then the middle lane of each street of the route; a pedestrian's walk
+edges) with its length. The live pages ask for it once a second
+(`tl_trip`) while the viewer follows a road user.
+
 Weather (`src/sim/weather.rs`, doc 03 Section 2, FHWA): `set_weather` with
 `WeatherParams::clear`, `rain` or `snow` acts at once on every driver on
 the road (desired speed factor, time gap and comfortable deceleration, and

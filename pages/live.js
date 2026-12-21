@@ -71,6 +71,9 @@
         } else if (m.cmd === "drop") {
           const r = m.back ? x.tl_put_back(m.id) : x.tl_put_down(m.id, m.x, m.y);
           postMessage({ type: "drop", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "trip") {
+          const r = x.tl_trip(m.id);
+          postMessage({ type: "trip", id: m.id, trip: r === 0 ? text() : null });
         } else if (m.cmd === "weather") {
           x.tl_weather(m.kind);
         } else if (m.cmd === "view") {
@@ -100,6 +103,7 @@
   let started = false;   // network and first frame are in the viewer
   let sentView = null, sentAt = -1e9; // last view sent to the core (fast model)
   let linkLanes = null, heat = null, heatPending = false, heatAt = -1e9; // delay map
+  let trip = null, tripId = null, tripPending = false, tripAt = -1e9;    // follow camera
   let inFlight = 0;      // step requests not answered yet
   let lastT = 0;         // time of the newest frame
   let shownT = 0;        // time on the screen
@@ -117,6 +121,7 @@
     const my = ++runId;
     started = false; inFlight = 0; lastT = 0; shownT = 0; hist = []; lastStats = null; behind = false;
     linkLanes = null; heat = null; heatPending = false; heatAt = -1e9;
+    trip = null; tripId = null; tripPending = false; tripAt = -1e9; $("tripCard").classList.add("hidden");
     $("drop").classList.remove("hidden");
     $("prog").textContent = "Starting the simulation core…";
     let url;
@@ -177,6 +182,9 @@
         : `Not changed: ${m.error}.`;
     } else if (m.type === "pick" || m.type === "drop") {
       onHand(m);
+    } else if (m.type === "trip") {
+      tripPending = false;
+      if (m.id === tripId) { trip = m.trip ? JSON.parse(m.trip) : null; showTrip(); }
     } else if (m.type === "incident") {
       $("incHint").textContent = m.n ? (m.n > 1 ? `Street closed: ${m.n} lanes blocked. Drivers choose other routes.` : "One lane blocked.")
         : `Not placed: ${m.error}.`;
@@ -204,6 +212,7 @@
     lastTs = ts;
     drawIncidents();
     drawHeat(ts);
+    drawTrip(ts);
     drawHand(ts);
     sendView(ts);
     // Keep frames a little ahead of the shown time. Above 4x, frames are
@@ -376,6 +385,66 @@
         g.stroke();
       }
     }
+    g.restore();
+  }
+
+  // ------------------------------------------------------------ follow camera
+  // Tap a road user: the viewer follows it. The page asks the core for its
+  // trip once a second, shows a card and draws the path it has left to go.
+  const TRIP_NAMES = { car: "🚗 Car", truck: "🚚 Truck", bus: "🚌 Bus", tram: "🚋 Tram", bicycle: "🚲 Bicycle", e_scooter: "🛴 E-scooter", pedestrian: "🚶 Person" };
+  function speedText(v) { return C.units === "mph" ? `${fmt(v / MPH)} mph` : `${fmt(v * 3.6)} km/h`; }
+  function distText(m) {
+    if (C.units === "mph") return m >= 0.1 * 1609.344 ? `${fmt(m / 1609.344, 1)} mi` : `${fmt(m / 0.3048)} ft`;
+    return m >= 1000 ? `${fmt(m / 1000, 1)} km` : `${fmt(m)} m`;
+  }
+  function minSec(t) { const s = Math.max(0, Math.round(t)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
+  function showTrip() {
+    const card = $("tripCard");
+    if (!trip) { card.classList.toggle("hidden", tripId == null); if (tripId != null) card.innerHTML = "<b>Not on the road now</b><br>It has arrived, or it is in your hand."; return; }
+    const t = trip, rows = [];
+    let title = TRIP_NAMES[t.kind] || t.kind;
+    if (t.line) title += ` ${t.line}`;
+    rows.push(`<b>${title}</b>`);
+    rows.push(`Now: ${t.doing}`);
+    rows.push(`Speed ${speedText(t.speed)} (wants ${speedText(t.desired_speed)})`);
+    if (t.load != null) rows.push(`${fmt(t.load)} on board`);
+    rows.push(`Trip so far ${minSec(t.trip_time)} · to go ${distText(t.remaining)}`);
+    if (t.waiting >= 1) rows.push(`Waiting ${minSec(t.waiting)}`);
+    rows.push(`<span class="muted">Blue line: the way it goes. Drag the map or press Esc to stop following.</span>`);
+    card.innerHTML = rows.join("<br>");
+    card.classList.remove("hidden");
+  }
+  function drawTrip(ts) {
+    const id = started ? TV.debugCam().follow : null;
+    if (id == null) {
+      if (tripId != null) { tripId = null; trip = null; $("tripCard").classList.add("hidden"); }
+      return;
+    }
+    if (id !== tripId) { tripId = id; trip = null; tripAt = -1e9; tripPending = false; }
+    if (!tripPending && ts - tripAt > 1000) { tripPending = true; tripAt = ts; worker.postMessage({ cmd: "trip", id }); }
+    if (!trip || !trip.path || trip.path.length < 2) return;
+    const r = $("view").getBoundingClientRect(), g = $("overlay").getContext("2d"), cam = TV.debugCam();
+    const toS = (p) => [(p[0] - cam.x) * cam.scale + r.width / 2, (cam.y - p[1]) * cam.scale + r.height / 2];
+    const me = agentsNow().find((a) => a.id === id);
+    const pts = trip.path.slice();
+    if (me) pts[0] = [me.x, me.y];
+    g.save();
+    g.lineJoin = "round"; g.lineCap = "round";
+    for (const [w, col, dash] of [[6, "rgba(11,18,32,0.55)", []], [3, "#5aa9ff", [10, 7]]]) {
+      g.lineWidth = w; g.strokeStyle = col; g.setLineDash(dash);
+      g.lineDashOffset = -(ts / 60) % 17;
+      g.beginPath();
+      pts.forEach((p, i) => { const [x, y] = toS(p); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
+      g.stroke();
+    }
+    // Destination: a small flag.
+    const [fx, fy] = toS(pts[pts.length - 1]);
+    g.setLineDash([]);
+    g.strokeStyle = "#e8eefc"; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(fx, fy); g.lineTo(fx, fy - 22); g.stroke();
+    g.fillStyle = "#5aa9ff";
+    g.beginPath(); g.moveTo(fx, fy - 22); g.lineTo(fx + 14, fy - 17); g.lineTo(fx, fy - 12); g.closePath(); g.fill();
+    g.fillStyle = "#e8eefc"; g.beginPath(); g.arc(fx, fy, 3, 0, 2 * Math.PI); g.fill();
     g.restore();
   }
 
