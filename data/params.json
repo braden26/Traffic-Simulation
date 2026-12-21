@@ -19,7 +19,7 @@
     "time_gap": {
       "mean": 1.0,
       "sd": 0.25,
-      "min": 0.8,
+      "min": 0.5,
       "max": 2.0
     },
     "min_gap": 2.0,
@@ -82,9 +82,9 @@
       "max": 0.6
     },
     "length": {
-      "mean": 14.0,
+      "mean": 15.0,
       "sd": 2.0,
-      "min": 10.0,
+      "min": 12.0,
       "max": 18.0
     },
     "width": 2.55,
@@ -320,6 +320,15 @@
       "t_c": 7.1,
       "t_f": 3.5
     },
+    "minor_near_turn_multi": {
+      "t_c": 6.9,
+      "t_f": 3.3
+    },
+    "minor_far_turn_multi": {
+      "t_c": 7.5,
+      "t_f": 3.5
+    },
+    "three_leg_far_tc_add": -0.7,
     "roundabout_entry": {
       "t_c": 4.98,
       "t_f": 2.61

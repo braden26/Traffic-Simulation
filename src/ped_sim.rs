@@ -547,7 +547,11 @@ impl Simulation {
                         d[g].in_passage_zone = true;
                     }
                     if let Some(t) = &w.transit {
-                        if self.lines[t.line].signal_priority && time_to_cover(dist, w.v, 0.0, w.v.max(1.0)) < 20.0 {
+                        // Arrival estimate from the current speed with the
+                        // driver's acceleration up to the desired speed, so a
+                        // bus or tram that waits in the queue also asks.
+                        let v_des = w.driver.desired_speed(self.net.lanes[from].speed_limit);
+                        if self.lines[t.line].signal_priority && time_to_cover(dist, w.v, w.driver.idm_a, v_des) < 20.0 {
                             d[g].transit = true;
                         }
                     }

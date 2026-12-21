@@ -272,6 +272,19 @@ impl Controller {
                 }
             };
         }
+        // Red-amber (regions that show it): at the end of the all-red, the
+        // vehicle groups that start with the next phase show red and amber
+        // for `red_amber` seconds.
+        if self.stage == Stage::AllRed && self.red_amber > 0.0 {
+            let dur = self.all_red.max(self.red_amber);
+            if self.stage_time >= dur - self.red_amber - 1e-9 {
+                for &g in nxt {
+                    if !cur.contains(&g) && !self.is_ped_group(g) {
+                        aspects[g] = Aspect::RedAmber;
+                    }
+                }
+            }
+        }
     }
 
     /// Run the controller for `seconds` with no detected demand and without
@@ -322,9 +335,11 @@ pub fn ite_yellow(speed: f64, grade: f64, p: &Params) -> f64 {
     s.reaction_time + speed / (2.0 * s.ite_decel + 2.0 * grade * 9.81)
 }
 
-/// ITE red clearance: R = (W + L) / V, clamped to the 0.5-2.0 s range (pass 4 Section 1).
+/// ITE red clearance: R = (W + L) / V (pass 4 Section 1), at least 0.5 s
+/// and at most 6 s (MUTCD 4D.26 upper limit; a wide junction needs more than
+/// the usual 1-2 s).
 pub fn ite_all_red(speed: f64, width: f64) -> f64 {
-    ((width + 6.1) / speed.max(1.0)).clamp(0.5, 2.0)
+    ((width + 6.1) / speed.max(1.0)).clamp(0.5, 6.0)
 }
 
 /// Webster optimum cycle C0 = (1.5 L + 5) / (1 - Y) (baseline Section 4.3).
@@ -406,7 +421,9 @@ pub fn auto_plan(net: &mut Network, node: NodeId, mode: ControlMode, p: &Params)
         max_width = max_width.max(net.crossings[x].length);
         // A crossing spans a road; it is parallel to traffic on the other axis.
         let road = net.crossings[x].road_links[0];
-        let road_dir = net.links[road].reference.end_dir();
+        // Direction of the road at this node (the link may enter or leave it).
+        let rl = &net.links[road];
+        let road_dir = if rl.to == node { rl.reference.end_dir() } else { rl.reference.start_dir() };
         let g = net.add_signal_group(node, vec![], vec![x]);
         ped.push((g, net.crossings[x].length / p.signal.ped_clearance_speed));
         if road_dir.dot(axis_dir).abs() > 0.7 {

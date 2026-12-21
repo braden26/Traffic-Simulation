@@ -638,8 +638,13 @@ impl Network {
             let half = ends.iter().map(|e| e.half_left.max(e.half_right)).fold(0.0, f64::max);
             let extra = if crossing_nodes[n] { b.crossing_width + 1.5 } else { 1.5 };
             net.nodes[n].radius = if ends.len() == 2 && !crossing_nodes[n] {
-                // A plain joint between two roads: small junction area.
-                (half * 0.5).max(1.0)
+                // A plain joint between two roads: small junction area, but
+                // at a bend the inner lanes need room for a turn: at radius
+                // w tan(deflection / 2) the inner lane ends of the two roads
+                // meet (a zero-length connector). Deflection capped at 150 deg.
+                let cos = ends[0].dir.dot(ends[1].dir).clamp(-1.0, 1.0);
+                let deflection = (std::f64::consts::PI - cos.acos()).min(150f64.to_radians());
+                (half * 0.5).max(1.0).max(half * (deflection / 2.0).tan() + 1.0)
             } else {
                 half + extra
             };
@@ -911,7 +916,10 @@ impl Network {
                 let d_in = self.links[il].reference.end_dir();
                 let d_out = self.links[ol].reference.start_dir();
                 let turn = self.classify_turn(d_in, d_out);
-                if turn == Turn::UTurn {
+                // A sharp bend (hairpin) where the road has no other way on
+                // still connects; elsewhere a U-turn needs an explicit connect.
+                let only_way_on = node.out_links.iter().filter(|&&o| self.links[il].reverse != Some(o)).count() == 1;
+                if turn == Turn::UTurn && !only_way_on {
                     continue;
                 }
                 for &cat in &categories {
@@ -969,13 +977,13 @@ impl Network {
                                 add(a, o)
                             }
                         }
-                        Turn::Straight => {
+                        // A hairpin (only reached at a plain joint): lane to lane, as straight on.
+                        Turn::Straight | Turn::UTurn => {
                             for (i, &a) in ins.iter().enumerate() {
                                 let c = outs[i.min(outs.len() - 1)];
                                 add(a, c);
                             }
                         }
-                        Turn::UTurn => {}
                     }
                 }
             }
@@ -1497,13 +1505,31 @@ impl Network {
                 (NodeControl::Roundabout, false, _) => jp.roundabout_entry,
                 (NodeControl::Signal, _, _) => jp.major_far_turn,
                 (_, true, _) => jp.major_far_turn,
+                (_, false, Turn::Near) if major_lanes >= 2 => jp.minor_near_turn_multi,
                 (_, false, Turn::Near) => jp.minor_near_turn,
                 (_, false, Turn::Straight) => jp.minor_through,
-                (_, false, _) => jp.minor_far_turn,
+                (_, false, _) => {
+                    let mut g = if major_lanes >= 2 { jp.minor_far_turn_multi } else { jp.minor_far_turn };
+                    // Three-leg junction (a T): no opposing minor approach.
+                    if self.node_legs(node) == 3 {
+                        g.t_c += jp.three_leg_far_tc_add;
+                    }
+                    g
+                }
             };
             self.lanes[c].gap = Some(gap);
             self.lanes[c].major_lanes = major_lanes;
         }
+    }
+
+    /// Number of roads (legs) that meet at a node: neighbour nodes linked to it.
+    fn node_legs(&self, n: NodeId) -> usize {
+        let node = &self.nodes[n];
+        let mut others: Vec<NodeId> =
+            node.in_links.iter().map(|&l| self.links[l].from).chain(node.out_links.iter().map(|&l| self.links[l].to)).collect();
+        others.sort_unstable();
+        others.dedup();
+        others.len()
     }
 
     /// Create a signal group at a node with the given connectors and crossings.

@@ -196,7 +196,19 @@ impl RailSystem {
                 TrainState::Running => {}
             }
             let stations = &self.lines[line_idx].stations;
-            let d_station = if stations.is_empty() { f64::INFINITY } else { Self::ahead(len, t.pos, stations[t.next_station].pos) };
+            let d_station = if stations.is_empty() {
+                f64::INFINITY
+            } else {
+                let d = Self::ahead(len, t.pos, stations[t.next_station].pos);
+                // A one-station loop: after the dwell the next station is the
+                // same one, a full loop ahead (not 0, which would hold the
+                // train there for ever).
+                if stations.len() == 1 && d < 1e-6 {
+                    len
+                } else {
+                    d
+                }
+            };
             let d_auth = auth[i].max(0.0);
             let v_auth = braking_curve_speed(d_auth, rp.service_brake, rp.reaction_time);
             let v_st = braking_curve_speed(d_station, rp.service_brake, 0.0);
@@ -351,5 +363,29 @@ mod tests {
         let h = rs.min_headway(l, 120.0, 45.0 / 3.6, 30.0, &p);
         // Expected: (43.75 + 71.0 + 50 + 120) / 12.5 = 22.8 s + 30 + 20 = 72.8 s.
         assert!((h - 72.8).abs() < 0.2, "{h}");
+    }
+
+    #[test]
+    fn one_station_loop_keeps_running() {
+        let p = Params::default();
+        let mut rs = RailSystem::default();
+        let mut one = line(Signalling::MovingBlock);
+        one.stations.truncate(1);
+        let l = rs.add_line(one);
+        rs.add_train(l, 0.0, 120.0, 900, 24);
+        let mut dwells = 0;
+        let mut was_dwelling = false;
+        let mut t = 0.0;
+        for _ in 0..(3600.0 / 0.25) as usize {
+            rs.step(0.25, t, &p, 1);
+            t += 0.25;
+            let d = matches!(rs.trains[0].state, TrainState::Dwelling { .. });
+            if d && !was_dwelling {
+                dwells += 1;
+            }
+            was_dwelling = d;
+        }
+        // 12 km loop at up to 80 km/h: several laps in one hour, one dwell each.
+        assert!(dwells >= 4, "only {dwells} dwells");
     }
 }

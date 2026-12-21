@@ -275,6 +275,57 @@ fn bus_line_boards_passengers_and_traffic_passes_the_stop() {
 }
 
 #[test]
+fn bus_that_starts_past_a_stop_serves_the_later_stops() {
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::transit::{Fare, Line};
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let m = b.add_node(Vec2::new(600.0, 0.0), NodeControl::Priority);
+    let e = b.add_node(Vec2::new(1200.0, 0.0), NodeControl::Priority);
+    let l1 = b.add_link(LinkSpec::new(a, m, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let l2 = b.add_link(LinkSpec::new(m, e, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let net = b.build(&p).unwrap();
+    let mut sim = traffic_sim::Simulation::new(net, p, 4);
+    // The bus enters with its front at its own length (12 m): it is past
+    // stop A at once and can never dwell there.
+    let s0 = sim.add_stop("A", sim.net.links[l1].lanes[0], 3.0, false);
+    let s1 = sim.add_stop("B", sim.net.links[l1].lanes[0], 300.0, false);
+    let s2 = sim.add_stop("C", sim.net.links[l2].lanes[0], 300.0, false);
+    let line = sim.add_line(Line {
+        id: 0,
+        name: "11".into(),
+        class: VehicleClass::Bus,
+        route: vec![l1, l2],
+        stops: vec![s0, s1, s2],
+        fare: Fare::SmartCard,
+        board_streams: 1,
+        alight_streams: 1,
+        capacity: 80,
+        seats: 30,
+        alight_share: 0.3,
+        signal_priority: false,
+    });
+    sim.set_stop_demand(s1, line, 120.0);
+    let mut buses = 0;
+    let mut t_next = 0.0;
+    while sim.time < 1500.0 {
+        if sim.time >= t_next && sim.time < 1200.0 {
+            sim.dispatch(line);
+            buses += 1;
+            t_next += 300.0;
+        }
+        sim.step();
+    }
+    eprintln!("{:?}", sim.stats);
+    assert_safe(&sim, "bus past first stop");
+    assert_eq!(sim.stats.missed_stops, buses);
+    assert!(sim.stats.boardings > 0, "stop B must be served");
+    assert_eq!(sim.stats.alightings, sim.stats.boardings, "all riders leave at the last stop");
+}
+
+#[test]
 fn turn_on_red_only_where_allowed() {
     use traffic_sim::geom::Vec2;
     use traffic_sim::network::NetworkBuilder;
@@ -402,4 +453,33 @@ fn stop_sign_full_stop_share_without_conflicts_matches_shrp2() {
     assert!(n > 80.0, "too few vehicles: {n}");
     assert!((0.38..=0.62).contains(&full), "full-stop share {full:.2} of {n}");
     assert_eq!(t.sim.stats.conflict_overlaps, 0);
+}
+
+#[test]
+fn flow_that_starts_mid_route_leaves_room_for_upstream_traffic() {
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::view::ViewBridge;
+    use traffic_view_api::find_overlaps;
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let w = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let c = b.add_node(Vec2::new(300.0, 0.0), NodeControl::Priority);
+    let e = b.add_node(Vec2::new(600.0, 0.0), NodeControl::Priority);
+    let wc = b.add_link(LinkSpec::new(w, c, vec![LaneSpec::road()]));
+    let ce = b.add_link(LinkSpec::new(c, e, vec![LaneSpec::road()]));
+    let net = b.build(&p).unwrap();
+    let mut sim = traffic_sim::Simulation::new(net, p, 5);
+    sim.add_flow(VehicleClass::Car, wc, ce, 1200.0, 0.0, 900.0);
+    // Vehicles that enter the network on the middle link, into the stream.
+    sim.add_flow(VehicleClass::Car, ce, ce, 600.0, 0.0, 900.0);
+    let bridge = ViewBridge::new(&sim);
+    let mut faults = 0;
+    while sim.time < 900.0 {
+        sim.step();
+        faults += find_overlaps(&bridge.frame(&sim)).len();
+    }
+    eprintln!("{:?}", sim.stats);
+    assert_eq!(faults, 0, "footprint overlaps");
+    assert_safe(&sim, "spawn into a stream");
 }

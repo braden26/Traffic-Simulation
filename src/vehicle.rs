@@ -102,7 +102,15 @@ impl Driver {
         } else {
             (DriverType::Normal, crate::params::DriverTypeFactors { time_gap: 1.0, min_gap: 1.0, accel: 1.0, decel: 1.0, v0: 1.0 })
         };
-        let t = c.time_gap.sample(rng) * f.time_gap * w.time_gap_factor;
+        // Cars: one T range after the driver-type and weather factors (the
+        // drift range); other classes: the class range only.
+        let t = if class == VehicleClass::Car {
+            let g = f.time_gap * w.time_gap_factor;
+            let d = &p.time_gap_drift;
+            c.time_gap.sample_in(rng, d.min * w.time_gap_factor / g, d.max * w.time_gap_factor / g) * g
+        } else {
+            c.time_gap.sample(rng) * f.time_gap * w.time_gap_factor
+        };
         Driver {
             dtype,
             idm_t: t,

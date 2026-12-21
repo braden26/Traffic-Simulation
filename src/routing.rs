@@ -29,6 +29,10 @@ impl PartialOrd for HeapItem {
     }
 }
 
+/// Smallest smoothed travel time of a link, as a share of its free-flow
+/// time (drivers may go faster than the limit).
+const EMA_FLOOR: f64 = 0.5;
+
 /// Smoothed link travel times.
 #[derive(Clone, Debug)]
 pub struct TravelTimes {
@@ -45,7 +49,7 @@ impl TravelTimes {
     /// Record an experienced traversal time.
     pub fn observe(&mut self, link: LinkId, t: f64, alpha: f64) {
         let e = &mut self.ema[link];
-        *e = (1.0 - alpha) * *e + alpha * t.max(self.free_flow[link] * 0.5);
+        *e = (1.0 - alpha) * *e + alpha * t.max(self.free_flow[link] * EMA_FLOOR);
     }
 }
 
@@ -73,7 +77,9 @@ pub fn route(
     let n = net.links.len();
     let max_speed = net.links.iter().map(|l| l.speed_limit).fold(1.0, f64::max);
     let goal = net.links[to].reference.first();
-    let h = |l: LinkId| net.links[l].reference.last().distance(goal) / max_speed * (1.0 - p.cost_noise);
+    // Admissible: no link costs less than EMA_FLOOR of its length at the
+    // highest limit, less the cost noise.
+    let h = |l: LinkId| net.links[l].reference.last().distance(goal) / max_speed * EMA_FLOOR * (1.0 - p.cost_noise);
     let mut g = vec![f64::INFINITY; n];
     let mut prev = vec![usize::MAX; n];
     let mut heap = BinaryHeap::new();
