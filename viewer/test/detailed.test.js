@@ -293,6 +293,20 @@ check("a road that crosses two railways gets a full crossing at each", () => {
   }
   assert.ok(nRxr >= 2, "RXR count " + nRxr);
 });
+check("pointAt clamps to the end, also when the line ends in a repeated point", () => {
+  eq(D.pointAt([[0, 0], [10, 0], [10, 0]], 50).p, [10, 0]);
+  eq(D.pointAt([[0, 0], [10, 0], [10, 0]], 50).d, [1, 0]);
+  eq(D.pointAt([[0, 0], [0, 0], [0, 10]], 4).p, [0, 4]);
+  eq(D.pointAt([[0, 0], [10, 0]], -3).p, [0, 0]);
+});
+check("a platform at an elevated station goes with the deck (upper layer)", () => {
+  const n2 = JSON.parse(JSON.stringify(snet));
+  for (const l of n2.lanes) if (l.kind === "rail") l.elevation = l.points.map(() => 7);
+  const p2 = D.prepare(n2);
+  assert.ok(p2.platforms.length >= 1);
+  for (const pf of p2.platforms) eq(pf.layer, "upper");
+  for (const pf of sp.platforms) eq(pf.layer, "ground");
+});
 check("station platform beside the track, clear of the ballast", () => {
   eq(sp.platforms.length, 1);
   const pf = sp.platforms[0];

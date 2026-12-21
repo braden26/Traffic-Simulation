@@ -227,6 +227,9 @@ impl ViewBridge {
     /// Fill `out` with the current state of `sim`.
     pub fn fill_frame(&self, sim: &Simulation, out: &mut v::FrameView) {
         let fs = snapshot::frame_snapshot(sim);
+        // Core `lateral` follows Network::lane_pose (left offset =
+        // -kerb_sign * lateral); the view offset is positive to the left.
+        let to_left = -sim.net.kerb_sign();
         out.t = fs.time;
         out.agents.clear();
         out.agents.extend(fs.agents.iter().map(|a| {
@@ -253,7 +256,7 @@ impl ViewBridge {
                 flags: a.flags,
                 lane,
                 s: lane.map(|_| a.s),
-                offset: lane.map(|_| a.lateral),
+                offset: lane.map(|_| a.lateral * to_left),
                 load: a.load,
                 capacity: a.capacity,
                 accel: Some(a.accel),
@@ -381,6 +384,36 @@ mod tests {
                 checked += 1;
             }
             assert!(checked > 10, "checked {checked} turning connectors");
+        }
+    }
+
+    #[test]
+    fn lateral_offset_is_positive_to_the_left_in_both_traffic_rules() {
+        use crate::geom::Vec2;
+        use crate::network::{LaneSpec, LinkSpec, NetworkBuilder, NodeControl};
+        for lht in [false, true] {
+            let mut p = crate::Params::default();
+            p.sim.left_hand_traffic = lht;
+            let mut b = NetworkBuilder::new();
+            let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+            let c = b.add_node(Vec2::new(100.0, 0.0), NodeControl::Priority);
+            let link = b.add_link(LinkSpec::new(a, c, vec![LaneSpec::road()]));
+            let net = b.build(&p).expect("road builds");
+            let lane = net.links[link].lanes[0];
+            let mut sim = Simulation::new(net, p, 1);
+            let id = sim.spawn_vehicle_at(crate::vehicle::VehicleClass::Bicycle, vec![link], lane, 20.0, 0.0);
+            sim.vehicles[id].lat = -0.5; // towards the kerb
+            let bridge = ViewBridge::new(&sim);
+            let mut fv = v::FrameView::default();
+            bridge.fill_frame(&sim, &mut fv);
+            let ag = &fv.agents[0];
+            let off = ag.offset.expect("bicycle has a lane offset");
+            // The lane runs east, so "left" is +y: the drawn position and
+            // the offset must agree, and the kerb is on the right (RHT) or
+            // the left (LHT).
+            let centre_y = sim.net.lanes[lane].geom.point_at(20.0).y;
+            assert!((ag.y - centre_y - off).abs() < 0.05, "lht {lht}: y {} centre {centre_y} offset {off}", ag.y);
+            assert_eq!(off > 0.0, lht, "lht {lht}: offset {off}");
         }
     }
 }
