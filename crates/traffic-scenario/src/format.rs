@@ -201,7 +201,7 @@ pub enum LaneType {
     Motor,
     /// Cycle lane: bicycles and e-scooters.
     Bike,
-    /// Bus lane: buses and bicycles.
+    /// Bus lane: buses, bicycles and e-scooters.
     Bus,
     /// Segregated tram track.
     Tram,
