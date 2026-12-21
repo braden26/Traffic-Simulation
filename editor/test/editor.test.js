@@ -70,6 +70,7 @@ const sandbox = {
   setTimeout: (fn, ms) => { if (!ms) fn(); return 0; },
   clearTimeout() {},
   atob: (b) => Buffer.from(b, "base64").toString("binary"),
+  Event: class { constructor(type) { this.type = type; } },
   WebAssembly,
 };
 sandbox.globalThis = sandbox;
@@ -468,6 +469,90 @@ check("lane types: the editor's default widths match the core", () => {
     const lane = net.lanes.find((l) => !l.connector && l.kind !== "sidewalk");
     assert.ok(Math.abs(lane.width - t.w) < 1e-6, `${type}: core ${lane.width}, editor ${t.w}`);
   }
+});
+
+const canvasOn = (type, ev) => { for (const f of document.getElementById("canvas").listeners[type] || []) f(ev); };
+
+check("a class that does not exist is drawn as a car, and the class list shows it", () => {
+  const E = start();
+  E.open(JSON.stringify({ ...twoRoads(), vehicles: [{ class: "lorry", at: { road: "r1" }, lane: 0, pos: 0.5 }],
+    flows: [{ class: "lorry", from: { road: "r1" }, to: { road: "r2" }, per_hour: 60 }] }));
+  E.fit();
+  E.setTool("select");
+  // The hit test and the drawing of the vehicle (its centre is half a car behind its front).
+  pointer(E, "pointerdown", 97.6, -1.6);
+  pointer(E, "pointerup", 97.6, -1.6);
+  eq(E.selection, { type: "vehicle", i: 0 });
+  const opts = [];
+  const walk = (el) => { if (el.tagName === "OPTION") opts.push(el.attrs.value); for (const k of el.children || []) walk(k); };
+  walk(document.getElementById("props"));
+  assert.ok(opts.includes("lorry"), "the class list keeps the unknown class: " + opts.join(","));
+  if (core) assert.ok(errorsOf(E.scenario).length > 0, "the core reports the unknown class");
+});
+
+check("delete while a flow has its first click: the draft goes, the page still draws", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.fit();
+  E.select("road", 0);
+  E.setTool("flow");
+  E.click(100, -1.5);
+  assert.strictEqual(E.draft.tool, "flow");
+  key("Delete");
+  assert.strictEqual(E.scenario.roads.length, 1);
+  assert.strictEqual(E.draft, null);
+  pointer(E, "pointermove", 50, 50);
+});
+
+check("road tool: the right button does not finish a street (it pans)", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.fit();
+  E.setTool("road");
+  E.click(100, 50);
+  assert.ok(E.draft, "the street has its first click");
+  canvasOn("contextmenu", { preventDefault() {} });
+  assert.ok(E.draft, "the menu event leaves the street as it is");
+});
+
+check("road tool: Enter or a tool change takes back a street that has only its first click", () => {
+  for (const how of ["Enter", "tool"]) {
+    for (const [x, y, what] of [[100, 50, "new node"], [100, 0, "split"]]) {
+      const E = start();
+      E.scenario = twoRoads();
+      E.fit();
+      const before = JSON.stringify(E.scenario);
+      E.setTool("road");
+      E.click(x, y);
+      assert.notStrictEqual(JSON.stringify(E.scenario), before, `${what}: the first click changes the scenario`);
+      if (how === "Enter") key("Enter"); else E.setTool("select");
+      assert.strictEqual(JSON.stringify(E.scenario), before, `${how} after a ${what}: the scenario is as before`);
+      assert.strictEqual(E.draft, null);
+    }
+  }
+});
+
+check("station tool: a rail line with no length gets no station (no null position in the saved file)", () => {
+  const E = start();
+  E.open(JSON.stringify({ ...twoRoads(), rail_lines: [{ points: [[0, -50], [0, -50]] }] }));
+  E.fit();
+  E.setTool("station");
+  E.click(0, -50);
+  eq(E.scenario.rail_lines[0].stations, []);
+  const again = start(store.get("traffic-scenario-editor-v1"));
+  assert.strictEqual(again.backup, null, "the saved work opens again");
+});
+
+check("back to the editor: the playback stops", () => {
+  start();
+  const btn = document.getElementById("playBtn");
+  let clicks = 0;
+  btn.textContent = "Pause";
+  btn.click = () => { clicks++; btn.textContent = "Play"; };
+  document.getElementById("backBtn").onclick();
+  assert.strictEqual(clicks, 1);
+  document.getElementById("backBtn").onclick();
+  assert.strictEqual(clicks, 1, "no click when the viewer does not play");
 });
 
 check("the examples load clean in the core (as the editor opens them)", () => {

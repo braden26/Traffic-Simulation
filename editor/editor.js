@@ -24,6 +24,9 @@
   const CLASSES = ["car", "truck", "bus", "tram", "bicycle", "escooter"];
   const CLASS_SIZE = { car: [4.7, 1.8], truck: [10, 2.5], bus: [12, 2.55], tram: [30, 2.65], bicycle: [1.9, 0.6], escooter: [1.2, 0.5] };
   const CLASS_COLOUR = { car: "#5aa9ff", truck: "#c58cff", bus: "#ff9d4d", tram: "#ffd24d", bicycle: "#5ad17a", escooter: "#4de0d0" };
+  // A file can name a class that does not exist (the check reports it): draw it as a grey car.
+  const sizeOf = (c) => CLASS_SIZE[c || "car"] || CLASS_SIZE.car;
+  const colourOf = (c) => CLASS_COLOUR[c || "car"] || "#9aa3ad";
   const TEMPLATES = {
     street: { label: "Street 1+1, 40 km/h", forward: [{ type: "road", speed_kmh: 40 }], backward: "same", sidewalk: 2.5 },
     avenue: { label: "Avenue 2+2, 50 km/h", forward: [{ type: "road" }, { type: "motor" }], backward: "same", sidewalk: 3, priority: 1 },
@@ -479,7 +482,7 @@
       const v = S.vehicles[i];
       const pose = refPose(v.at, v.lane || 0, v.pos);
       if (!pose) continue;
-      const [l] = CLASS_SIZE[v.class || "car"];
+      const [l] = sizeOf(v.class);
       const c = sub(pose.p, mul(pose.dir, l / 2));
       if (dist(p, c) < Math.max(l / 2, PX(8))) return i;
     }
@@ -638,6 +641,7 @@
     if (!sel) return;
     const o = objectOf(sel);
     if (!o) return;
+    draft = null; // a draft can refer to what goes (the start road of a flow, a road of a line)
     let msgs = [];
     edit(() => {
       switch (sel.type) {
@@ -762,7 +766,9 @@
   let pinch = null;
   function localXY(e) { const r = canvas.getBoundingClientRect(); return V(e.clientX - r.left, e.clientY - r.top); }
 
-  canvas.addEventListener("contextmenu", (e) => { e.preventDefault(); finishDraft(); });
+  // The right button pans (as the middle one does). It does not finish a draft:
+  // on some systems the menu event comes at the press, before the drag.
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, localXY(e));
@@ -1046,7 +1052,10 @@
     if (i < 0) return toast("Click on a rail line.");
     const r = S.rail_lines[i];
     const pts = r.points.map(P);
-    const pos = round4(project(pts, w).s / polyLen(pts));
+    const L = polyLen(pts);
+    // A position of 0/0 would be saved as null, and the saved work could not be opened again.
+    if (!(L > 0)) return toast("This rail line has no length: move its points apart first.");
+    const pos = round4(project(pts, w).s / L);
     edit(() => {
       r.stations = r.stations || [];
       r.stations.push({ name: "Station " + (r.stations.length + 1), pos });
@@ -1056,6 +1065,9 @@
   }
   function finishDraft() {
     if (!draft) return;
+    // A street with only its first click has nothing to finish: take the click back
+    // (as Esc does), so that Enter, a double-click or a tool change leave no lone node.
+    if (draft.tool === "road" && !(draft.shape && draft.shape.length)) { cancelRoad(); return; }
     const d = draft;
     draft = null;
     if (d.tool === "road" && d.shape && d.shape.length) {
@@ -1100,14 +1112,13 @@
     drawGrid(W, H);
     const bad = badObjects();
     if (built && $("optBuilt").checked) drawBuilt();
-    for (const r of S.rail_lines) drawRail(r, false);
     const a = toWorld(0, H), b = toWorld(W, 0);
     const view = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
     S.roads.forEach((r, i) => {
       const g = geo(r);
       if (g && boxesMeet(g.box, view)) drawRoad(r, g, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i));
     });
-    S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i));
+    S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i, bad.has("lines:" + i)));
     S.rail_lines.forEach((r, i) => drawRail(r, sel && sel.type === "rail" && sel.i === i, bad.has("rail_lines:" + i)));
     S.nodes.forEach((n, i) => drawNode(n, sel && sel.type === "node" && sel.i === i, bad.has("nodes:" + i)));
     S.stops.forEach((st, i) => drawStop(st, sel && sel.type === "stop" && sel.i === i, bad.has("stops:" + i)));
@@ -1274,10 +1285,10 @@
     if (cam.scale > 1.5) { ctx.fillStyle = "#c9ced6"; ctx.font = "11px system-ui"; ctx.fillText(st.name || st.id, m.x + 10, m.y + 4); }
   }
   const LINE_COLOURS = ["#ff9d4d", "#ffd24d", "#e06bd6", "#4de0d0", "#a0e05a", "#ff6b6b"];
-  function drawLine(l, i, selected) {
-    const col = LINE_COLOURS[i % LINE_COLOURS.length];
+  function drawLine(l, i, selected, bad) {
+    const col = bad ? "#ff5a5a" : LINE_COLOURS[i % LINE_COLOURS.length];
     ctx.save();
-    ctx.globalAlpha = selected ? 1 : 0.6;
+    ctx.globalAlpha = selected || bad ? 1 : 0.6;
     for (const ref of l.route) {
       const r = roadById(ref.road);
       if (!r) continue;
@@ -1322,7 +1333,7 @@
     let s = toScreen(q.a); ctx.moveTo(s.x, s.y);
     for (let t = 0.05; t <= 1.0001; t += 0.05) { s = toScreen(bez(q, t)); ctx.lineTo(s.x, s.y); }
     ctx.lineWidth = selected ? 3 : 1.5;
-    ctx.strokeStyle = bad ? "#ff5a5a" : selected ? "#5aa9ff" : CLASS_COLOUR[f.class || "car"];
+    ctx.strokeStyle = bad ? "#ff5a5a" : selected ? "#5aa9ff" : colourOf(f.class);
     const focus = selected || bad || tool === "flow";
     ctx.globalAlpha = focus ? 1 : 0.3;
     ctx.setLineDash([5, 4]); ctx.stroke(); ctx.setLineDash([]);
@@ -1352,12 +1363,12 @@
   function drawVehicle(v, selected, bad) {
     const pose = refPose(v.at, v.lane || 0, v.pos);
     if (!pose) return;
-    const [l, w] = CLASS_SIZE[v.class || "car"];
+    const [l, w] = sizeOf(v.class);
     const c = toScreen(sub(pose.p, mul(pose.dir, l / 2)));
     const a = Math.atan2(-pose.dir.y, pose.dir.x);
     const L = Math.max(6, l * cam.scale), Wd = Math.max(3, w * cam.scale);
     ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(a);
-    ctx.fillStyle = CLASS_COLOUR[v.class || "car"];
+    ctx.fillStyle = colourOf(v.class);
     ctx.fillRect(-L / 2, -Wd / 2, L, Wd);
     ctx.fillStyle = "#fff"; ctx.fillRect(L / 2 - Math.max(1.5, L * 0.12), -Wd / 2, Math.max(1.5, L * 0.12), Wd);
     if (selected || bad) { ctx.lineWidth = 2; ctx.strokeStyle = bad ? "#ff5a5a" : "#ffffff"; ctx.strokeRect(-L / 2 - 2, -Wd / 2 - 2, L + 4, Wd + 4); }
@@ -1402,9 +1413,11 @@
         for (const q of draft.shape || []) { const s = toScreen(P(q)); ctx.fillRect(s.x - 3, s.y - 3, 6, 6); }
       }
     } else if (draft.tool === "flow" || draft.tool === "ped") {
-      const a = draft.tool === "flow" ? refPose(draft.from, 0, 0.15).p : P(draft.from);
-      const s = toScreen(a), e = toScreen(hover);
-      ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(e.x, e.y); ctx.stroke();
+      const q = draft.tool === "flow" ? refPose(draft.from, 0, 0.15) : { p: P(draft.from) };
+      if (q) {
+        const s = toScreen(q.p), e = toScreen(hover);
+        ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(e.x, e.y); ctx.stroke();
+      }
     } else if (draft.tool === "rail") {
       path([...draft.points.map(P), snapPt(hover)]); ctx.stroke();
     } else if (draft.tool === "line") {
@@ -1486,7 +1499,10 @@
     }`;
   function makeWorker(body) {
     const url = URL.createObjectURL(new Blob([WORKER_LIB + body], { type: "text/javascript" }));
-    try { return new Worker(url); } finally { URL.revokeObjectURL(url); }
+    const w = new Worker(url);
+    // Not at once: some browsers (older Safari) load the script after the constructor returns.
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return w;
   }
   function checkWorkerSource() {
     return `
@@ -1509,9 +1525,9 @@
     const st = $("checkState");
     if (!wasm) {
       $("runBtn").disabled = true;
-      st.innerHTML = window.TRAFFIC_WASM_MISSING
-        ? 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.'
-        : wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
+      if (window.TRAFFIC_WASM_MISSING) st.innerHTML = 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.';
+      // The browser's error text is not HTML.
+      else st.textContent = wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
       return Promise.resolve();
     }
     const network = $("optBuilt").checked;
@@ -1548,6 +1564,7 @@
     if (m.error) {
       problems = [{ severity: "error", path: "", message: "The core stopped with an internal error: " + m.error + ". This is a core fault; please report the scenario file." }];
       problemsText = req.text;
+      built = null; // the lanes of an older version
       chk.lastKey = null;
     } else {
       problems = m.report.problems;
@@ -1659,6 +1676,8 @@
     return opts.some((o) => o[0] === v) ? opts : [...opts, [v, refName(ref) + " (not usable)"]];
   };
   const classOptions = (list = CLASSES) => list.map((c) => [c, c]);
+  // The class list for an object, with its class added when the class does not exist.
+  const classesFor = (c) => (CLASS_SIZE[c] ? classOptions() : [...classOptions(), [c, c + " (not a class)"]]);
 
   function renderSide() {
     const box = $("props");
@@ -1686,7 +1705,8 @@
         } else {
           out.push(h("div", { class: "muted" }, "Drag to draw a curved road. Or click to start, click empty ground to add curve points, and click a node or a road (or press Enter) to end it. No grid snap."));
         }
-        if (draft && draft.tool === "road") out.push(h("div", { class: "row" }, h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Enter)"),
+        if (draft && draft.tool === "road") out.push(h("div", { class: "row" },
+          draft.shape && draft.shape.length ? h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Enter)") : null,
           h("button", { onclick: cancelRoad }, "Cancel (Esc)")));
         break;
       case "vehicle":
@@ -1783,7 +1803,7 @@
       }
       case "vehicle":
         return [h("h2", {}, `Vehicle ${s.i + 1}`),
-          row("Class", selectEl(o.class || "car", classOptions(), (v) => edit(() => (o.class = v)))),
+          row("Class", selectEl(o.class || "car", classesFor(o.class || "car"), (v) => edit(() => (o.class = v)))),
           row("On", h("span", {}, `${refName(o.at)}, lane ${o.lane || 0}`)),
           row("Position", num(o.pos, (v) => (o.pos = Math.min(1, Math.max(0, v || 0))), { min: 0, max: 1, step: 0.01 })),
           row("Speed km/h", num(o.speed_kmh || 0, (v) => (o.speed_kmh = Math.max(0, v || 0)), { min: 0 })),
@@ -1791,7 +1811,7 @@
           h("div", { class: "muted" }, "Drag the vehicle to move it."), del];
       case "flow": case "trip":
         return [h("h2", {}, s.type === "flow" ? `Flow ${s.i + 1}` : `Trip ${s.i + 1}`),
-          row("Class", selectEl(o.class || "car", classOptions(), (v) => edit(() => (o.class = v)))),
+          row("Class", selectEl(o.class || "car", classesFor(o.class || "car"), (v) => edit(() => (o.class = v)))),
           row("From", selectEl(o.from.road + "|" + dirOf(o.from), withRef(refOptions(o.class || "car").slice(1), o.from), (v) => edit(() => (o.from = parseRef(v))))),
           row("To", selectEl(o.to.road + "|" + dirOf(o.to), withRef(refOptions(o.class || "car").slice(1), o.to), (v) => edit(() => (o.to = parseRef(v))))),
           s.type === "flow" ? row("Vehicles/h", num(o.per_hour, (v) => (o.per_hour = Math.max(0, v || 0)), { min: 0 })) : row("Depart s", num(o.depart || 0, (v) => (o.depart = Math.max(0, v || 0)))),
@@ -1934,7 +1954,7 @@
         }
         if (x.tw_finish() !== 0) throw new Error(out(x));
         const rec = out(x);
-        x.tw_summary();
+        if (x.tw_summary() !== 0) throw new Error(out(x));
         postMessage({ kind: "done", recording: rec, summary: JSON.parse(out(x)) });
       } catch (e) { postMessage({ kind: "error", message: fault(x, e) }); }
     };`;
@@ -1970,6 +1990,8 @@
     $("runBox").style.display = "none";
   }
   function showPlay(on) {
+    // Back in the editor, stop the playback: the hidden viewer would draw each frame.
+    if (!on && $("playBtn").textContent === "Pause") $("playBtn").click();
     $("edit").style.display = on ? "none" : "grid";
     $("play").style.display = on ? "grid" : "none";
     window.dispatchEvent(new Event("resize"));
@@ -2003,7 +2025,8 @@
   $("runCancel").onclick = stopWorker;
   $("backBtn").onclick = () => showPlay(false);
   $("dlRec").onclick = () => lastRecording && download(fileName() + ".jsonl", lastRecording, "application/x-ndjson");
-  $("optBuilt").onchange = () => { runCheck(); };
+  // The lanes come with a check; to hide them, a new check is not necessary.
+  $("optBuilt").onchange = () => { if ($("optBuilt").checked) runCheck(); else draw(); };
   for (const ex of window.TRAFFIC_EXAMPLES || []) $("exampleSel").append(h("option", { value: ex.file }, ex.name));
   $("exampleSel").onchange = (e) => {
     const ex = (window.TRAFFIC_EXAMPLES || []).find((x) => x.file === e.target.value);

@@ -23,7 +23,7 @@ save, but the editor cannot check or run. Rebuild after a change to the core.
 | Tool | Key | Use |
 |---|---|---|
 | Select | V | Select an object to edit it in the side panel. Drag nodes, bend points, vehicles and walking end points. Drag empty space to pan. Del deletes. |
-| Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. After each street the tool stops building: drag to move the camera, then click a node (or empty ground) to start the next street. In free form, a drag that starts on a node or road draws a curved street; a drag on empty ground moves the camera. Esc cancels a street. |
+| Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. After each street the tool stops building: drag to move the camera, then click a node (or empty ground) to start the next street. In free form, a drag that starts on a node or road draws a curved street; a drag on empty ground moves the camera. Esc cancels a street. A street that has only its first click has nothing to finish: Enter, a double-click or another tool also takes that click back (with its node or split). |
 | Vehicle | C | Click a lane to place a vehicle at time 0 (front at the click point). Set its destination in the side panel. |
 | Flow | D | Click the lanes where vehicles enter, then the lanes where they leave. **Add flows between all road ends** makes demand for the whole network in one click. |
 | Walk | P | Click a start and an end point near sidewalks. Points snap to the nearest sidewalk end within 40 m. |
@@ -32,7 +32,8 @@ save, but the editor cannot check or run. Rebuild after a change to the core.
 | Rail | M | Click the points of a metro line; Enter (or Esc) finishes. Trains run out to the last point and back on a second track. A double-click on a point adds it once. |
 | Station | T | Click a rail line to add a station. |
 
-F fits the view, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+S saves. The editor
+F fits the view, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+S saves. A drag with
+the right or middle button moves the camera in every tool. The editor
 keeps your work in the browser between visits. **Show built lanes** draws the
 lanes, junction paths and sidewalks exactly as the core builds them.
 
@@ -50,6 +51,9 @@ nearby, placed vehicles that overlap, roads too short for their junctions,
 two nodes at one place, rail lines that turn back on themselves or cross
 (all rail lines are on one level), and flows or trips that start after the
 end of the run. While a new check runs, the old problems show dimmed.
+Objects with errors show red on the map (bus and tram lines too). A vehicle
+or flow with a class that does not exist shows grey; pick a class in the
+side panel.
 
 If the core itself fails (a fault in the core, not in the scenario), the
 problem list shows "internal error" with the file and line in the core where
@@ -82,7 +86,7 @@ In Rust: `traffic_scenario::load(&traffic_scenario::parse(&text)?, Params::defau
 
 ```
 node editor/test/editor.test.js      # editor logic in Node (no browser); uses sim-wasm.js when it is built
-cargo test -p traffic-scenario       # loader, including random scenarios that must never panic
+cargo test -p traffic-scenario       # loader
 ```
 
 The editor test runs `editor.js` with a small stand-in DOM. It edits
