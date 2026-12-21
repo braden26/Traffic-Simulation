@@ -1,11 +1,14 @@
 //! Checks a live run with demand changes, as a page user makes them:
 //! footprint overlaps (`find_overlaps`) every second and the fault counters.
 //! Incidents (lane blocks and street closures) are placed after the first
-//! level and cleared after the third.
+//! level and cleared after the third. The view moves every minute over
+//! parts of the network, with the fast model outside it (as on the page
+//! when the user pans), so vehicles go into and out of the fast model.
 //!
 //! cargo run --release -p traffic-live --example live_check -- [scenario 0|1] [seconds per level] [levels...]
 
 use traffic_live::{LiveRun, Scenario};
+use traffic_sim::geom::Vec2;
 use traffic_view_api::find_overlaps;
 
 fn main() {
@@ -18,6 +21,30 @@ fn main() {
         levels = vec![0.4, 1.4, 0.1, 1.0];
     }
     let mut run = LiveRun::new(sc, 2026);
+    let (mut lo, mut hi) = (
+        Vec2::new(f64::INFINITY, f64::INFINITY),
+        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for l in &run.city.sim.net.lanes {
+        for p in l.geom.points() {
+            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+        }
+    }
+    let at = |fx: f64, fy: f64| Vec2::new(lo.x + fx * (hi.x - lo.x), lo.y + fy * (hi.y - lo.y));
+    // Views as fractions of the network bounds: four quarters, a strip,
+    // the whole network and a far corner.
+    let views = [
+        [0.0, 0.0, 0.5, 0.5],
+        [0.5, 0.5, 1.0, 1.0],
+        [0.3, 0.0, 0.6, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.5, 0.0, 1.0, 0.5],
+        [0.0, 0.5, 0.5, 1.0],
+        [0.9, 0.9, 1.0, 1.0],
+    ];
+    let mut minute = 0usize;
+    let mut max_fast = 0usize;
     let mut faults = 0usize;
     for (n, &k) in levels.iter().enumerate() {
         run.city.sim.set_demand_scale(k);
@@ -55,7 +82,13 @@ fn main() {
             run.city.sim.clear_incidents();
         }
         for _ in 0..each as usize {
+            if (run.city.sim.time / 60.0) as usize >= minute {
+                let f = views[minute % views.len()];
+                run.set_view(Some((at(f[0], f[1]), at(f[2], f[3]))), true);
+                minute += 1;
+            }
             run.advance(1.0);
+            max_fast = max_fast.max(run.city.sim.meso_vehicles());
             let ov = find_overlaps(&run.frame());
             if !ov.is_empty() && faults < 10 {
                 eprintln!("t {:.1}: overlaps {:?}", run.city.sim.time, ov);
@@ -64,9 +97,10 @@ fn main() {
         }
         let s = run.stats();
         eprintln!(
-            "scale {k}: t {:.0} cars {} peds {} mean car speed {:.1} km/h, stopped {:.0} %, arrived {}",
+            "scale {k}: t {:.0} cars {} (fast model {}) peds {} mean car speed {:.1} km/h, stopped {:.0} %, arrived {}",
             s.t,
             s.cars,
+            s.fast_model_vehicles,
             s.pedestrians,
             s.car_mean_speed * 3.6,
             s.cars_stopped_share * 100.0,
@@ -74,8 +108,14 @@ fn main() {
         );
     }
     let st = &run.city.sim.stats;
-    eprintln!("footprint overlaps {faults}; {st:?}");
+    eprintln!("footprint overlaps {faults}; up to {max_fast} vehicles in the fast model; {st:?}");
     assert_eq!(faults, 0);
+    assert!(max_fast > 0, "the fast model was not used");
+    assert_eq!(
+        st.spawned,
+        st.arrived + run.city.sim.active_vehicles() as u64 + st.teleported,
+        "vehicles lost"
+    );
     assert_eq!(
         (
             st.overlaps,

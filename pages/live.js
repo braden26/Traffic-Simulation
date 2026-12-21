@@ -35,10 +35,16 @@
           x.tl_time_of_day(m.tod.on, m.tod.clock, m.tod.rate);
           x.tl_profile();
           postMessage({ type: "profile", profile: text() });
+          // Warm-up: with the fast model on, every street runs in it (no
+          // street is on the screen yet), then all come back to full detail
+          // before the first frame. The page then sends the real view.
+          x.tl_fast_model(m.fast);
+          if (m.fast) x.tl_view(1e9, 1e9, 1e9, 1e9);
           for (let t = 0; t < m.warmUp; t += 10) {
             x.tl_advance(Math.min(10, m.warmUp - t));
             postMessage({ type: "progress", t: Math.min(m.warmUp, t + 10), of: m.warmUp });
           }
+          if (m.fast) x.tl_view(-1e9, -1e9, 1e9, 1e9);
           x.tl_network();
           postMessage({ type: "network", network: text() });
           postMessage(frame());
@@ -51,6 +57,10 @@
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
           x.tl_time_of_day(m.on, m.clock, m.rate);
+        } else if (m.cmd === "view") {
+          x.tl_view(m.x0, m.y0, m.x1, m.y1);
+        } else if (m.cmd === "fast") {
+          x.tl_fast_model(m.on);
         } else if (m.cmd === "step") {
           x.tl_advance(m.seconds);
           postMessage(frame());
@@ -72,6 +82,7 @@
   // ------------------------------------------------------------ state
   let worker = null, runId = 0;
   let started = false;   // network and first frame are in the viewer
+  let sentView = null, sentAt = -1e9; // last view sent to the core (fast model)
   let inFlight = 0;      // step requests not answered yet
   let lastT = 0;         // time of the newest frame
   let shownT = 0;        // time on the screen
@@ -104,7 +115,8 @@
     // With time of day on, the warm-up ends at the chosen start time.
     const tod = todSetting();
     if (tod.on) tod.clock = (tod.clock - C.warmUp * tod.rate + 86400 * 1000) % 86400;
-    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, tod, warmUp: C.warmUp }, [copy.buffer]);
+    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0 }, [copy.buffer]);
+    sentView = null;
     $("seed").textContent = seed;
   }
 
@@ -163,6 +175,7 @@
     }
     lastTs = ts;
     drawIncidents();
+    sendView(ts);
     // Keep frames a little ahead of the shown time. Above 4x, frames are
     // further apart (the viewer interpolates between them).
     const dt = FRAME_DT * Math.max(1, speed / 4);
@@ -177,6 +190,25 @@
     $("liveState").textContent = !playing ? "paused" : behind ? "the simulation is at its speed limit" : live ? "live" : "replay";
     $("liveState").className = behind && playing ? "bad" : "muted";
   }
+
+  // ------------------------------------------------------------ fast model
+  // The core runs the streets off the screen in a fast queue model. The page
+  // tells it what is on the screen (at most 4 times a second, and only
+  // after the view has moved by a tenth of its size).
+  function sendView(ts) {
+    if (!started || ts - sentAt < 250) return;
+    const r = $("view").getBoundingClientRect(), cam = TV.debugCam();
+    if (!r.width || !r.height) return;
+    const hw = r.width / 2 / cam.scale, hh = r.height / 2 / cam.scale;
+    const v = { x0: cam.x - hw, y0: cam.y - hh, x1: cam.x + hw, y1: cam.y + hh };
+    const tol = 0.1 * Math.min(v.x1 - v.x0, v.y1 - v.y0);
+    if (sentView && ["x0", "y0", "x1", "y1"].every((k) => Math.abs(v[k] - sentView[k]) < tol)) return;
+    sentView = v; sentAt = ts;
+    worker.postMessage(Object.assign({ cmd: "view" }, v));
+  }
+  $("fastModel").onchange = () => {
+    if (worker && started) worker.postMessage({ cmd: "fast", on: $("fastModel").checked ? 1 : 0 });
+  };
 
   // ------------------------------------------------------------ statistics
   function sample(s) {
@@ -210,6 +242,7 @@
       ["Simulated time", clock(s.t)],
       ...(s.clock >= 0 ? [["Time of day", hhmm(s.clock)], ["Demand now", `${fmt(s.demand_factor, 2)} × normal`]] : []),
       ["Vehicles on the streets", fmt(veh)],
+      ...($("fastModel").checked ? [["  off screen, in the fast model", fmt(s.fast_model_vehicles || 0)]] : []),
       ["  cars", fmt(s.cars)],
       ["  buses and trams", fmt(s.buses + s.trams)],
       ["  bicycles and e-scooters", fmt(s.bikes + s.scooters)],

@@ -42,6 +42,7 @@ PAGES = {
             "faster than the limit, as speed surveys on US arterials show. Time of day makes the demand follow a "
             "24-hour pattern (traffic into Manhattan): low at night, peaks at 8:00 and 17:00. "
             "Incident: block a lane or close a street with a tap, and see the queue grow and drivers go around. "
+            "Streets off the screen run in a fast queue model (the same capacity and speeds). "
             "The scrub bar goes back over the last 5 minutes. Drag to move "
             "the map, pinch or use + and − to zoom, tap a road user to follow it."
         ),
@@ -77,7 +78,8 @@ PAGES = {
             "is more than the grid can carry and queues grow. Time of day makes the demand follow the 24-hour pattern "
             "of traffic into Manhattan (NYC DOT counts): the evening peak is 1.4 × the midday demand. Each driver has "
             "an own desired speed. Incident: block a lane or close a street with a tap. The scrub bar goes back over "
-            "the last 5 minutes. A computer is "
+            "the last 5 minutes. When you zoom in, the streets off the screen run in a fast queue model (the same "
+            "capacity and speeds), so the page runs about two times faster. A computer is "
             "best: at 1 × demand 3,000 to 4,000 road users move at once."
         ),
         "markings": MARK_US_FIRST,

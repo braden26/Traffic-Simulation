@@ -31,6 +31,9 @@ use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+mod meso;
+pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
+
 /// One entry of the per-lane occupancy index.
 #[derive(Clone, Copy, Debug)]
 pub struct Occ {
@@ -166,6 +169,8 @@ pub struct Simulation {
     /// union of the modes of those connectors. Derived from `net` in `new`;
     /// the network topology does not change after that.
     reach: Vec<Vec<(LinkId, ModeMask)>>,
+    /// Mesoscopic level of detail (`set_meso_links`, `set_meso_view`).
+    pub(crate) meso: meso::Meso,
 }
 
 /// A transit vehicle prepares its lane for the next stop when the stop is
@@ -215,6 +220,7 @@ impl Simulation {
             })
             .collect();
         Simulation {
+            meso: meso::Meso::new(nlinks),
             reach,
             params,
             signals,
@@ -396,6 +402,7 @@ impl Simulation {
         // Spawn on the occupancy after the move (insert_vehicle adds the new
         // vehicles to it).
         self.rebuild_occupancy();
+        self.meso_step(dt);
         self.spawn();
         let t = self.time;
         self.rail.step(dt, t, &self.params, self.seed);
@@ -411,8 +418,9 @@ impl Simulation {
         }
     }
 
+    /// Vehicles on the road: in the micro model and in meso queues.
     pub fn active_vehicles(&self) -> usize {
-        self.vehicles.iter().filter(|v| v.alive).count()
+        self.vehicles.iter().filter(|v| v.alive).count() + self.meso.count()
     }
 
     pub fn active_peds(&self) -> usize {
@@ -435,6 +443,7 @@ impl Simulation {
         for t in &self.rail.trains {
             words.extend([t.pos.to_bits(), t.v.to_bits()]);
         }
+        self.meso_hash_words(&mut words);
         hash_words(&words)
     }
 
@@ -1093,6 +1102,17 @@ impl Simulation {
                     }
                 }
             }
+            // A full meso link ahead that this vehicle would join: stop at its
+            // entry (only when that is comfortable; a vehicle that cannot
+            // stop joins the queue anyway).
+            if !l.is_connector() {
+                if let Some(stop) = self.meso_entry_stop(id, lane, k) {
+                    let dist = base + stop;
+                    if dist > 0.05 && speed * speed / (2.0 * dist) <= p.b {
+                        emit_stop(dist, 0.0, &mut acc);
+                    }
+                }
+            }
             // Conflict areas ahead (safety net for the reservation logic): stop
             // before a zone that is occupied, or that a committed user of the
             // other path will reach first while our windows overlap.
@@ -1572,6 +1592,14 @@ impl Simulation {
     pub fn add_incident(&mut self, lane: LaneId, s: f64) -> Result<VehicleId, String> {
         let l = &self.net.lanes[lane];
         let Some(link) = l.link else { return Err("incidents go on a link lane, not inside a junction".into()) };
+        // A meso link goes back to the micro model first (the incident needs
+        // the vehicles on its lanes).
+        if self.meso.links[link].on {
+            let mut on: Vec<bool> = self.meso.links.iter().map(|m| m.on).collect();
+            on[link] = false;
+            self.set_meso_links(&on);
+        }
+        let l = &self.net.lanes[lane];
         if !l.allows(crate::network::modes::CAR) {
             return Err("the lane is not for cars".into());
         }

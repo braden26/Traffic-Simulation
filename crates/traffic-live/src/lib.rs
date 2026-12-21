@@ -20,6 +20,11 @@
 //!    nearest to (x, y) m (within 4 m); whole = 1 blocks every car lane of
 //!    that street (direction) and closes it. Returns the number placed, or 0
 //!    (output = the reason as JSON text). `tl_clear_incidents()`.
+//!    `tl_view(x0, y0, x1, y1)`: the part of the network on screen (m).
+//!    `tl_fast_model(on)`: on = 1 runs the links outside the view (plus
+//!    [`VIEW_MARGIN`]) in the fast queue model (`Simulation::set_meso_view`);
+//!    on = 0 runs every link in the full model. Default: on, with no view
+//!    yet (all links full until the first `tl_view`).
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -34,6 +39,7 @@ use std::cell::RefCell;
 use std::sync::Once;
 
 use traffic_sim::demand::DemandProfile;
+use traffic_sim::geom::Vec2;
 use traffic_sim::scenarios::DemoCity;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
@@ -42,6 +48,10 @@ use traffic_view_api::{round_frame, FrameView, NetworkView};
 
 /// Demand runs to this time (s): 30 days, longer than any page visit.
 pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
+
+/// Links within this distance (m) of the view stay in the full model, so
+/// that vehicles near the edge of the screen do not come and go.
+pub const VIEW_MARGIN: f64 = 60.0;
 
 /// The scenarios a page can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +74,10 @@ impl Scenario {
 pub struct LiveRun {
     pub city: DemoCity,
     pub bridge: ViewBridge,
+    /// Fast queue model outside the view.
+    pub fast_model: bool,
+    /// The view: lower-left and upper-right corners (m).
+    pub view: Option<(Vec2, Vec2)>,
 }
 
 /// One incident for the page: where to draw its marker.
@@ -98,7 +112,8 @@ pub struct LiveStats {
     pub scooters: usize,
     pub trucks: usize,
     pub pedestrians: usize,
-    /// Mean speed of the cars in the network now (m/s).
+    /// Mean speed of the cars in the network now (m/s); a car in the fast
+    /// model counts with its link length over its planned time on the link.
     pub car_mean_speed: f64,
     /// Share of cars in the network that are slower than 1 m/s.
     pub cars_stopped_share: f64,
@@ -109,6 +124,10 @@ pub struct LiveStats {
     pub boardings: u64,
     /// Mean travel time of the vehicles that arrived (s).
     pub mean_trip_time: f64,
+    /// Vehicles in the fast queue model now (in the class counts too).
+    pub fast_model_vehicles: usize,
+    /// Links in the fast model now.
+    pub fast_model_links: usize,
     /// Incidents now (broken-down cars).
     pub incidents: Vec<IncidentView>,
     /// Fault counters (must stay 0).
@@ -126,7 +145,21 @@ impl LiveRun {
             Scenario::Midtown => manhattan::midtown(p, seed, DEMAND_UNTIL),
         };
         let bridge = ViewBridge::new(&city.sim);
-        LiveRun { city, bridge }
+        LiveRun {
+            city,
+            bridge,
+            fast_model: true,
+            view: None,
+        }
+    }
+
+    /// Set the view and the fast-model switch, and choose the links of the
+    /// fast model from them.
+    pub fn set_view(&mut self, view: Option<(Vec2, Vec2)>, fast_model: bool) {
+        self.view = view;
+        self.fast_model = fast_model;
+        let v = if fast_model { view } else { None };
+        self.city.sim.set_meso_view(v, VIEW_MARGIN);
     }
 
     pub fn network(&self) -> &NetworkView {
@@ -259,17 +292,28 @@ impl LiveRun {
                     }
                 })
                 .collect(),
+            fast_model_vehicles: sim.meso_vehicles(),
+            fast_model_links: (0..sim.net.links.len()).filter(|&l| sim.is_meso(l)).count(),
             overlaps: sim.stats.overlaps,
             conflict_overlaps: sim.stats.conflict_overlaps,
             ped_conflicts: sim.stats.ped_conflicts,
         };
         let (mut sum, mut stopped) = (0.0, 0usize);
-        for v in sim.vehicles.iter().filter(|v| v.alive) {
-            match v.class {
+        let meso = (0..sim.net.links.len())
+            .flat_map(|l| sim.meso_link_vehicles(l))
+            .map(|(_, c, _, v)| (c, v));
+        for (class, v) in sim
+            .vehicles
+            .iter()
+            .filter(|v| v.alive)
+            .map(|v| (v.class, v.v))
+            .chain(meso)
+        {
+            match class {
                 VehicleClass::Car => {
                     s.cars += 1;
-                    sum += v.v;
-                    if v.v < 1.0 {
+                    sum += v;
+                    if v < 1.0 {
                         stopped += 1;
                     }
                 }
@@ -414,6 +458,44 @@ pub extern "C" fn tl_profile() -> u32 {
     let out = serde_json::to_vec(&DemandProfile::manhattan().hourly.to_vec()).unwrap();
     STATE.with(|s| s.borrow_mut().out = out);
     0
+}
+
+/// The view on screen; see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_view(x0: f64, y0: f64, x1: f64, y1: f64) -> u32 {
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return 1;
+    }
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            let fast = run.fast_model;
+            run.set_view(
+                Some((
+                    Vec2::new(x0.min(x1), y0.min(y1)),
+                    Vec2::new(x0.max(x1), y0.max(y1)),
+                )),
+                fast,
+            );
+            0
+        }
+        None => 2,
+    })
+}
+
+/// Fast model outside the view on (1) or off (0).
+#[no_mangle]
+pub extern "C" fn tl_fast_model(on: u32) -> u32 {
+    if on > 1 {
+        return 1;
+    }
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            let view = run.view;
+            run.set_view(view, on == 1);
+            0
+        }
+        None => 2,
+    })
 }
 
 /// Run `seconds` more; returns the new time, or -1 without a run.

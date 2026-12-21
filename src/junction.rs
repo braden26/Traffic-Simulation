@@ -336,7 +336,9 @@ impl Simulation {
             .filter(|w| w.alive && w.id != id && w.v < jp.stop_speed.max(1.0))
             .filter_map(|w| w.reservation.filter(|r| r.0 == exit).map(|r| r.1))
             .sum();
-        let free = exit_len - used - reserved_slow;
+        // Vehicles in the meso model on the exit link use room too.
+        let meso = self.net.lanes[exit].link.map_or(0.0, |l| self.meso_used_per_lane(l));
+        let free = exit_len - used - reserved_slow - meso;
         if free < need {
             return None;
         }

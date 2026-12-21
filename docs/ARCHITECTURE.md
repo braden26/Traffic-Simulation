@@ -108,6 +108,29 @@ all car lanes of a link are blocked, the link is closed
 uses it choose a new route at once. `clear_incident`, `clear_incidents`,
 `incidents`, `link_closed`.
 
+Fast model for distant areas (`src/sim/meso.rs`, baseline Section 8.2):
+`set_meso_links` or `set_meso_view(view, margin)` puts links in a queue
+model of the link-transmission type. A vehicle that comes onto a meso link
+and goes on in meso links leaves the vehicle list once its rear is off the
+junction; it is due at the link end after the rest of the link at its own
+desired speed (plus the time lost speeding up). The meso fundamental diagram
+is the micro one: capacity 1,849 veh/h/ln (`MESO_SATURATION_FLOW`), storage
+length + s0 per vehicle, backward wave 6.5 m/s (space freed at the exit
+reaches the entry later). Between meso links a vehicle crosses in the queue
+model: green aspect after 2 s start-up lost time (HCM), capacity factors
+0.85 for near turns, 0.5 for far turns and from stop/yield approaches [D],
+room downstream (after 120 s without room it goes anyway, like the deadlock
+token). Into a micro link it comes back 40 m before the stop line
+(`MESO_TAIL`) where a gap check finds room, and crosses as a normal vehicle.
+A link that leaves the meso model puts its vehicles back where they have
+got to, where there is room. Signal detection counts due meso vehicles.
+Transit vehicles stay micro; links with stops or incidents stay micro.
+Meso vehicles do not meet pedestrians and do not take the random en-route
+re-route. Checks: `tests/meso.rs` (all-micro vs. meso on a 4x4 grid:
+trips +3 %, mean trip time -12 %; no footprint overlap while the view
+moves; determinism) and `live_check` (view moves every minute). Midtown
+with a 500 m x 400 m view: 2.2x faster.
+
 ## 4. Lane changes
 
 MOBIL (Kesting, Treiber, Helbing 2007) with a_thr 0.1, b_safe 3 (aggressive 4),
