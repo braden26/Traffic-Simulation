@@ -419,7 +419,8 @@
     "bike_bike_clearance": 0.3,
     "kerb_margin": 0.25,
     "lateral_speed": 0.6,
-    "cycle_lane_bias": 0.3
+    "cycle_lane_bias": 0.3,
+    "cycle_lane_exit_b_safe": 1.0
   },
   "transit": {
     "board_smart_card": 2.75,

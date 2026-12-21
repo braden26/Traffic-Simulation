@@ -165,7 +165,7 @@ impl Simulation {
         next_stop
     }
 
-    fn bay_exit_safe(&self, id: VehicleId) -> bool {
+    pub(crate) fn bay_exit_safe(&self, id: VehicleId) -> bool {
         let v = &self.vehicles[id];
         let mp = &self.params.mobil;
         for o in &self.occ[v.lane] {

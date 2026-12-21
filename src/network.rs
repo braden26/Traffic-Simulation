@@ -445,6 +445,10 @@ const MAX_SWEPT_CORNER_PUSH: f64 = 1.0;
 /// Shortest straight distance (m) between the two lane ends that a connector joins.
 const MIN_CONNECTOR_CHORD: f64 = 0.5;
 
+/// Overlap (m) of two lane bodies that still counts as side by side (the
+/// tolerance of the safety check).
+const OVERLAP_TOLERANCE: f64 = 0.05;
+
 /// Extra separation (m) before two diverging paths count as apart.
 const DIVERGE_SWING_MARGIN: f64 = 1.0;
 
@@ -460,6 +464,23 @@ pub fn acute_end_setback(cos: f64, h_self: f64, h_other: f64) -> f64 {
     let sin = (1.0 - cos * cos).sqrt();
     if cos <= 0.0 || sin < 10f64.to_radians().sin() {
         return 0.0;
+    }
+    h_other / sin + h_self * cos / sin + ACUTE_END_MARGIN
+}
+
+/// `acute_end_setback` for the two roads of a plain joint (a node with only
+/// two road ends): there nearly parallel ends are a road that folds back on
+/// itself, not two roads side by side, so the set-back grows without limit
+/// as the fold closes (infinite for a full fold: the build then fails as
+/// "too short").
+fn fold_back_setback(cos: f64, h_self: f64, h_other: f64) -> f64 {
+    let cos = cos.clamp(-1.0, 1.0);
+    let sin = (1.0 - cos * cos).sqrt();
+    if cos <= 0.0 {
+        return 0.0;
+    }
+    if sin < 1e-9 {
+        return f64::INFINITY;
     }
     h_other / sin + h_self * cos / sin + ACUTE_END_MARGIN
 }
@@ -689,7 +710,8 @@ impl Network {
                             let walk = |e: &RoadEnd| if crossing_nodes[n] { e.sidewalk_left.max(e.sidewalk_right) } else { 0.0 };
                             let hi = ei.half_left.max(ei.half_right) + walk(ei);
                             let hj = ej.half_left.max(ej.half_right) + walk(ej);
-                            t = t.max(acute_end_setback(far_dir(ei).dot(far_dir(ej)), hi, hj));
+                            let cos = far_dir(ei).dot(far_dir(ej));
+                            t = t.max(if ends.len() == 2 { fold_back_setback(cos, hi, hj) } else { acute_end_setback(cos, hi, hj) });
                         }
                         t
                     })
@@ -785,7 +807,12 @@ impl Network {
             // road that folds back on itself at a plain joint, leave no room
             // for a connector.
             let (pa, pc) = (net.lanes[a].geom.last(), net.lanes[c].geom.first());
-            if pa.distance(pc) < MIN_CONNECTOR_CHORD {
+            // A U-turn between two lanes whose ends are closer than their
+            // half widths: the two road ends overlap (a road that folds back
+            // too sharply), and connectors of a multi-lane fold-back cross.
+            let u_turn = net.classify_turn(net.lanes[a].geom.end_dir(), net.lanes[c].geom.start_dir()) == Turn::UTurn;
+            let body = (net.lanes[a].width + net.lanes[c].width) / 2.0 - OVERLAP_TOLERANCE;
+            if pa.distance(pc) < MIN_CONNECTOR_CHORD || (u_turn && pa.distance(pc) < body) {
                 let (il, ol) = (net.lanes[a].link.unwrap(), net.lanes[c].link.unwrap());
                 return Err(BuildError(format!(
                     "links {il} and {ol} meet at node {} with lane ends {:.2} m apart: no room for a connector \

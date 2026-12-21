@@ -7,6 +7,11 @@ use crate::network::{LaneId, Turn};
 use crate::sim::{Occ, Simulation};
 use crate::vehicle::{DriverType, Vehicle, VehicleId};
 
+/// Cycle-only lane: micro-vehicles and nothing else.
+fn cycle_only(m: crate::network::ModeMask) -> bool {
+    m & crate::network::modes::MICRO != 0 && m & !crate::network::modes::MICRO == 0
+}
+
 /// Seconds a stalled micro-vehicle keeps trying to finish a lane change.
 const MICRO_LC_GIVE_UP: f64 = 8.0;
 
@@ -179,9 +184,9 @@ impl Simulation {
                 if n_cost > cur_cost {
                     bias -= 0.5 * (n_cost - cur_cost) as f64;
                 }
+                // A rider who leaves a cycle lane for the traffic lane.
+                let leaves_cycle_lane = v.class.is_micro() && cycle_only(l.modes) && !cycle_only(nl.modes);
                 if v.class.is_micro() {
-                    let cycle_only =
-                        |m: crate::network::ModeMask| m & crate::network::modes::MICRO != 0 && m & !crate::network::modes::MICRO == 0;
                     let cb = self.params.cyclist.cycle_lane_bias;
                     bias += cb * (cycle_only(nl.modes) as i32 - cycle_only(l.modes) as i32) as f64;
                 }
@@ -190,7 +195,12 @@ impl Simulation {
                     (true, true) => MobilRule::ToKerb { a_bias: mp.a_bias },
                     (true, false) => MobilRule::ToCentre { a_bias: mp.a_bias },
                 };
-                let b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
+                let mut b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
+                // It swings out only where a motor vehicle behind need
+                // hardly brake (review R2).
+                if leaves_cycle_lane && nf.is_some_and(|o| !o.micro) {
+                    b_safe = b_safe.min(self.params.cyclist.cycle_lane_exit_b_safe);
+                }
                 let dec = MobilDecision {
                     politeness: v.driver.politeness,
                     b_safe: b_safe * self.params.weather.decel_factor,

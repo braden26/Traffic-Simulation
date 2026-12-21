@@ -364,10 +364,19 @@ pub struct CyclistParams {
     /// the pass (where a cycle lane exists, riders use it) [D].
     #[serde(default = "default_cycle_lane_bias")]
     pub cycle_lane_bias: f64,
+    /// Largest deceleration (m/s^2) that a rider who leaves a cycle lane
+    /// for a traffic lane makes a motor vehicle behind accept (MOBIL b_safe
+    /// for that change): riders swing out only into a clear gap [D].
+    #[serde(default = "default_cycle_lane_exit_b_safe")]
+    pub cycle_lane_exit_b_safe: f64,
 }
 
 fn default_cycle_lane_bias() -> f64 {
     0.3
+}
+
+fn default_cycle_lane_exit_b_safe() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -668,6 +677,7 @@ impl Default for Params {
                 kerb_margin: 0.25,
                 lateral_speed: 0.6,
                 cycle_lane_bias: default_cycle_lane_bias(),
+                cycle_lane_exit_b_safe: default_cycle_lane_exit_b_safe(),
             },
             transit: TransitParams {
                 board_smart_card: 2.75,
