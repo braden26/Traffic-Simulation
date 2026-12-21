@@ -263,6 +263,19 @@ pub struct Vehicle {
     /// (`Simulation::add_incident`, `clear_incident`).
     #[serde(default)]
     pub disabled: bool,
+    /// A planned kerb delivery (trucks; `Simulation::set_kerb_deliveries`).
+    #[serde(default)]
+    pub delivery: Option<Delivery>,
+}
+
+/// A delivery stop: double-parked in the kerb lane (`lanes[0]`) of `link`
+/// with the front at `s`, for `dwell` seconds; `until` is set once stopped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Delivery {
+    pub link: LinkId,
+    pub s: f64,
+    pub dwell: f64,
+    pub until: Option<f64>,
 }
 
 impl Vehicle {
@@ -274,5 +287,9 @@ impl Vehicle {
     }
     pub fn is_last_link(&self) -> bool {
         self.route_idx + 1 >= self.route.len()
+    }
+    /// Stopped for a kerb delivery.
+    pub fn delivering(&self) -> bool {
+        self.delivery.as_ref().is_some_and(|d| d.until.is_some())
     }
 }

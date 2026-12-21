@@ -31,6 +31,7 @@ use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+mod kerb;
 mod meso;
 mod pickup;
 mod zones;
@@ -103,6 +104,9 @@ pub struct Stats {
     /// Incidents placed (`add_incident`).
     #[serde(default)]
     pub incidents: u64,
+    /// Kerb deliveries started (double-parked trucks).
+    #[serde(default)]
+    pub deliveries: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +185,8 @@ pub struct Simulation {
     base_limits: Vec<f64>,
     base_link_limits: Vec<f64>,
     zone_limits: Vec<(LinkId, f64)>,
+    /// Share of trucks that double-park for a delivery.
+    kerb_share: f64,
 }
 
 /// A transit vehicle prepares its lane for the next stop when the stop is
@@ -235,6 +241,7 @@ impl Simulation {
             base_limits: Vec::new(),
             base_link_limits: Vec::new(),
             zone_limits: Vec::new(),
+            kerb_share: 0.0,
             reach,
             params,
             signals,
@@ -415,6 +422,7 @@ impl Simulation {
         self.transit_update(dt);
         // Spawn on the occupancy after the move (insert_vehicle adds the new
         // vehicles to it).
+        self.kerb_step(dt);
         self.rebuild_occupancy();
         self.meso_step(dt);
         self.spawn();
@@ -638,6 +646,7 @@ impl Simulation {
             lc_aborted: false,
             agent_key: key,
             disabled: false,
+            delivery: None,
             driver,
         };
         if id == self.vehicles.len() {
@@ -648,6 +657,7 @@ impl Simulation {
         self.stats.spawned += 1;
         let pn = self.next_on_route(id, lane, 0);
         self.vehicles[id].plan_next = pn;
+        self.plan_delivery(id);
         self.push_occ(id);
     }
 
@@ -936,6 +946,30 @@ impl Simulation {
 
     pub(crate) fn lane_cost(&self, id: VehicleId, lane: LaneId) -> (i32, i32) {
         let v = &self.vehicles[id];
+        // A truck double-parked ahead in my lane, with room to come back
+        // into the lane after it (its front at least 30 m before the lane
+        // end): go around it; past it, the usual lane costs bring the
+        // driver back.
+        if !self.net.lanes[v.lane].is_connector() && self.net.lanes[lane].link == self.net.lanes[v.lane].link {
+            let len = self.net.lanes[v.lane].length;
+            let blocked = self.occ[v.lane]
+                .iter()
+                .any(|o| o.main && o.veh != id && o.pos - o.len > v.s && o.pos < len - 30.0 && self.vehicles[o.veh].delivering());
+            if blocked {
+                if lane == v.lane {
+                    let up = self.net.lanes[lane].inner.is_some_and(|q| self.net.lanes[q].allows(v.class.mask()));
+                    return (1, if up { 1 } else { -1 });
+                }
+                return (0, 0);
+            }
+        }
+        // A truck before its kerb delivery on this link wants the kerb lane.
+        if let Some(d) = v.delivery.as_ref().filter(|d| d.until.is_none() && v.route[v.route_idx] == d.link && v.s < d.s) {
+            if self.net.lanes[lane].link == Some(d.link) {
+                let my = self.net.lanes[lane].index as i32;
+                return (my, -my.signum());
+            }
+        }
         let (line, ns) = v.transit.as_ref().map_or((None, 0), |t| (Some(t.line), t.next_stop));
         self.lane_cost_for(v.class, &v.route, v.route_idx, lane, line, ns)
     }
@@ -964,7 +998,11 @@ impl Simulation {
             if self.net.lanes[to].link != Some(target) {
                 continue;
             }
-            let cost = self.lane_cost_for(v.class, &v.route, k + 1, to, line, ns).0;
+            let mut cost = self.lane_cost_for(v.class, &v.route, k + 1, to, line, ns).0;
+            // Into the link of a kerb delivery: the kerb lane.
+            if v.delivery.as_ref().is_some_and(|d| d.until.is_none() && d.link == target) {
+                cost = self.net.lanes[to].index as i32;
+            }
             let load = self.occ[to].len();
             if best.is_none_or(|(bc, bl, bid)| (cost, load, c) < (bc, bl, bid)) {
                 best = Some((cost, load, c));
@@ -979,7 +1017,7 @@ impl Simulation {
                 continue;
             }
             let v = &self.vehicles[id];
-            if v.disabled {
+            if v.disabled || v.delivering() {
                 self.vehicles[id].plan_next = None;
                 continue;
             }
@@ -1118,6 +1156,19 @@ impl Simulation {
                     if !o.micro {
                         found = true;
                         break;
+                    }
+                }
+            }
+            // Own kerb delivery stop on this lane.
+            if !l.is_connector() {
+                if let Some(ds) = self.delivery_stop(id, lane) {
+                    // Only a stop that the driver can make with about the
+                    // comfortable deceleration (else it drives on, and the
+                    // delivery is dropped once past the point).
+                    let dist = base + ds;
+                    let need = if dist > 0.05 { speed * speed / (2.0 * dist) } else { f64::INFINITY };
+                    if dist > -2.0 && (need <= 1.5 * p.b || speed < 1.0) {
+                        emit_stop(dist.max(0.0), 0.0, &mut acc);
                     }
                 }
             }
@@ -1346,8 +1397,9 @@ impl Simulation {
                 continue;
             }
             let v = &self.vehicles[id];
-            if v.disabled {
-                // Stands still (it was stopped when it was placed).
+            if v.disabled || v.delivering() {
+                // Stands still (it was stopped when it was placed, or it
+                // stopped for its delivery).
                 self.accel[id] = 0.0;
                 continue;
             }
@@ -1494,7 +1546,7 @@ impl Simulation {
             // Optional removal of permanently stuck vehicles.
             let ta = self.params.junction.teleport_after;
             let v = &self.vehicles[id];
-            if ta > 0.0 && v.alive && !v.disabled && v.stuck_time > ta && v.transit.is_none() {
+            if ta > 0.0 && v.alive && !v.disabled && !v.delivering() && v.stuck_time > ta && v.transit.is_none() {
                 self.stats.teleported += 1;
                 self.remove_vehicle(id);
             }

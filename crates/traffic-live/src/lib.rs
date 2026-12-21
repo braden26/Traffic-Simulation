@@ -150,6 +150,9 @@ pub struct LiveStats {
     pub fast_model_vehicles: usize,
     /// Links in the fast model now.
     pub fast_model_links: usize,
+    /// Trucks double-parked for a kerb delivery now, and deliveries so far.
+    pub deliveries_now: usize,
+    pub deliveries: u64,
     /// Streets with a changed speed limit: a sign at the start of each.
     pub speed_zones: Vec<ZoneView>,
     /// Incidents now (broken-down cars).
@@ -356,6 +359,8 @@ impl LiveRun {
                     }
                 })
                 .collect(),
+            deliveries_now: sim.deliveries_now().len(),
+            deliveries: sim.stats.deliveries,
             speed_zones: sim
                 .speed_zones()
                 .iter()

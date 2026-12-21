@@ -383,6 +383,7 @@
       ["  cars", fmt(s.cars)],
       ["  buses and trams", fmt(s.buses + s.trams)],
       ["  bicycles and e-scooters", fmt(s.bikes + s.scooters)],
+      ...(s.trucks ? [["  trucks", fmt(s.trucks)], ["  trucks double-parked for a delivery", fmt(s.deliveries_now || 0)]] : []),
       ["People on foot", fmt(s.pedestrians)],
       ["Mean car speed", `${fmt(s.car_mean_speed * 3.6, 1)} km/h (${fmt(s.car_mean_speed * 2.23694, 1)} mph)`],
       ["Cars standing still", `${fmt(s.cars_stopped_share * 100)} %`],

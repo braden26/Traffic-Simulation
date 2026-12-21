@@ -255,7 +255,7 @@ impl Simulation {
     /// Vehicle `v` (on route index `k`) would leave the micro model on its
     /// link `route[k]` if that is a meso link.
     fn meso_absorbable(&self, v: &Vehicle, k: usize) -> bool {
-        if v.disabled || v.transit.is_some() {
+        if v.disabled || v.delivering() || v.transit.is_some() {
             return false;
         }
         k + 1 >= v.route.len() || self.meso.links[v.route[k + 1]].on

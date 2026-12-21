@@ -148,6 +148,19 @@ new limit and brake for a lower limit ahead as usual. `speed_zones()`.
 Check: `tests/zones.rs` (20 mph on a 30 mph street: mean 12.0 -> 8.0 ->
 13.0 m/s).
 
+Kerb deliveries (`src/sim/kerb.rs`, doc 06 Section 2.6): with
+`set_kerb_deliveries(share)` that share of trucks double-parks once in the
+kerb lane of a link on its route (links with 2+ truck lanes, 60 m+), for a
+log-normal dwell (median 10 min, 80th percentile 30 min, cut at 60 min,
+Seattle curb study). The truck takes the kerb lane before the point and
+stops only if it can do so comfortably. Drivers behind it in that lane go
+around it when its front is 30 m or more before the lane end, and come back
+after it. The street is not closed for routes. Midtown: trucks are 5 % of
+the motor vehicle demand (MTA CRZ entries, January 2025: cars 57 %, taxis
+and FHVs 36 %), 6.5-10 m box trucks, and 40 % of them double-park
+(`manhattan::TRUCK_SHARE`, `DOUBLE_PARK_SHARE`). Car parking search is not
+modelled. Check: `tests/kerb.rs`.
+
 ## 4. Lane changes
 
 MOBIL (Kesting, Treiber, Helbing 2007) with a_thr 0.1, b_safe 3 (aggressive 4),
