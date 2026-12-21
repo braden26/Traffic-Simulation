@@ -121,7 +121,9 @@ impl Simulation {
                 continue;
             }
             let (s, lat) = l.geom.project(at);
-            let out = (lat.abs() - l.width / 2.0).max(0.0);
+            // The true distance to the closest point (the lateral offset
+            // alone misses a tap beyond a segment end).
+            let out = (l.geom.point_at(s).distance(at) - l.width / 2.0).max(0.0);
             if s <= 0.0 || s >= l.length || out > DROP_LANE_REACH {
                 continue;
             }
@@ -151,6 +153,9 @@ impl Simulation {
         let s = (mid + v.driver.length / 2.0).clamp(v.driver.length + 0.5, len.max(v.driver.length + 0.5));
         v.route = new_route;
         v.route_idx = 0;
+        // A truck lifted from its delivery (or before it) gives it up: it
+        // would stand where it is put down, or plan a stop off its new route.
+        v.delivery = None;
         v.enter_link_time = self.time;
         if self.place_gap(&v, lane, s, 0.0).is_none() {
             return Err("no room there".into());
@@ -167,8 +172,12 @@ impl Simulation {
                 continue;
             }
             let (s, lat) = e.geom.project(at);
-            let out = (lat.abs() - e.width / 2.0).max(0.0);
-            if out > DROP_WALK_REACH || s < 0.0 || s > e.geom.length() {
+            // The true distance to the closest point: `lat` is the offset
+            // from the segment's line, which is small for a tap far beyond
+            // the end of the edge along its line (the person then appeared
+            // up to 2 km away, review of Braden's report).
+            let out = (e.geom.point_at(s).distance(at) - e.width / 2.0).max(0.0);
+            if out > DROP_WALK_REACH {
                 continue;
             }
             if best.is_none_or(|b| out < b.0) {

@@ -71,3 +71,32 @@ fn pick_up_and_put_down_a_car_and_a_person() {
     assert_eq!(s.spawned, s.arrived + g.sim.active_vehicles() as u64 + s.teleported);
     assert_eq!(s.overlaps, 0);
 }
+
+/// Braden's report: a person put down appeared far from the tap. The lateral
+/// offset to a walk edge's line was used as the distance, so a tap far
+/// beyond the end of an edge along its line chose that edge. Now the person
+/// lands within reach of the tap, or the put-down is refused.
+#[test]
+fn a_person_lands_near_the_tap() {
+    let mut city = scenarios::demo_city(Params::default(), 1, 3600.0);
+    let sim = &mut city.sim;
+    sim.run_for(200.0);
+    let mut placed = 0;
+    for trial in 0..30usize {
+        let peds: Vec<(u64, Vec2)> = sim.peds.iter().filter(|p| p.alive).map(|p| (p.key, p.pos)).collect();
+        let (key, _) = peds[(trial * 7919) % peds.len()];
+        let (_, target) = peds[(trial * 104_729 + 3) % peds.len()];
+        let id = PED_ID_BASE + key;
+        sim.pick_up(id).unwrap();
+        let at = target + Vec2::new(1.0, 0.5);
+        if sim.put_down(id, at).is_err() {
+            sim.put_back(id).unwrap();
+        } else {
+            placed += 1;
+            let p = sim.peds.iter().find(|p| p.alive && p.key == key).unwrap();
+            assert!(p.pos.distance(at) < 15.0, "trial {trial}: put down {:.1} m from the tap", p.pos.distance(at));
+        }
+        sim.run_for(10.0);
+    }
+    assert!(placed >= 20, "only {placed} put down");
+}

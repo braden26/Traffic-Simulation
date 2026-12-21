@@ -513,8 +513,13 @@ impl Simulation {
                         .filter(|k| matches!(k.other, PathRef::Lane(_)))
                         .map(|k| if fwd { k.my_begin } else { cr.length - k.my_end })
                         .fold(f64::INFINITY, f64::min);
-                    if strip.is_finite() {
-                        let (start, t) = if fwd { (ne.geom.first(), ne.geom.start_dir()) } else { (ne.geom.last(), -ne.geom.end_dir()) };
+                    let (start, t) = if fwd { (ne.geom.first(), ne.geom.start_dir()) } else { (ne.geom.last(), -ne.geom.end_dir()) };
+                    // Only beside the crossing start: further back on a
+                    // slanted sidewalk the offset along `t` is not a step
+                    // onto the carriageway (it pushed people sideways).
+                    let near = (p.pos - start).dot(t.perp_left()).abs() <= ne.width / 2.0 + p.radius
+                        && p.pos.distance(start) <= strip + ne.width + edge.width;
+                    if strip.is_finite() && near {
                         let excess = (p.pos - start).dot(t) - (strip - p.radius - 0.05).max(0.0);
                         if excess > 0.0 {
                             p.pos = p.pos - t * excess;

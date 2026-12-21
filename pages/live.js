@@ -122,6 +122,8 @@
     started = false; inFlight = 0; lastT = 0; shownT = 0; hist = []; lastStats = null; behind = false;
     linkLanes = null; heat = null; heatPending = false; heatAt = -1e9;
     trip = null; tripId = null; tripPending = false; tripAt = -1e9; $("tripCard").classList.add("hidden");
+    // The new run has nothing in the hand (a reply that was pending is lost).
+    held = null; pending = false; if (handMode) setHandMode(false);
     $("drop").classList.remove("hidden");
     $("prog").textContent = "Starting the simulation core…";
     let url;
@@ -267,11 +269,16 @@
   function onHand(m) {
     pending = false;
     if (m.type === "pick") {
-      if (m.ok) {
+      if (m.ok && !handMode) {
+        // The tool was closed (Esc) while the pick was on its way: put it back.
+        held = null; pending = true;
+        worker.postMessage({ cmd: "drop", id: m.id, back: true });
+      } else if (m.ok) {
         held = Object.assign({}, held, { id: m.id, since: performance.now() });
         // Frames made before the pick still show it on the road: take it out.
         const rec = TV.recording;
-        if (rec) for (const f of rec.frames) if (f.t >= TV.time - 1 && f.agents) f.agents = f.agents.filter((a) => a.id !== m.id);         handHint(held.kind === "pedestrian" ? "Picked up! Tap a sidewalk to put them down (Esc puts them back)." : "Picked up! Tap a street to put it down (Esc puts it back).");
+        if (rec) for (const f of rec.frames) if (f.t >= TV.time - 1 && f.agents) f.agents = f.agents.filter((a) => a.id !== m.id);
+        handHint(held.kind === "pedestrian" ? "Picked up! Tap a sidewalk to put them down (Esc puts them back)." : "Picked up! Tap a street to put it down (Esc puts it back).");
       }
       else { held = null; handHint(`Not picked up: ${m.error}.`); }
     } else if (m.ok) {
