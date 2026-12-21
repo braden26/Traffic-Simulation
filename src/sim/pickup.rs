@@ -8,7 +8,7 @@
 //! key, or `PED_ID_BASE` + a pedestrian's key.
 use super::Simulation;
 use crate::geom::Vec2;
-use crate::network::{LaneId, WalkNodeId};
+use crate::network::{LaneId, WalkNodeId, LEVEL_SEPARATION};
 use crate::pedestrian::{Ped, PedState};
 use crate::routing::{route, walk_path};
 use crate::vehicle::Vehicle;
@@ -19,6 +19,13 @@ pub const PED_ID_BASE: u64 = 1 << 40;
 const DROP_LANE_REACH: f64 = 4.0;
 /// A pedestrian is put on a sidewalk within this distance (m) of its edge.
 const DROP_WALK_REACH: f64 = 12.0;
+/// Least way left to the destination after a put-down (m).
+const MIN_TRIP_LEFT: f64 = 8.0;
+
+/// Level index of an elevation (0 at grade, 1 one deck up).
+fn level_of(z: f64) -> f64 {
+    (z / LEVEL_SEPARATION).round()
+}
 
 /// What a held road user is.
 #[derive(Clone, Debug)]
@@ -84,10 +91,17 @@ impl Simulation {
     /// nearest sidewalk (within 12 m). It needs free room there and a route
     /// on to its destination; otherwise it stays in the hand.
     pub fn put_down(&mut self, id: u64, at: Vec2) -> Result<(), String> {
+        self.put_down_at(id, at, false)
+    }
+
+    /// `back`: put back where it was picked up. It may then be near its
+    /// destination (a put-down there is refused, because it would arrive
+    /// and go from the map at once).
+    fn put_down_at(&mut self, id: u64, at: Vec2, back: bool) -> Result<(), String> {
         let k = self.held.iter().position(|h| h.id == id).ok_or("that road user is not in the hand")?;
         match self.held[k].body.clone() {
-            HeldBody::Vehicle(v) => self.put_down_vehicle(*v, at)?,
-            HeldBody::Pedestrian(p) => self.put_down_ped(*p, at)?,
+            HeldBody::Vehicle(v) => self.put_down_vehicle(*v, at, back)?,
+            HeldBody::Pedestrian(p) => self.put_down_ped(*p, at, back)?,
         }
         self.held.remove(k);
         Ok(())
@@ -102,7 +116,7 @@ impl Simulation {
         for r in [0.0, 6.0, 12.0, 20.0, 30.0] {
             for k in 0..if r == 0.0 { 1 } else { 8 } {
                 let a = k as f64 * std::f64::consts::FRAC_PI_4;
-                match self.put_down(id, from + Vec2::new(a.cos(), a.sin()) * r) {
+                match self.put_down_at(id, from + Vec2::new(a.cos(), a.sin()) * r, true) {
                     Ok(()) => return Ok(()),
                     Err(e) => last = e,
                 }
@@ -111,25 +125,30 @@ impl Simulation {
         Err(last)
     }
 
-    fn put_down_vehicle(&mut self, mut v: Vehicle, at: Vec2) -> Result<(), String> {
+    fn put_down_vehicle(&mut self, mut v: Vehicle, at: Vec2, back: bool) -> Result<(), String> {
         let m = v.class.mask();
         // Nearest link lane for this class: (distance outside the lane,
-        // |offset|, lane, s of the body middle).
-        let mut best: Option<(f64, f64, LaneId, f64)> = None;
+        // minus the level, |offset|, lane, s of the body middle). Where
+        // roads cross at different levels, the top one (drawn over the
+        // others) wins.
+        let mut best: Option<(f64, f64, f64, LaneId, f64)> = None;
         for (i, l) in self.net.lanes.iter().enumerate() {
             if l.link.is_none() || !l.allows(m) {
                 continue;
             }
             let (s, lat) = l.geom.project(at);
-            let out = (lat.abs() - l.width / 2.0).max(0.0);
+            // The true distance to the closest point (the lateral offset
+            // alone misses a tap beyond a segment end).
+            let out = (l.geom.point_at(s).distance(at) - l.width / 2.0).max(0.0);
             if s <= 0.0 || s >= l.length || out > DROP_LANE_REACH {
                 continue;
             }
-            if best.is_none_or(|b| (out, lat.abs()) < (b.0, b.1)) {
-                best = Some((out, lat.abs(), i, s));
+            let level = -level_of(l.z_at(s));
+            if best.is_none_or(|b| (out, level, lat.abs()) < (b.0, b.1, b.2)) {
+                best = Some((out, level, lat.abs(), i, s));
             }
         }
-        let Some((_, _, lane, mid)) = best else {
+        let Some((_, _, _, lane, mid)) = best else {
             return Err(if v.class.is_micro() { "put it on a street or a cycle lane" } else { "put it on a street" }.into());
         };
         let link = self.net.lanes[lane].link.unwrap();
@@ -149,8 +168,16 @@ impl Simulation {
         }
         let len = self.net.lanes[lane].length;
         let s = (mid + v.driver.length / 2.0).clamp(v.driver.length + 0.5, len.max(v.driver.length + 0.5));
+        // At the end of the destination street it would arrive (and go
+        // from the map) on the next step.
+        if !back && link == dest && len - s < MIN_TRIP_LEFT {
+            return Err("that is where it was going: put it further back".into());
+        }
         v.route = new_route;
         v.route_idx = 0;
+        // A truck lifted from its delivery (or before it) gives it up: it
+        // would stand where it is put down, or plan a stop off its new route.
+        v.delivery = None;
         v.enter_link_time = self.time;
         if self.place_gap(&v, lane, s, 0.0).is_none() {
             return Err("no room there".into());
@@ -159,23 +186,30 @@ impl Simulation {
         Ok(())
     }
 
-    fn put_down_ped(&mut self, mut p: Ped, at: Vec2) -> Result<(), String> {
-        // Nearest sidewalk edge (not a crossing).
-        let mut best: Option<(f64, usize, f64, f64)> = None;
+    fn put_down_ped(&mut self, mut p: Ped, at: Vec2, back: bool) -> Result<(), String> {
+        // Nearest sidewalk edge (not a crossing): least distance outside
+        // the edge, then the top level, then the least offset from the
+        // centre line (at corners several edges contain the point).
+        let mut best: Option<(f64, f64, f64, usize, f64, f64)> = None;
         for (i, e) in self.net.walk_edges.iter().enumerate() {
             if e.crossing.is_some() {
                 continue;
             }
             let (s, lat) = e.geom.project(at);
-            let out = (lat.abs() - e.width / 2.0).max(0.0);
-            if out > DROP_WALK_REACH || s < 0.0 || s > e.geom.length() {
+            // The true distance to the closest point: `lat` is the offset
+            // from the segment's line, which is small for a tap far beyond
+            // the end of the edge along its line (the person then appeared
+            // up to 2 km away, review of Braden's report).
+            let out = (e.geom.point_at(s).distance(at) - e.width / 2.0).max(0.0);
+            if out > DROP_WALK_REACH {
                 continue;
             }
-            if best.is_none_or(|b| out < b.0) {
-                best = Some((out, i, s, lat));
+            let level = -level_of(e.z_at(s));
+            if best.is_none_or(|b| (out, level, lat.abs()) < (b.0, b.1, b.2)) {
+                best = Some((out, level, lat.abs(), i, s, lat));
             }
         }
-        let Some((_, e, s, lat)) = best else { return Err("put people on a sidewalk".into()) };
+        let Some((_, _, _, e, s, lat)) = best else { return Err("put people on a sidewalk".into()) };
         let edge = &self.net.walk_edges[e];
         // Walk on to whichever end gives the shorter way to the destination.
         let mut way: Option<(f64, WalkNodeId, Vec<usize>)> = None;
@@ -187,7 +221,12 @@ impl Simulation {
                 way = Some((d, end, rest));
             }
         }
-        let Some((_, end, rest)) = way else { return Err("from there the person cannot reach their destination".into()) };
+        let Some((left, end, rest)) = way else { return Err("from there the person cannot reach their destination".into()) };
+        // So near the destination the person would arrive (and go from the
+        // map) on the next step.
+        if !back && left < MIN_TRIP_LEFT {
+            return Err("that is where they were going: put them further away".into());
+        }
         let edge = &self.net.walk_edges[e];
         let start = edge.other(end);
         let mut path = vec![e];

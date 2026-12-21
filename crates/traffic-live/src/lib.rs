@@ -231,7 +231,7 @@ impl LiveRun {
                 continue;
             }
             let (s, lat) = l.geom.project(p);
-            let out = (lat.abs() - l.width / 2.0).max(0.0);
+            let out = (l.geom.point_at(s).distance(p) - l.width / 2.0).max(0.0);
             if s <= 0.0 || s >= l.length || out > 4.0 {
                 continue;
             }
@@ -293,8 +293,8 @@ impl LiveRun {
             if l.modes & motor == 0 {
                 continue;
             }
-            let (s, lat) = l.geom.project(p);
-            let out = (lat.abs() - l.width / 2.0).max(0.0);
+            let (s, _) = l.geom.project(p);
+            let out = (l.geom.point_at(s).distance(p) - l.width / 2.0).max(0.0);
             if s <= 0.0 || s >= l.length || out > 4.0 {
                 continue;
             }
