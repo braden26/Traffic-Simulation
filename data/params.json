@@ -456,7 +456,8 @@
   "weather": {
     "free_speed_factor": 1.0,
     "time_gap_factor": 1.0,
-    "decel_factor": 1.0
+    "decel_factor": 1.0,
+    "capacity_factor": 1.0
   },
   "grade": {
     "car": {

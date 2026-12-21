@@ -34,6 +34,8 @@ use std::collections::VecDeque;
 mod kerb;
 mod meso;
 mod pickup;
+mod swept;
+mod weather;
 mod zones;
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
 pub use pickup::{Held, HeldBody, PED_ID_BASE};
@@ -1183,6 +1185,18 @@ impl Simulation {
                     }
                 }
             }
+            // Swept zones of long trucks and buses (see `sim::swept`): stop
+            // before one that is in use. On a road lane only when that is
+            // comfortable (or already slow); on a connector as the conflict
+            // safety net below.
+            if let Some(ss) = self.swept_stop(id, lane, first.then_some(pos0)) {
+                let dist = base + ss;
+                if l.is_connector() {
+                    emit_stop(dist.max(0.0), 0.5, &mut acc);
+                } else if dist > 0.05 && (speed * speed / (2.0 * dist) <= p.b || speed < 1.0) {
+                    emit_stop(dist, 0.5, &mut acc);
+                }
+            }
             // Conflict areas ahead (safety net for the reservation logic): stop
             // before a zone that is occupied, or that a committed user of the
             // other path will reach first while our windows overlap.
@@ -1243,7 +1257,10 @@ impl Simulation {
                         // comfortable stopping distance, so the vehicle can still
                         // stop smoothly if the request fails.
                         if v.committed != Some(c) && base + l.length <= self.request_distance(id) {
-                            emit_stop(base + l.length, 0.5, &mut acc);
+                            // At the stop line, set back for swept paths
+                            // (`Lane::stop_back`) unless already past it.
+                            let line = if first && pos0 > l.length - l.stop_back - 0.5 { l.length } else { l.length - l.stop_back };
+                            emit_stop(base + line, 0.5, &mut acc);
                             break;
                         }
                     }

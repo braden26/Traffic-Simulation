@@ -48,6 +48,13 @@ fn main() {
     let mut faults = 0usize;
     for (n, &k) in levels.iter().enumerate() {
         run.city.sim.set_demand_scale(k);
+        // Weather changes on the road: rain, then snow, then clear again.
+        let w = match n % 4 {
+            1 => traffic_sim::params::WeatherParams::rain(),
+            2 => traffic_sim::params::WeatherParams::snow(),
+            _ => traffic_sim::params::WeatherParams::clear(),
+        };
+        run.city.sim.set_weather(w).unwrap();
         // Incidents while the run goes on: after the first level, close five
         // streets and block five single lanes (spread over the network);
         // clear them all after the third level.
@@ -92,12 +99,21 @@ fn main() {
             let ov = find_overlaps(&run.frame());
             if !ov.is_empty() && faults < 10 {
                 eprintln!("t {:.1}: overlaps {:?}", run.city.sim.time, ov);
+                let fr = run.frame();
+                for a in fr
+                    .agents
+                    .iter()
+                    .filter(|a| ov.iter().any(|o| o.0 == a.id || o.1 == a.id))
+                {
+                    eprintln!("   DBG {:?}", a);
+                }
             }
             faults += ov.len();
         }
         let s = run.stats();
         eprintln!(
-            "scale {k}: t {:.0} cars {} (fast model {}) peds {} mean car speed {:.1} km/h, stopped {:.0} %, arrived {}",
+            "scale {k} (weather {:?}): t {:.0} cars {} (fast model {}) peds {} mean car speed {:.1} km/h, stopped {:.0} %, arrived {}",
+            run.city.sim.weather().free_speed_factor,
             s.t,
             s.cars,
             s.fast_model_vehicles,

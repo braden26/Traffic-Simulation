@@ -196,8 +196,10 @@ impl Simulation {
                 continue;
             }
             let d = lane.length - v.s;
+            // Stop line set back for swept paths (`Lane::stop_back`).
+            let stop_back = lane.stop_back;
             // Stop-sign bookkeeping.
-            if !v.stopped_at_line && d < 3.0 && v.v < self.stop_line_speed(id, c) {
+            if !v.stopped_at_line && d < 3.0 + stop_back && v.v < self.stop_line_speed(id, c) {
                 let t = self.time;
                 let vm = &mut self.vehicles[id];
                 vm.stopped_at_line = true;
@@ -268,7 +270,7 @@ impl Simulation {
                 self.vehicles[id].committed = None;
                 self.release_reservation(id);
             }
-            if d > request {
+            if d - stop_back > request {
                 continue;
             }
             let ok = self.may_commit(id, c, d);
@@ -522,6 +524,10 @@ impl Simulation {
 
         // 3. Do not block the box (see `exit_room`).
         let Some(free) = self.exit_room(id, c) else { return false };
+        // Swept paths of long trucks and buses (see `sim::swept`).
+        if !self.swept_clear(id, c) {
+            return false;
+        }
         let need_space = v.driver.length + v.driver.idm_s0;
 
         // 5. Follow-up headway for yielding movements. t_f is the headway
@@ -579,7 +585,7 @@ impl Simulation {
                             && w.v < 0.5
                             && w.wait_time > MERGE_COURTESY_WAIT
                             && !other_group.is_some_and(|g| self.signals.aspect(g) != Aspect::Green)
-                            && self.dist_to_connector(u, o).is_some_and(|d| d > 0.0 && d < 3.0)
+                            && self.dist_to_connector(u, o).is_some_and(|d| d > 0.0 && d < 3.0 + self.net.lanes[w.lane].stop_back)
                             && self.exit_room(u, o).is_some()
                         {
                             return false;

@@ -38,6 +38,8 @@
 //!    list of lists, by link id); `tl_heat()`: output = per link the mean
 //!    speed of its road users now over its speed limit, or -1 when it is
 //!    empty (JSON list, see [`LiveRun::heat`]).
+//!    `tl_weather(kind)`: 0 = clear, 1 = rain, 2 = snow (FHWA presets, see
+//!    `WeatherParams::rain`); the drivers on the road take it at once.
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -53,6 +55,7 @@ use std::sync::Once;
 
 use traffic_sim::demand::DemandProfile;
 use traffic_sim::geom::Vec2;
+use traffic_sim::params::WeatherParams;
 use traffic_sim::scenarios::DemoCity;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
@@ -617,6 +620,24 @@ pub extern "C" fn tl_fast_model(on: u32) -> u32 {
             run.set_view(view, on == 1);
             0
         }
+        None => 2,
+    })
+}
+
+/// Weather: 0 = clear, 1 = rain, 2 = snow.
+#[no_mangle]
+pub extern "C" fn tl_weather(kind: u32) -> u32 {
+    let w = match kind {
+        0 => WeatherParams::clear(),
+        1 => WeatherParams::rain(),
+        2 => WeatherParams::snow(),
+        _ => return 1,
+    };
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => match run.city.sim.set_weather(w) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
         None => 2,
     })
 }

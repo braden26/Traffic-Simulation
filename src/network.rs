@@ -356,6 +356,41 @@ pub struct Lane {
     /// Elevation (m) at each point of `geom`. Empty: level at 0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub z: Vec<f64>,
+    /// Connector: zones where the swept body of a long truck or bus on it
+    /// (the design vehicle, see `Design`) reaches over the path of another
+    /// lane at the junction, beyond what the conflict areas (lane widths)
+    /// cover: on a tight turn the middle of a long body cuts the inside of
+    /// the curve, into the opposite lane or over a stop line. Heavy vehicles
+    /// only; see `Simulation::swept_*`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swept: Vec<SweptZone>,
+    /// Swept zones of other connectors over this lane: (connector, index in
+    /// its `swept`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swept_by: Vec<(LaneId, usize)>,
+    /// Road lane into a junction: distance (m) of the stop line before the
+    /// lane end. Vehicles that wait for the junction wait there, clear of
+    /// the swept paths of long trucks and buses that turn across the lane
+    /// end (a stop bar set back for turning trucks). At most
+    /// `MAX_STOP_BACK`; 0 for most lanes.
+    #[serde(default)]
+    pub stop_back: f64,
+}
+
+/// Largest set-back (m) of a stop line for swept paths (see `Lane::stop_back`).
+pub const MAX_STOP_BACK: f64 = 8.0;
+
+/// A zone where a heavy vehicle on a connector and a road user on another
+/// lane may touch (see `Lane::swept`). Positions as in `Conflict`: a body
+/// with front `pos` and length `len` is in the zone [b, e] if `pos > b` and
+/// `pos - len < e`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SweptZone {
+    pub other: LaneId,
+    pub my_begin: f64,
+    pub my_end: f64,
+    pub other_begin: f64,
+    pub other_end: f64,
 }
 
 impl Lane {
@@ -629,6 +664,23 @@ struct Design {
 }
 
 impl Design {
+    fn new(net: &Network, params: &Params) -> Design {
+        let (tp, bp) = (&params.truck, &params.bus);
+        let (len, width) = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
+        let poses =
+            net.lanes
+                .iter()
+                .map(|l| {
+                    if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
+                        swept_poses(&l.geom, len)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+        Design { len, width, poses }
+    }
+
     /// Smallest distance from `p` to the swept body on lane `lane` (see
     /// `swept_poses`). Negative if `p` is inside the body at some point.
     fn swept_distance(&self, lane: LaneId, p: Vec2) -> f64 {
@@ -660,6 +712,21 @@ fn swept_poses(path: &Polyline, len: f64) -> Vec<(Vec2, Vec2)> {
             ((front + rear) * 0.5, (front - rear).normalized())
         })
         .collect()
+}
+
+/// True if two boxes (centre, unit axis, length, width) overlap (separating
+/// axis test; touching edges do not count).
+#[allow(clippy::too_many_arguments)]
+fn boxes_overlap(m1: Vec2, a1: Vec2, l1: f64, w1: f64, m2: Vec2, a2: Vec2, l2: f64, w2: f64) -> bool {
+    let d = m2 - m1;
+    for axis in [a1, a1.perp_left(), a2, a2.perp_left()] {
+        let r1 = (l1 / 2.0) * a1.dot(axis).abs() + (w1 / 2.0) * a1.perp_left().dot(axis).abs();
+        let r2 = (l2 / 2.0) * a2.dot(axis).abs() + (w2 / 2.0) * a2.perp_left().dot(axis).abs();
+        if d.dot(axis).abs() >= r1 + r2 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Distance from `p` to a body of length `len` and width `width` with centre
@@ -975,6 +1042,9 @@ impl Network {
                     signal_group: None,
                     sign: Sign::None,
                     conflicts: vec![],
+                    swept: vec![],
+                    swept_by: vec![],
+                    stop_back: 0.0,
                     gap: None,
                     major_lanes: 0,
                     diverge: vec![],
@@ -1056,25 +1126,13 @@ impl Network {
         let crossing_ctl: Vec<Option<CrossingControl>> =
             (0..net.nodes.len()).map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c)).collect();
         // Design vehicle for corner clearance: the longest truck or bus.
-        let (tp, bp) = (&params.truck, &params.bus);
-        let (len, width) = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
-        let poses =
-            net.lanes
-                .iter()
-                .map(|l| {
-                    if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
-                        swept_poses(&l.geom, len)
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect();
-        let design = Design { len, width, poses };
+        let design = Design::new(&net, params);
         net.build_sidewalks_and_crossings(&road_ends, &trims, &crossing_ctl, b.crossing_width, &design);
 
         // 6. Conflicts.
         for n in 0..net.nodes.len() {
             net.compute_conflicts(n, &design);
+            net.compute_swept(n, &design);
         }
         net.assign_gaps(params);
         // A tunnel or bridge without elevations still counts: its
@@ -1363,6 +1421,9 @@ impl Network {
             signal_group: None,
             sign,
             conflicts: vec![],
+            swept: vec![],
+            swept_by: vec![],
+            stop_back: 0.0,
             gap: None,
             major_lanes: 0,
             diverge: vec![],
@@ -1684,6 +1745,101 @@ impl Network {
             return i1 > i2;
         }
         c1 > c2
+    }
+
+    /// Swept zones of the design truck or bus on each connector of node `n`
+    /// (see `Lane::swept`): over the other connectors (not those that share
+    /// its from-lane or to-lane: diverge and merge zones cover those), over
+    /// the last metres of the lanes that enter the node (a vehicle waiting
+    /// at a stop line) and over the first metres of the lanes that leave it.
+    fn compute_swept(&mut self, n: NodeId, design: &Design) {
+        const END_PART: f64 = 20.0; // m of a road lane next to the junction
+        const PIECE: f64 = 1.0; // m, sample step along the other path
+        let conns = self.nodes[n].connectors.clone();
+        let mut ends: Vec<(LaneId, f64, f64)> = Vec::new();
+        for &l in &self.nodes[n].in_links {
+            for &q in &self.links[l].lanes {
+                let len = self.lanes[q].length;
+                ends.push((q, (len - END_PART).max(0.0), len));
+            }
+        }
+        for &l in &self.nodes[n].out_links {
+            for &q in &self.links[l].lanes {
+                ends.push((q, 0.0, self.lanes[q].length.min(END_PART)));
+            }
+        }
+        let r_body = 0.5 * design.len.hypot(design.width);
+        for &c in &conns {
+            let poses = &design.poses[c];
+            if poses.is_empty() {
+                continue;
+            }
+            let (cf, ct) = (self.lanes[c].from_lane, self.lanes[c].to_lane);
+            let steps = poses.len() - 1;
+            let span = self.lanes[c].length + design.len;
+            let front_at = |k: usize| span * k as f64 / steps.max(1) as f64;
+            let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+            let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &(m, _) in poses {
+                lo = Vec2::new(lo.x.min(m.x - r_body), lo.y.min(m.y - r_body));
+                hi = Vec2::new(hi.x.max(m.x + r_body), hi.y.max(m.y + r_body));
+            }
+            let others = conns
+                .iter()
+                .filter(|&&o| o != c && self.lanes[o].from_lane != cf && self.lanes[o].to_lane != ct)
+                .map(|&o| (o, 0.0, self.lanes[o].length))
+                // Not the lanes beside the from-lane or the to-lane: there
+                // the straight extension of the path (see `swept_poses`)
+                // is not where the body is.
+                .chain(ends.iter().copied().filter(|&(q, _, _)| {
+                    let ql = self.lanes[q].link;
+                    ql != cf.and_then(|l| self.lanes[l].link) && ql != ct.and_then(|l| self.lanes[l].link)
+                }));
+            let mut zones = Vec::new();
+            for (o, t0, t1) in others {
+                let ol = &self.lanes[o];
+                let w = ol.width.min(design.width);
+                let r_piece = 0.5 * PIECE.hypot(w);
+                let (mut kmin, mut kmax, mut tmin, mut tmax) = (usize::MAX, 0, f64::INFINITY, f64::NEG_INFINITY);
+                let mut t = t0 + PIECE / 2.0;
+                while t < t1 {
+                    let p = ol.geom.point_at(t);
+                    if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y {
+                        let a = ol.geom.tangent_at(t);
+                        for (k, &(m, ax)) in poses.iter().enumerate() {
+                            if m.distance(p) < r_body + r_piece && boxes_overlap(m, ax, design.len, design.width, p, a, PIECE, w) {
+                                kmin = kmin.min(k);
+                                kmax = kmax.max(k);
+                                tmin = tmin.min(t);
+                                tmax = tmax.max(t);
+                            }
+                        }
+                    }
+                    t += PIECE;
+                }
+                if kmin <= kmax {
+                    zones.push(SweptZone {
+                        other: o,
+                        my_begin: front_at(kmin),
+                        my_end: front_at(kmax) - design.len,
+                        other_begin: tmin - PIECE / 2.0,
+                        other_end: tmax + PIECE / 2.0,
+                    });
+                }
+            }
+            for (i, z) in zones.iter().enumerate() {
+                self.lanes[z.other].swept_by.push((c, i));
+                // A zone over the end of a lane into the junction moves its
+                // stop line back.
+                let ol = &self.lanes[z.other];
+                if !ol.is_connector() && self.links[ol.link.unwrap()].to == n && z.other_end >= ol.length - 0.5 {
+                    let back = (ol.length - z.other_begin).min(MAX_STOP_BACK).min(ol.length / 2.0);
+                    let ol = &mut self.lanes[z.other];
+                    ol.stop_back = ol.stop_back.max(back);
+                }
+            }
+            self.lanes[c].swept = zones;
+        }
     }
 
     fn compute_conflicts(&mut self, n: NodeId, design: &Design) {

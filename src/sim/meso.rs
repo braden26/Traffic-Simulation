@@ -311,7 +311,7 @@ impl Simulation {
         self.meso_refresh_free();
         // 2. Due vehicles leave their link.
         let alpha = self.params.routing.ema_alpha;
-        let sat = MESO_SATURATION_FLOW;
+        let sat = MESO_SATURATION_FLOW * self.params.weather.capacity_factor;
         for link in 0..self.meso.links.len() {
             if self.meso.links[link].queue.is_empty() {
                 continue;

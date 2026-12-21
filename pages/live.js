@@ -33,6 +33,7 @@
           if (x.tl_start(m.scenario, m.seed) !== 0) throw new Error("unknown scenario");
           x.tl_set_demand(m.scale);
           x.tl_time_of_day(m.tod.on, m.tod.clock, m.tod.rate);
+          x.tl_weather(m.weather);
           x.tl_profile();
           postMessage({ type: "profile", profile: text() });
           // Warm-up: with the fast model on, every street runs in it (no
@@ -70,6 +71,8 @@
         } else if (m.cmd === "drop") {
           const r = m.back ? x.tl_put_back(m.id) : x.tl_put_down(m.id, m.x, m.y);
           postMessage({ type: "drop", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "weather") {
+          x.tl_weather(m.kind);
         } else if (m.cmd === "view") {
           x.tl_view(m.x0, m.y0, m.x1, m.y1);
         } else if (m.cmd === "fast") {
@@ -130,7 +133,7 @@
     // With time of day on, the warm-up ends at the chosen start time.
     const tod = todSetting();
     if (tod.on) tod.clock = (tod.clock - C.warmUp * tod.rate + 86400 * 1000) % 86400;
-    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0 }, [copy.buffer]);
+    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0, weather: +$("weather").value }, [copy.buffer]);
     sentView = null;
     $("seed").textContent = seed;
   }
@@ -376,6 +379,123 @@
     g.restore();
   }
 
+  // ------------------------------------------------------------ weather and night
+  // Rain and snow change the drivers in the core (tl_weather). The page
+  // draws the sky on the overlay: falling rain or snow, and at night a dark
+  // tint with headlight beams and tail lights cut into it (own drawing).
+  $("weather").onchange = () => { if (worker && started) worker.postMessage({ cmd: "weather", kind: +$("weather").value }); };
+  let drops = [], skyTs = null;
+  // Darkness 0 (day) to 1 (night). By the clock: dark from 20:00 to 5:00,
+  // with an hour of dusk and of dawn; day when the time of day is off.
+  function darkness() {
+    const mode = $("light").value;
+    if (mode === "day") return 0;
+    if (mode === "night") return 1;
+    if (!lastStats || lastStats.clock < 0) return 0;
+    const h = (lastStats.clock / 3600) % 24;
+    if (h >= 20 || h < 5) return 1;
+    if (h >= 19) return h - 19;
+    if (h < 6) return 6 - h;
+    return 0;
+  }
+  // Road users at the time on the screen, moved between the two frames
+  // around it as the viewer does.
+  function agentsNow() {
+    const rec = TV.recording;
+    if (!rec || !rec.frames.length) return [];
+    const fr = rec.frames, t = TV.time;
+    let i = 0;
+    while (i + 1 < fr.length && fr[i + 1].t <= t + 1e-6) i++;
+    const f0 = fr[i], f1 = fr[i + 1];
+    if (!f1 || !f0.agents) return f0.agents || [];
+    if (!f1._byId) f1._byId = new Map((f1.agents || []).map((a) => [a.id, a]));
+    const u = Math.min(1, Math.max(0, (t - f0.t) / Math.max(1e-6, f1.t - f0.t)));
+    return f0.agents.map((a) => {
+      const b = f1._byId.get(a.id);
+      if (!b) return a;
+      let dh = b.heading - a.heading;
+      dh = Math.atan2(Math.sin(dh), Math.cos(dh));
+      return Object.assign({}, a, { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, heading: a.heading + dh * u });
+    });
+  }
+  const LIT = new Set(["car", "truck", "bus", "tram", "bike", "e_scooter"]);
+  function drawSky(g, r) {
+    const ts = performance.now(), dt = skyTs == null ? 0 : Math.min(0.1, (ts - skyTs) / 1000);
+    skyTs = ts;
+    const dark = darkness(), kind = +$("weather").value;
+    if (dark > 0) {
+      const cam = TV.debugCam(), sc = cam.scale;
+      const toS = (x, y) => [(x - cam.x) * sc + r.width / 2, (cam.y - y) * sc + r.height / 2];
+      const cars = agentsNow().filter((a) => LIT.has(a.kind) && !(a.z < -1));
+      g.save();
+      g.fillStyle = `rgba(8,14,34,${0.62 * dark})`;
+      g.fillRect(0, 0, r.width, r.height);
+      // Beams: cut the tint (destination-out), then a faint warm glow.
+      const beam = (a) => {
+        const len = a.kind === "bike" || a.kind === "e_scooter" ? 8 : 22, half = a.kind === "bike" || a.kind === "e_scooter" ? 0.35 : 0.42;
+        const c = Math.cos(a.heading), s = Math.sin(a.heading), fx = a.x + c * (a.length || 4) / 2, fy = a.y + s * (a.length || 4) / 2;
+        const [px, py] = toS(fx, fy);
+        if (px < -len * sc || py < -len * sc || px > r.width + len * sc || py > r.height + len * sc) return null;
+        const ang = -a.heading; // screen y points down
+        return { px, py, ang, R: len * sc, half };
+      };
+      const beams = cars.map(beam).filter(Boolean);
+      for (const pass of ["destination-out", "source-over"]) {
+        g.globalCompositeOperation = pass;
+        for (const b of beams) {
+          const gr = g.createRadialGradient(b.px, b.py, 0, b.px, b.py, b.R);
+          if (pass === "destination-out") { gr.addColorStop(0, `rgba(0,0,0,${0.9 * dark})`); gr.addColorStop(1, "rgba(0,0,0,0)"); }
+          else { gr.addColorStop(0, `rgba(255,236,170,${0.22 * dark})`); gr.addColorStop(1, "rgba(255,236,170,0)"); }
+          g.fillStyle = gr;
+          g.beginPath(); g.moveTo(b.px, b.py); g.arc(b.px, b.py, b.R, b.ang - b.half, b.ang + b.half); g.closePath(); g.fill();
+        }
+      }
+      // Head and tail lights.
+      const dot = Math.max(1.2, 0.35 * sc);
+      for (const a of cars) {
+        const c = Math.cos(a.heading), s = Math.sin(a.heading), hl = (a.length || 4) / 2, hw = (a.width || 1.8) / 2 - 0.25;
+        const two = a.kind !== "bike" && a.kind !== "e_scooter";
+        for (const [end, col] of [[1, `rgba(255,250,215,${dark})`], [-1, `rgba(255,30,30,${0.9 * dark})`]]) {
+          g.fillStyle = col;
+          for (const side of two ? [-1, 1] : [0]) {
+            const [px, py] = toS(a.x + c * hl * end - s * hw * side, a.y + s * hl * end + c * hw * side);
+            if (px < -5 || py < -5 || px > r.width + 5 || py > r.height + 5) continue;
+            g.beginPath(); g.arc(px, py, dot, 0, 2 * Math.PI); g.fill();
+          }
+        }
+      }
+      g.restore();
+    }
+    if (kind === 0) { drops = []; return; }
+    // Rain or snow in screen space: about one drop per 2,500 px².
+    const want = Math.round((r.width * r.height) / (kind === 1 ? 2500 : 3500));
+    while (drops.length < want) drops.push({ x: Math.random() * r.width, y: Math.random() * r.height, v: 0.6 + Math.random() * 0.8, p: Math.random() * 6.3 });
+    if (drops.length > want) drops.length = want;
+    g.save();
+    if (kind === 1) {
+      g.fillStyle = "rgba(70,90,110,0.10)"; g.fillRect(0, 0, r.width, r.height);
+      g.strokeStyle = dark > 0.5 ? "rgba(190,210,235,0.35)" : "rgba(200,215,235,0.45)"; g.lineWidth = 1;
+      g.beginPath();
+      for (const d of drops) {
+        d.y += 900 * d.v * dt; d.x += 180 * d.v * dt;
+        if (d.y > r.height) { d.y -= r.height + 20; d.x = Math.random() * r.width; }
+        if (d.x > r.width) d.x -= r.width;
+        g.moveTo(d.x, d.y); g.lineTo(d.x - 3 * d.v, d.y - 15 * d.v);
+      }
+      g.stroke();
+    } else {
+      g.fillStyle = "rgba(235,240,250,0.10)"; g.fillRect(0, 0, r.width, r.height);
+      g.fillStyle = "rgba(255,255,255,0.85)";
+      for (const d of drops) {
+        d.y += 45 * d.v * dt; d.p += dt * 1.5; d.x += Math.sin(d.p) * 20 * dt;
+        if (d.y > r.height) { d.y -= r.height + 10; d.x = Math.random() * r.width; }
+        if (d.x > r.width) d.x -= r.width; else if (d.x < 0) d.x += r.width;
+        g.beginPath(); g.arc(d.x, d.y, 1 + d.v * 1.2, 0, 2 * Math.PI); g.fill();
+      }
+    }
+    g.restore();
+  }
+
   // ------------------------------------------------------------ fast model
   // The core runs the streets off the screen in a fast queue model. The page
   // tells it what is on the screen (at most 4 times a second, and only
@@ -569,6 +689,7 @@
     const g = overlay.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, r.width, r.height);
+    drawSky(g, r);
     const list = lastStats ? lastStats.incidents || [] : [];
     $("incCount").textContent = list.length ? `${list.length} now` : "";
     const cam = TV.debugCam();
