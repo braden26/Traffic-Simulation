@@ -34,6 +34,10 @@
 //!    directions) gets the speed limit `limit` m/s; `limit` < 0 puts back
 //!    the limit as built. Returns the number of streets changed, or 0
 //!    (output = the reason as JSON text).
+//!    Delay map: `tl_link_lanes()`: output = the lane ids of each link (JSON
+//!    list of lists, by link id); `tl_heat()`: output = per link the mean
+//!    speed of its road users now over its speed limit, or -1 when it is
+//!    empty (JSON list, see [`LiveRun::heat`]).
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -303,6 +307,38 @@ impl LiveRun {
             sim.set_speed_limit(l, limit)?;
         }
         Ok(links)
+    }
+
+    /// Delay map: per link, the mean speed of the motor vehicles and riders
+    /// on it now (micro and fast model) over its speed limit, rounded to
+    /// 0.01; -1 for a link with nobody on it. Incidents and double-parked
+    /// trucks count as standing still.
+    pub fn heat(&self) -> Vec<f64> {
+        let sim = &self.city.sim;
+        let n = sim.net.links.len();
+        let (mut sum, mut cnt) = (vec![0.0; n], vec![0usize; n]);
+        for v in sim.vehicles.iter().filter(|v| v.alive) {
+            if let Some(l) = sim.net.lanes[v.lane].link {
+                sum[l] += v.v;
+                cnt[l] += 1;
+            }
+        }
+        for (l, (s, c)) in sum.iter_mut().zip(cnt.iter_mut()).enumerate() {
+            for (_, _, _, v) in sim.meso_link_vehicles(l) {
+                *s += v;
+                *c += 1;
+            }
+        }
+        (0..n)
+            .map(|l| {
+                if cnt[l] == 0 {
+                    -1.0
+                } else {
+                    let r = sum[l] / cnt[l] as f64 / sim.net.links[l].speed_limit.max(1.0);
+                    (r * 100.0).round() / 100.0
+                }
+            })
+            .collect()
     }
 
     pub fn frame(&self) -> FrameView {
@@ -616,6 +652,29 @@ pub extern "C" fn tl_speed_limit(x: f64, y: f64, limit: f64) -> u32 {
                 0
             }
         }
+    })
+}
+
+/// Lane ids of each link (JSON list of lists).
+#[no_mangle]
+pub extern "C" fn tl_link_lanes() -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        let out: Vec<&Vec<usize>> = run.city.sim.net.links.iter().map(|l| &l.lanes).collect();
+        s.out = serde_json::to_vec(&out).unwrap();
+        0
+    })
+}
+
+/// Delay map values (JSON list by link id).
+#[no_mangle]
+pub extern "C" fn tl_heat() -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        s.out = serde_json::to_vec(&run.heat()).unwrap();
+        0
     })
 }
 

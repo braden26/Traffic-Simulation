@@ -57,6 +57,10 @@
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
           x.tl_time_of_day(m.on, m.clock, m.rate);
+        } else if (m.cmd === "heat") {
+          if (m.lanes) { x.tl_link_lanes(); postMessage({ type: "linkLanes", lanes: text() }); }
+          x.tl_heat();
+          postMessage({ type: "heat", heat: text() });
         } else if (m.cmd === "speed") {
           const n = x.tl_speed_limit(m.x, m.y, m.limit);
           postMessage({ type: "speed", n, limit: m.limit, error: n ? "" : JSON.parse(text()) });
@@ -92,6 +96,7 @@
   let worker = null, runId = 0;
   let started = false;   // network and first frame are in the viewer
   let sentView = null, sentAt = -1e9; // last view sent to the core (fast model)
+  let linkLanes = null, heat = null, heatPending = false, heatAt = -1e9; // delay map
   let inFlight = 0;      // step requests not answered yet
   let lastT = 0;         // time of the newest frame
   let shownT = 0;        // time on the screen
@@ -108,6 +113,7 @@
     if (worker) worker.terminate();
     const my = ++runId;
     started = false; inFlight = 0; lastT = 0; shownT = 0; hist = []; lastStats = null; behind = false;
+    linkLanes = null; heat = null; heatPending = false; heatAt = -1e9;
     $("drop").classList.remove("hidden");
     $("prog").textContent = "Starting the simulation core…";
     let url;
@@ -158,6 +164,11 @@
       lastT = f.t;
       sample(lastStats);
       showStats();
+    } else if (m.type === "linkLanes") {
+      linkLanes = JSON.parse(m.lanes);
+    } else if (m.type === "heat") {
+      heat = JSON.parse(m.heat);
+      heatPending = false;
     } else if (m.type === "speed") {
       $("incHint").textContent = m.n ? (m.limit < 0 ? "Speed limit back to normal on this street." : `Speed limit ${zoneLabel(m.limit)} on this street (${m.n === 2 ? "both directions" : "one way"}).`)
         : `Not changed: ${m.error}.`;
@@ -189,6 +200,7 @@
     }
     lastTs = ts;
     drawIncidents();
+    drawHeat(ts);
     drawHand(ts);
     sendView(ts);
     // Keep frames a little ahead of the shown time. Above 4x, frames are
@@ -324,6 +336,42 @@
       g.fillStyle = "rgba(200,230,255,0.85)";
       if (held.kind === "car" || held.kind === "truck") { g.fillRect(-W * 0.38, -L * 0.3, W * 0.76, L * 0.16); g.fillRect(-W * 0.38, L * 0.18, W * 0.76, L * 0.1); }
       g.strokeStyle = "#111"; g.lineWidth = 1; g.beginPath(); g.roundRect(-W / 2, -L / 2, W, L, Math.min(W, L) * 0.25); g.stroke();
+    }
+    g.restore();
+  }
+
+  // ------------------------------------------------------------ delay map
+  // Each street coloured by how fast its traffic moves now against the
+  // speed limit: green near the limit, yellow, orange, red for a queue.
+  // The core sends new values every 2 s while the map is on.
+  function heatColour(r) {
+    if (r >= 0.75) return "rgba(46,204,64,0.45)";
+    if (r >= 0.5) return "rgba(255,220,0,0.5)";
+    if (r >= 0.25) return "rgba(255,133,27,0.55)";
+    return "rgba(255,40,40,0.6)";
+  }
+  function drawHeat(ts) {
+    if (!$("heatMap").checked || !started) return;
+    if (!heatPending && ts - heatAt > 2000) {
+      heatPending = true; heatAt = ts;
+      worker.postMessage({ cmd: "heat", lanes: !linkLanes });
+    }
+    const net = TV.recording && TV.recording.network;
+    if (!heat || !linkLanes || !net) return;
+    if (!net._laneById) net._laneById = new Map(net.lanes.map((l) => [l.id, l]));
+    const r = $("view").getBoundingClientRect(), g = $("overlay").getContext("2d"), cam = TV.debugCam();
+    g.save(); g.lineCap = "butt"; g.lineJoin = "round";
+    for (let k = 0; k < heat.length; k++) {
+      if (heat[k] < 0 || !linkLanes[k]) continue;
+      g.strokeStyle = heatColour(heat[k]);
+      for (const id of linkLanes[k]) {
+        const l = net._laneById.get(id);
+        if (!l || !l.points) continue;
+        g.lineWidth = Math.max(2, (l.width || 3.2) * cam.scale * 0.8);
+        g.beginPath();
+        l.points.forEach((q, i) => { const px = (q[0] - cam.x) * cam.scale + r.width / 2, py = (cam.y - q[1]) * cam.scale + r.height / 2; if (i) g.lineTo(px, py); else g.moveTo(px, py); });
+        g.stroke();
+      }
     }
     g.restore();
   }
