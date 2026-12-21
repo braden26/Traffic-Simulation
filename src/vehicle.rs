@@ -258,6 +258,11 @@ pub struct Vehicle {
     pub lc_aborted: bool,
     /// Stable key of this road user for keyed random draws.
     pub agent_key: u64,
+    /// A broken-down vehicle (incident): it stands still where it is, has no
+    /// route plan and blocks its lane until it is cleared
+    /// (`Simulation::add_incident`, `clear_incident`).
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl Vehicle {

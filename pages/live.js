@@ -44,6 +44,11 @@
           postMessage(frame());
         } else if (m.cmd === "demand") {
           x.tl_set_demand(m.scale);
+        } else if (m.cmd === "incident") {
+          const n = x.tl_add_incident(m.x, m.y, m.whole ? 1 : 0);
+          postMessage({ type: "incident", n, error: n ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "clearIncidents") {
+          x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
           x.tl_time_of_day(m.on, m.clock, m.rate);
         } else if (m.cmd === "step") {
@@ -132,6 +137,9 @@
       lastT = f.t;
       sample(lastStats);
       showStats();
+    } else if (m.type === "incident") {
+      $("incHint").textContent = m.n ? (m.n > 1 ? `Street closed: ${m.n} lanes blocked. Drivers choose other routes.` : "One lane blocked.")
+        : `Not placed: ${m.error}.`;
     } else if (m.type === "error") {
       $("drop").classList.remove("hidden");
       $("prog").textContent = "The simulation stopped: " + m.message + (m.panic ? " — " + m.panic : "");
@@ -154,6 +162,7 @@
       shownT = TV.time; // step keys and the scrub bar move the time
     }
     lastTs = ts;
+    drawIncidents();
     // Keep frames a little ahead of the shown time. Above 4x, frames are
     // further apart (the viewer interpolates between them).
     const dt = FRAME_DT * Math.max(1, speed / 4);
@@ -288,6 +297,61 @@
     g.fillStyle = "#ffb000"; g.fillRect(x - 1, 0, 2, h - 12);
     g.fillStyle = "#9aa0a8"; g.font = "10px system-ui, sans-serif";
     for (const hr of [0, 6, 12, 18]) g.fillText(String(hr).padStart(2, "0") + ":00", 2 + hr * bw, h - 1);
+  }
+
+  // ------------------------------------------------------------ incidents
+  // Mode "lane" or "street": the next tap on the map places a broken-down
+  // car there (the map does not pan or follow while a mode is on).
+  let incMode = null;
+  const stage = $("stage"), overlay = $("overlay");
+  function setIncMode(m) {
+    incMode = incMode === m ? null : m;
+    $("incLane").setAttribute("aria-pressed", String(incMode === "lane"));
+    $("incStreet").setAttribute("aria-pressed", String(incMode === "street"));
+    stage.classList.toggle("placing", !!incMode);
+    $("incHint").textContent = incMode ? "Tap a street on the map." : "";
+  }
+  function worldAt(e) {
+    const r = $("view").getBoundingClientRect(), cam = TV.debugCam();
+    return [cam.x + (e.clientX - r.left - r.width / 2) / cam.scale, cam.y - (e.clientY - r.top - r.height / 2) / cam.scale];
+  }
+  for (const type of ["pointerdown", "pointermove", "pointerup", "click", "wheel"]) {
+    stage.addEventListener(type, (e) => {
+      if (!incMode || e.target.closest("#zoom") || type === "wheel" || type === "pointermove") return;
+      e.stopPropagation();
+      e.preventDefault();
+      if (type === "pointerup" && started) {
+        const [x, y] = worldAt(e);
+        worker.postMessage({ cmd: "incident", x, y, whole: incMode === "street" });
+        setIncMode(incMode); // one placement per press: the mode goes off
+      }
+    }, true);
+  }
+  $("incLane").onclick = () => setIncMode("lane");
+  $("incStreet").onclick = () => setIncMode("street");
+  $("incClear").onclick = () => { if (worker) worker.postMessage({ cmd: "clearIncidents" }); $("incHint").textContent = ""; };
+
+  // Warning markers on top of the map.
+  function drawIncidents() {
+    const r = $("view").getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    if (overlay.width !== Math.round(r.width * dpr) || overlay.height !== Math.round(r.height * dpr)) {
+      overlay.width = Math.round(r.width * dpr); overlay.height = Math.round(r.height * dpr);
+    }
+    const g = overlay.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, r.width, r.height);
+    const list = lastStats ? lastStats.incidents || [] : [];
+    $("incCount").textContent = list.length ? `${list.length} now` : "";
+    if (!list.length) return;
+    const cam = TV.debugCam();
+    for (const i of list) {
+      const sx = (i.x - cam.x) * cam.scale + r.width / 2, sy = (cam.y - i.y) * cam.scale + r.height / 2;
+      if (sx < -20 || sy < -20 || sx > r.width + 20 || sy > r.height + 20) continue;
+      g.beginPath(); g.moveTo(sx, sy - 13); g.lineTo(sx + 11, sy + 7); g.lineTo(sx - 11, sy + 7); g.closePath();
+      g.fillStyle = i.closed ? "#ff3b30" : "#ffb000"; g.fill();
+      g.lineWidth = 1.5; g.strokeStyle = "#111"; g.stroke();
+      g.fillStyle = "#111"; g.font = "bold 12px system-ui, sans-serif"; g.textAlign = "center"; g.fillText("!", sx, sy + 5);
+    }
   }
 
   // ------------------------------------------------------------ controls

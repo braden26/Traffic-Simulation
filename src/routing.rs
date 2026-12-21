@@ -38,12 +38,16 @@ const EMA_FLOOR: f64 = 0.5;
 pub struct TravelTimes {
     pub ema: Vec<f64>,
     pub free_flow: Vec<f64>,
+    /// Links closed to traffic (incidents on every motor lane): route()
+    /// does not use them, except as the start link.
+    pub closed: Vec<bool>,
 }
 
 impl TravelTimes {
     pub fn new(net: &Network) -> Self {
         let ff: Vec<f64> = net.links.iter().map(|l| l.length / l.speed_limit.max(1.0)).collect();
-        Self { ema: ff.clone(), free_flow: ff }
+        let closed = vec![false; ff.len()];
+        Self { ema: ff.clone(), free_flow: ff, closed }
     }
 
     /// Record an experienced traversal time.
@@ -94,6 +98,9 @@ pub fn route(
         }
         let d_in = net.links[node].reference.end_dir();
         for nxt in net.successor_links(node, m) {
+            if tt.closed.get(nxt).copied().unwrap_or(false) {
+                continue;
+            }
             let turn = net.classify_turn(d_in, net.links[nxt].reference.start_dir());
             let pen = if turn == Turn::Far { p.far_turn_penalty } else { 0.0 };
             let cost = tt.ema[nxt] * noise(seed, agent, nxt, p.cost_noise) + pen;

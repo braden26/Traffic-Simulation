@@ -92,6 +92,22 @@ Demand: `Simulation::set_demand_scale(k)` multiplies all flow rates
 stop passenger demand do not change. `base_demand_at(t)` gives the
 generated demand before the scale.
 
+Time of day: `Simulation::set_demand_profile(Some(DemandProfile))` and
+`set_clock(clock, rate)` make the flows run at `demand_scale x profile(clock)`
+(`demand_factor()`). `DemandProfile::manhattan()` is the hourly volume of all
+crossings into Manhattan (NYC DOT, Manhattan River Crossings 2005, 24-hour
+total 1,884,733), relative to 12:00-13:00: night 0.24, 07:00-08:00 1.34,
+17:00-18:00 1.41 [V]; the same shape is used for pedestrians [D]. The factor
+interpolates between hour middles. `rate` > 1 gives a faster game day.
+
+Incidents: `add_incident(lane, s)` places a broken-down car (`Vehicle.disabled`)
+that stands still and blocks its lane; the vehicles behind stop or change
+lanes around it. It is placed only where the vehicles behind can stop. When
+all car lanes of a link are blocked, the link is closed
+(`TravelTimes.closed`, skipped by `route`), and vehicles whose remaining route
+uses it choose a new route at once. `clear_incident`, `clear_incidents`,
+`incidents`, `link_closed`.
+
 ## 4. Lane changes
 
 MOBIL (Kesting, Treiber, Helbing 2007) with a_thr 0.1, b_safe 3 (aggressive 4),

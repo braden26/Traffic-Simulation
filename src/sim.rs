@@ -94,6 +94,9 @@ pub struct Stats {
     /// Transit stops that a bus or tram passed without a dwell (spawned past
     /// the stop, or could not reach the stop lane in time).
     pub missed_stops: u64,
+    /// Incidents placed (`add_incident`).
+    #[serde(default)]
+    pub incidents: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -606,6 +609,7 @@ impl Simulation {
             lc_side: 0.0,
             lc_aborted: false,
             agent_key: key,
+            disabled: false,
             driver,
         };
         if id == self.vehicles.len() {
@@ -947,6 +951,10 @@ impl Simulation {
                 continue;
             }
             let v = &self.vehicles[id];
+            if v.disabled {
+                self.vehicles[id].plan_next = None;
+                continue;
+            }
             // A committed vehicle keeps its plan.
             if v.committed.is_some() && v.plan_next == v.committed {
                 continue;
@@ -1292,6 +1300,11 @@ impl Simulation {
                 continue;
             }
             let v = &self.vehicles[id];
+            if v.disabled {
+                // Stands still (it was stopped when it was placed).
+                self.accel[id] = 0.0;
+                continue;
+            }
             let (mut a, _) = self.path_accel(id, v.lane, v.s, v.lat);
             // During a lane change, also respect leaders in the lane being
             // left; a rider that sticks out of its lane, those in the
@@ -1434,7 +1447,8 @@ impl Simulation {
             }
             // Optional removal of permanently stuck vehicles.
             let ta = self.params.junction.teleport_after;
-            if ta > 0.0 && self.vehicles[id].alive && self.vehicles[id].stuck_time > ta && self.vehicles[id].transit.is_none() {
+            let v = &self.vehicles[id];
+            if ta > 0.0 && v.alive && !v.disabled && v.stuck_time > ta && v.transit.is_none() {
                 self.stats.teleported += 1;
                 self.remove_vehicle(id);
             }
@@ -1539,6 +1553,127 @@ impl Simulation {
         self.vehicles[id].s = s.max(self.vehicles[id].driver.length);
         self.rebuild_occupancy();
         id
+    }
+
+    /// Place an incident: a broken-down car whose front is at `s` on link
+    /// lane `lane`. It stands still and blocks the lane until it is cleared;
+    /// the vehicles behind it stop or change lanes around it. When every lane
+    /// of a link that cars may use is blocked, the link is closed for route
+    /// choice, and vehicles whose route uses it choose a new route.
+    /// Errors: the lane is a connector or not for cars, `s` is too close to
+    /// a lane end, or another road user is within a few metres.
+    pub fn add_incident(&mut self, lane: LaneId, s: f64) -> Result<VehicleId, String> {
+        let l = &self.net.lanes[lane];
+        let Some(link) = l.link else { return Err("incidents go on a link lane, not inside a junction".into()) };
+        if !l.allows(crate::network::modes::CAR) {
+            return Err("the lane is not for cars".into());
+        }
+        // Room for the longest car body (5.5 m) and 1 m to each lane end.
+        if !(s.is_finite() && s >= 6.5 && s <= l.length - 1.0) {
+            return Err(format!("position {s:.1} m is too close to an end of the {:.1} m lane", l.length));
+        }
+        const CLEAR: f64 = 2.0;
+        if self.occ[lane].iter().any(|o| o.pos > s - 5.5 - CLEAR && o.pos - o.len < s + CLEAR) {
+            return Err("another road user is there".into());
+        }
+        // A vehicle behind must be able to stop before it (a breakdown in
+        // front of a car that cannot stop in time is not placed).
+        let too_close = self.occ[lane].iter().any(|o| {
+            let gap = s - 5.5 - o.pos;
+            let b = self.vehicles[o.veh].driver.max_decel;
+            gap >= 0.0 && gap < o.v * o.v / (2.0 * b) + CLEAR
+        });
+        if too_close {
+            return Err("a vehicle behind could not stop in time".into());
+        }
+        let id = self.spawn_vehicle_at(VehicleClass::Car, vec![link], lane, s, 0.0);
+        let v = &mut self.vehicles[id];
+        v.s = s;
+        v.v = 0.0;
+        v.a = 0.0;
+        v.disabled = true;
+        v.plan_next = None;
+        self.stats.spawned -= 1; // not a trip
+        self.stats.incidents += 1;
+        self.rebuild_occupancy();
+        self.update_closed_links();
+        Ok(id)
+    }
+
+    /// Remove an incident placed with `add_incident`. Returns false if `id`
+    /// is not an incident.
+    pub fn clear_incident(&mut self, id: VehicleId) -> bool {
+        if !self.vehicles.get(id).is_some_and(|v| v.alive && v.disabled) {
+            return false;
+        }
+        self.remove_vehicle(id);
+        self.rebuild_occupancy();
+        self.update_closed_links();
+        true
+    }
+
+    /// Remove all incidents.
+    pub fn clear_incidents(&mut self) {
+        for (id, _, _) in self.incidents() {
+            self.remove_vehicle(id);
+        }
+        self.rebuild_occupancy();
+        self.update_closed_links();
+    }
+
+    /// The incidents now: (vehicle id, lane, front position).
+    pub fn incidents(&self) -> Vec<(VehicleId, LaneId, f64)> {
+        self.vehicles.iter().filter(|v| v.alive && v.disabled).map(|v| (v.id, v.lane, v.s)).collect()
+    }
+
+    /// True if every lane for cars of `link` is blocked by an incident.
+    pub fn link_closed(&self, link: LinkId) -> bool {
+        self.travel_times.closed[link]
+    }
+
+    /// Mark the links whose car lanes are all blocked, and give vehicles whose
+    /// remaining route uses a newly closed link a new route (traffic news).
+    fn update_closed_links(&mut self) {
+        let car = crate::network::modes::CAR;
+        let mut blocked = vec![false; self.net.lanes.len()];
+        for v in self.vehicles.iter().filter(|v| v.alive && v.disabled) {
+            blocked[v.lane] = true;
+        }
+        let mut newly = Vec::new();
+        for (k, link) in self.net.links.iter().enumerate() {
+            let mut car_lanes = link.lanes.iter().filter(|&&q| self.net.lanes[q].allows(car)).peekable();
+            let closed = car_lanes.peek().is_some() && car_lanes.all(|&q| blocked[q]);
+            if closed && !self.travel_times.closed[k] {
+                newly.push(k);
+            }
+            self.travel_times.closed[k] = closed;
+        }
+        if newly.is_empty() {
+            return;
+        }
+        for id in 0..self.vehicles.len() {
+            let v = &self.vehicles[id];
+            if !v.alive || v.disabled || v.transit.is_some() || v.is_last_link() {
+                continue;
+            }
+            if !v.route[v.route_idx + 1..].iter().any(|l| newly.contains(l)) {
+                continue;
+            }
+            // Keep the next link when the vehicle has committed to it.
+            if v.committed.is_some() {
+                continue;
+            }
+            let cur = v.current_link();
+            let dest = *v.route.last().unwrap();
+            let key = hash_words(&[v.agent_key, self.tick, 0x1C1D]);
+            if let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), cur, dest, self.seed, key) {
+                let v = &mut self.vehicles[id];
+                v.route = r;
+                v.route_idx = 0;
+                let pn = self.next_on_route(id, self.vehicles[id].lane, 0);
+                self.vehicles[id].plan_next = pn;
+            }
+        }
     }
 
     // ------------------------------------------------------------------

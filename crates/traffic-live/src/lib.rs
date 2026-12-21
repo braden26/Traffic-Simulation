@@ -16,6 +16,10 @@
 //!    profile (`DemandProfile::manhattan`) with the clock at `clock` s after
 //!    midnight, running `rate` clock seconds per simulated second; on = 0
 //!    gives constant demand. `tl_profile()`: output = the 24 hourly factors.
+//!    `tl_add_incident(x, y, whole)`: a broken-down car on the car lane
+//!    nearest to (x, y) m (within 4 m); whole = 1 blocks every car lane of
+//!    that street (direction) and closes it. Returns the number placed, or 0
+//!    (output = the reason as JSON text). `tl_clear_incidents()`.
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -62,6 +66,16 @@ pub struct LiveRun {
     pub bridge: ViewBridge,
 }
 
+/// One incident for the page: where to draw its marker.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IncidentView {
+    pub id: usize,
+    pub x: f64,
+    pub y: f64,
+    /// The street is closed (every car lane blocked).
+    pub closed: bool,
+}
+
 /// Totals for the page's statistics panel.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LiveStats {
@@ -95,6 +109,8 @@ pub struct LiveStats {
     pub boardings: u64,
     /// Mean travel time of the vehicles that arrived (s).
     pub mean_trip_time: f64,
+    /// Incidents now (broken-down cars).
+    pub incidents: Vec<IncidentView>,
     /// Fault counters (must stay 0).
     pub overlaps: u64,
     pub conflict_overlaps: u64,
@@ -124,6 +140,69 @@ impl LiveRun {
             self.city.step();
         }
         self.city.sim.time
+    }
+
+    /// Place an incident on the car lane nearest to `(x, y)` (within 4 m of
+    /// the lane edge), centred there; with `whole_street`, on every car lane
+    /// of that link (all or none). Returns the incident ids.
+    pub fn add_incident_at(
+        &mut self,
+        x: f64,
+        y: f64,
+        whole_street: bool,
+    ) -> Result<Vec<usize>, String> {
+        let sim = &mut self.city.sim;
+        let p = traffic_sim::geom::Vec2::new(x, y);
+        let car = traffic_sim::network::modes::CAR;
+        // (distance outside the lane, |offset from the centre|, lane, s)
+        let mut best: Option<(f64, f64, usize, f64)> = None;
+        for (i, l) in sim.net.lanes.iter().enumerate() {
+            if l.link.is_none() || !l.allows(car) {
+                continue;
+            }
+            let (s, lat) = l.geom.project(p);
+            let out = (lat.abs() - l.width / 2.0).max(0.0);
+            if s <= 0.0 || s >= l.length || out > 4.0 {
+                continue;
+            }
+            if best.is_none_or(|b| (out, lat.abs()) < (b.0, b.1)) {
+                best = Some((out, lat.abs(), i, s));
+            }
+        }
+        let Some((_, _, lane, s)) = best else {
+            return Err("no street for cars here".into());
+        };
+        // The click marks the middle of the car (about 4.5 m long).
+        let front = s + 2.25;
+        let lanes: Vec<usize> = if whole_street {
+            let link = sim.net.lanes[lane].link.unwrap();
+            sim.net.links[link]
+                .lanes
+                .iter()
+                .copied()
+                .filter(|&q| sim.net.lanes[q].allows(car))
+                .collect()
+        } else {
+            vec![lane]
+        };
+        let mut ids = Vec::new();
+        for q in lanes {
+            let sq = if q == lane {
+                front
+            } else {
+                sim.net.map_pos(lane, front, q)
+            };
+            match sim.add_incident(q, sq) {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    for id in ids {
+                        sim.clear_incident(id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     pub fn frame(&self) -> FrameView {
@@ -164,6 +243,22 @@ impl LiveRun {
             } else {
                 0.0
             },
+            incidents: sim
+                .incidents()
+                .into_iter()
+                .map(|(id, lane, s)| {
+                    let (p, _) =
+                        sim.net
+                            .lane_pose(lane, s - sim.vehicles[id].driver.length / 2.0, 0.0);
+                    let closed = sim.net.lanes[lane].link.is_some_and(|l| sim.link_closed(l));
+                    IncidentView {
+                        id,
+                        x: p.x,
+                        y: p.y,
+                        closed,
+                    }
+                })
+                .collect(),
             overlaps: sim.stats.overlaps,
             conflict_overlaps: sim.stats.conflict_overlaps,
             ped_conflicts: sim.stats.ped_conflicts,
@@ -286,6 +381,33 @@ pub extern "C" fn tl_time_of_day(on: u32, clock: f64, rate: f64) -> u32 {
     })
 }
 
+/// Place an incident at (x, y); see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_add_incident(x: f64, y: f64, whole: u32) -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 0 };
+        match run.add_incident_at(x, y, whole == 1) {
+            Ok(ids) => ids.len() as u32,
+            Err(e) => {
+                s.out = serde_json::to_vec(&e).unwrap();
+                0
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_clear_incidents() -> u32 {
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            run.city.sim.clear_incidents();
+            0
+        }
+        None => 2,
+    })
+}
+
 /// Output: the 24 hourly factors of the time-of-day profile (JSON list).
 #[no_mangle]
 pub extern "C" fn tl_profile() -> u32 {
@@ -388,6 +510,51 @@ mod tests {
             (st.overlaps, st.conflict_overlaps, st.ped_conflicts),
             (0, 0, 0)
         );
+    }
+
+    /// An incident by position: one lane, then a whole street (closed).
+    #[test]
+    fn incidents_by_position() {
+        let mut run = LiveRun::new(Scenario::DemoCity, 3);
+        run.city.sim.set_demand_scale(0.0); // empty streets: room everywhere
+        assert!(run.add_incident_at(1e6, 1e6, false).is_err());
+        // Middle of the first car lane of a link with two car lanes.
+        let sim = &run.city.sim;
+        let car = traffic_sim::network::modes::CAR;
+        let link = (0..sim.net.links.len())
+            .find(|&k| {
+                sim.net.links[k]
+                    .lanes
+                    .iter()
+                    .filter(|&&q| sim.net.lanes[q].allows(car))
+                    .count()
+                    >= 2
+                    && sim.net.links[k].length > 60.0
+            })
+            .unwrap();
+        let lane = sim.net.links[link]
+            .lanes
+            .iter()
+            .copied()
+            .find(|&q| sim.net.lanes[q].allows(car))
+            .unwrap();
+        let (p, _) = sim
+            .net
+            .lane_pose(lane, sim.net.lanes[lane].length / 2.0, 0.0);
+        let ids = run.add_incident_at(p.x, p.y, false).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(!run.city.sim.link_closed(link));
+        let st = run.stats();
+        assert_eq!(st.incidents.len(), 1);
+        assert!((st.incidents[0].x - p.x).hypot(st.incidents[0].y - p.y) < 1.0);
+        run.city.sim.clear_incidents();
+        let ids = run.add_incident_at(p.x, p.y, true).unwrap();
+        assert!(ids.len() >= 2);
+        assert!(run.city.sim.link_closed(link));
+        assert!(run.stats().incidents.iter().all(|i| i.closed));
+        // A second whole-street incident at the same place fails and adds none.
+        assert!(run.add_incident_at(p.x, p.y, true).is_err());
+        assert_eq!(run.city.sim.incidents().len(), ids.len());
     }
 
     #[test]
