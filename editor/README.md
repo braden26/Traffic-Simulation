@@ -86,7 +86,7 @@ In Rust: `traffic_scenario::load(&traffic_scenario::parse(&text)?, Params::defau
 
 ```
 node editor/test/editor.test.js      # editor logic in Node (no browser); uses sim-wasm.js when it is built
-cargo test -p traffic-scenario       # loader
+cargo test -p traffic-scenario       # loader, including 2000 random scenarios that must not panic it or the core
 ```
 
 The editor test runs `editor.js` with a small stand-in DOM. It edits
