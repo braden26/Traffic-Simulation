@@ -603,11 +603,19 @@
       drawAgents(lower, bad);
       if (D.drawCrossingGates) D.drawCrossingGates(ctx, prep, agents, o);
       if (D.drawUpper) D.drawUpper(ctx, rec.network, prep, o);
+      // Signals and signs on a bridge or ramp go with the deck.
+      const up = Object.assign({}, o, { level: "upper" });
+      D.drawSignals(ctx, rec.network, frame.signalState, up);
+      if (D.drawSigns) D.drawSigns(ctx, rec.network, up, prep);
       if (upper.length) drawAgents(upper, bad);
+      if (D.drawPlanCrossings) D.drawPlanCrossings(ctx, rec.network, o);
     } else {
       drawNetwork();
       drawSignals(frame);
       drawAgents(agents, bad);
+      if (window.TrafficDetailed && window.TrafficDetailed.drawPlanCrossings) {
+        window.TrafficDetailed.drawPlanCrossings(ctx, rec.network, { scale: cam.scale });
+      }
     }
     drawScreenOverlays(frame, agents);
     updatePanel(idx, frame, ov);

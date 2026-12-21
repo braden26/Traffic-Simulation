@@ -5,7 +5,7 @@
 //! [`crate::snapshot`] to the view types, so `snapshot` stays the single
 //! place that reads simulation internals.
 
-use crate::network::{modes, CrossingControl as CoreCrossing, Turn};
+use crate::network::{modes, CrossingControl as CoreCrossing, Structure, Turn};
 use crate::signals::Aspect;
 use crate::sim::Simulation;
 use crate::snapshot::{self, AgentKind as CoreKind, SignShapeKind};
@@ -16,10 +16,20 @@ use traffic_view_api as v;
 pub const CROSSING_ID_BASE: u32 = 1_000_000;
 pub const WALKWAY_ID_BASE: u32 = 2_000_000;
 pub const RAIL_ID_BASE: u32 = 3_000_000;
-/// Stop ids of subway stations.
+/// Stop ids of rail and subway stations.
 pub const SUBWAY_STOP_ID_BASE: u32 = 4_000_000;
 /// Elevation given to core rail (subway) lines and trains, metres.
 pub const SUBWAY_DEPTH: f64 = -12.0;
+
+/// A core elevation list as a view elevation: None when empty, all zero,
+/// or not one value per point.
+fn elevation(z: &[f64], points: usize) -> Option<Vec<f64>> {
+    (z.len() == points && z.iter().any(|z| *z != 0.0)).then(|| z.to_vec())
+}
+
+fn nonzero(z: f64) -> Option<f64> {
+    (z != 0.0).then_some(z)
+}
 
 fn lane_kind(m: u8) -> v::LaneKind {
     if m == modes::TRAM {
@@ -91,7 +101,12 @@ impl ViewBridge {
                 connector: l.connector,
                 speed_limit: Some(l.speed_limit),
                 turn: l.turn.map(|t| turn_kind(t, ns.left_hand_traffic)),
-                elevation: None,
+                elevation: elevation(&l.elevation, l.points.len()),
+                structure: match l.structure {
+                    Structure::AtGrade => None,
+                    Structure::Bridge => Some(v::StructureKind::Bridge),
+                    Structure::Tunnel => Some(v::StructureKind::Tunnel),
+                },
             });
         }
         let mut signal_groups = Vec::new();
@@ -109,17 +124,20 @@ impl ViewBridge {
                 connector: false,
                 speed_limit: None,
                 turn: None,
-                elevation: None,
+                elevation: elevation(&c.elevation, c.points.len()),
+                structure: None,
             });
             // One pedestrian head at each end of a signalised crossing.
             if let (Some(g), Some(first), Some(last)) = (c.signal_group, c.points.first(), c.points.last()) {
                 let h = (last[1] - first[1]).atan2(last[0] - first[0]);
-                for (p, heading) in [(*first, h), (*last, h + std::f64::consts::PI)] {
+                let (z0, z1) = (c.elevation.first().copied(), c.elevation.last().copied());
+                for (p, heading, z) in [(*first, h, z0), (*last, h + std::f64::consts::PI, z1)] {
                     net.signals.push(v::SignalView {
                         id: net.signals.len() as u32,
                         position: p,
                         heading,
                         controls: v::SignalTarget::Pedestrian,
+                        z: z.filter(|z| *z != 0.0),
                     });
                     signal_groups.push((g, true));
                 }
@@ -135,7 +153,8 @@ impl ViewBridge {
                 connector: false,
                 speed_limit: None,
                 turn: None,
-                elevation: None,
+                elevation: elevation(&w.elevation, w.points.len()),
+                structure: None,
             });
         }
         for (i, r) in ns.rail_lines.iter().enumerate() {
@@ -149,9 +168,16 @@ impl ViewBridge {
                     connector: false,
                     speed_limit: None,
                     turn: None,
-                    // Core rail lines are subway lines (trains carry the
-                    // UNDERGROUND flag); 12 m is a typical cut-and-cover depth.
-                    elevation: Some(vec![SUBWAY_DEPTH; r.len()]),
+                    // A line without elevation is a subway line (its trains
+                    // carry the UNDERGROUND flag); 12 m is a typical
+                    // cut-and-cover depth.
+                    elevation: ns
+                        .rail_elevations
+                        .get(i)
+                        .filter(|z| z.len() == r.len())
+                        .cloned()
+                        .or_else(|| Some(vec![SUBWAY_DEPTH; r.len()])),
+                    structure: None,
                 });
             }
         }
@@ -162,15 +188,18 @@ impl ViewBridge {
                 position: h.pos,
                 heading: h.heading,
                 controls: signal_target(m),
+                z: nonzero(h.z),
             });
             signal_groups.push((h.group, false));
         }
         for s in &ns.stops {
             let kind = if ns.lanes[s.lane].modes == modes::TRAM { v::StopKind::Tram } else { v::StopKind::Bus };
-            net.stops.push(v::StopView { id: s.id as u32, kind, position: s.pos, name: Some(s.name.clone()) });
+            net.stops.push(v::StopView { id: s.id as u32, kind, position: s.pos, name: Some(s.name.clone()), z: nonzero(s.z) });
         }
-        // Subway stations (core rail lines are subway lines): the platform
-        // centre on the line's drawn loop. A loop passes each station twice
+        // Rail stations: the platform centre on the line's drawn loop. On a
+        // line without elevation (or below ground) they are subway stations;
+        // at ground level or above, rail stations (the viewer draws a
+        // platform). A loop passes each station twice
         // (outbound and return), so stations closer than 30 m with the same
         // name are one station.
         for (li, line) in sim.rail.lines.iter().enumerate() {
@@ -183,18 +212,20 @@ impl ViewBridge {
             let train_len = sim.rail.trains.iter().find(|t| t.line == li).map_or(0.0, |t| t.length);
             for st in &line.stations {
                 let s = (st.pos - train_len / 2.0).rem_euclid(line.length);
-                let p = shape.point_at(s / line.length * shape.length());
+                let sd = s / line.length * shape.length();
+                let p = shape.point_at(sd);
+                let z = sim.rail.line_z_at(li, sd);
+                let kind = if z.is_some_and(|z| z > -crate::network::LEVEL_SEPARATION) { v::StopKind::Rail } else { v::StopKind::Subway };
                 let dup = net.stops.iter().any(|q| {
-                    q.kind == v::StopKind::Subway
-                        && q.name.as_deref() == Some(&st.name)
-                        && (q.position[0] - p.x).hypot(q.position[1] - p.y) < 30.0
+                    q.kind == kind && q.name.as_deref() == Some(&st.name) && (q.position[0] - p.x).hypot(q.position[1] - p.y) < 30.0
                 });
                 if !dup {
                     net.stops.push(v::StopView {
                         id: SUBWAY_STOP_ID_BASE + net.stops.len() as u32,
-                        kind: v::StopKind::Subway,
+                        kind,
                         position: [p.x, p.y],
                         name: Some(st.name.clone()),
+                        z: z.and_then(nonzero),
                     });
                 }
             }
@@ -212,8 +243,10 @@ impl ViewBridge {
                 heading: sg.heading,
                 lane: Some(sg.lane as u32),
                 value: sg.value,
+                z: nonzero(sg.z),
             });
         }
+        net.plan_crossings = ns.plan_crossings.clone();
         for (i, c) in ns.conflicts.iter().enumerate() {
             net.conflicts.push(v::ConflictView { id: i as u32, position: c.pos });
         }
@@ -260,7 +293,9 @@ impl ViewBridge {
                 load: a.load,
                 capacity: a.capacity,
                 accel: Some(a.accel),
-                z: (a.flags & snapshot::FLAG_UNDERGROUND != 0).then_some(SUBWAY_DEPTH),
+                // Core height when the network has levels (or the train's line
+                // has an elevation); else subway trains at SUBWAY_DEPTH.
+                z: a.z.or((a.flags & snapshot::FLAG_UNDERGROUND != 0).then_some(SUBWAY_DEPTH)),
             }
         }));
         out.signals.clear();

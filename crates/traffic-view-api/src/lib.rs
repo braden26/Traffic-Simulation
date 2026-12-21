@@ -57,6 +57,11 @@ pub struct NetworkView {
     /// decoration where this is empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buildings: Vec<BuildingView>,
+    /// Network errors: points where two roads cross in plan with no
+    /// junction and less than [`LEVEL_SEPARATION`] between their levels.
+    /// Viewers mark them. A correct network has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_crossings: Vec<Point>,
 }
 
 impl Default for NetworkView {
@@ -71,6 +76,7 @@ impl Default for NetworkView {
             conflicts: Vec::new(),
             signs: Vec::new(),
             buildings: Vec::new(),
+            plan_crossings: Vec::new(),
         }
     }
 }
@@ -104,6 +110,22 @@ pub struct LaneView {
     /// Viewers draw bridges, embankments, cuttings and tunnels from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elevation: Option<Vec<f64>>,
+    /// What the lane is built on, where it is not plain ground. Viewers
+    /// draw the sunken parts of a `Tunnel` lane as covered (also when they
+    /// are less than 4 m deep). `Bridge` is for information: a bridge link
+    /// often includes its ramps, so viewers draw it by its height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<StructureKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructureKind {
+    Bridge,
+    Tunnel,
+    /// A kind this version does not know (drawn from the elevation only).
+    #[serde(other)]
+    Other,
 }
 
 /// Elevation of a [`LaneKind::Rail`] lane that has no (valid) `elevation`:
@@ -217,6 +239,11 @@ pub struct SignView {
     /// km/h or mph for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
+    /// Height of the road surface at the post, metres (as
+    /// [`LaneView::elevation`]); absent = 0. Viewers draw signs on a bridge
+    /// with the deck and hide signs in a tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -294,6 +321,10 @@ pub struct StopView {
     pub position: Point,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Height of the stop, metres (as [`LaneView::elevation`]); absent = 0
+    /// (subway stops: underground).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -315,6 +346,9 @@ pub struct SignalView {
     pub heading: f64,
     /// Which traffic this head controls.
     pub controls: SignalTarget,
+    /// Height of the road surface at the head, metres; absent = 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -516,6 +550,22 @@ fn check_network(n: &NetworkView) -> io::Result<()> {
         if !finite {
             return Err(invalid(format!("lane {} has a non-finite number", l.id)));
         }
+    }
+    let zs = n
+        .signs
+        .iter()
+        .map(|x| x.z)
+        .chain(n.stops.iter().map(|x| x.z))
+        .chain(n.signals.iter().map(|x| x.z));
+    if !zs.flatten().all(f64::is_finite)
+        || !n
+            .plan_crossings
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite())
+    {
+        return Err(invalid(
+            "a sign, stop, signal or plan crossing has a non-finite number".into(),
+        ));
     }
     for b in &n.buildings {
         if !(b.height.is_finite()
@@ -884,12 +934,14 @@ mod tests {
                 speed_limit: Some(13.9),
                 turn: None,
                 elevation: None,
+                structure: None,
             }],
             signals: vec![SignalView {
                 id: 7,
                 position: [90.0, 0.0],
                 heading: 0.0,
                 controls: SignalTarget::Vehicle,
+                z: None,
             }],
             ..Default::default()
         };
@@ -947,6 +999,7 @@ mod tests {
                 heading: 0.5,
                 lane: Some(4),
                 value: Some(13.4112),
+                z: None,
             }],
             ..Default::default()
         };
@@ -1006,6 +1059,7 @@ mod tests {
             speed_limit: None,
             turn: None,
             elevation: None,
+            structure: None,
         };
         assert_eq!(l.elevation_at(30.0), 0.0);
         l.elevation = Some(vec![0.0, 6.0, 6.0]);
@@ -1080,6 +1134,7 @@ mod tests {
             speed_limit: None,
             turn: None,
             elevation: Some(vec![0.0, f64::INFINITY]),
+            structure: None,
         });
         assert!(RecordingWriter::new(Vec::new(), &net).is_err());
     }
@@ -1102,6 +1157,7 @@ mod tests {
                 heading: 0.0,
                 lane: None,
                 value: None,
+                z: None,
             }],
             ..Default::default()
         };
