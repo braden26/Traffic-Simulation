@@ -474,10 +474,19 @@ struct BusPlan {
 /// Midtown Manhattan with all road and pedestrian demand multiplied by
 /// `demand_scale` (1.0 = normal weekday midday, about 10,000 cars per hour
 /// entering the area). Transit timetables do not change.
+/// Share of trucks in the motor vehicle demand (see `midtown_scaled`).
+pub const TRUCK_SHARE: f64 = 0.05;
+/// Share of trucks that double-park once for a delivery (doc 06 Section
+/// 2.6: about 40 % of commercial vehicles park where they may not).
+pub const DOUBLE_PARK_SHARE: f64 = 0.4;
+
 pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
     assert!(demand_scale >= 0.0, "demand_scale must not be negative");
     // New York City: no turn on red (NYC Traffic Rules 4-03(a)(2)).
     params.signal.turn_on_red = false;
+    // Trucks in Midtown are single-unit box trucks and large vans (53 ft
+    // trailers keep to through truck routes) [D]: 6.5-10 m, mean 8 m.
+    params.truck.length = crate::params::Normal::new(8.0, 1.0, 6.5, 10.0);
     let k = demand_scale;
     let (ni, nj) = (AVENUES.len(), STREETS.len());
     let ave_blocks: Vec<Vec<Option<Block>>> = AVENUES.iter().map(|a| expand(a.blocks)).collect();
@@ -684,6 +693,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     let corner_walk_nodes: Vec<usize> = net.walk_nodes.iter().filter(|w| w.edges.len() >= 2).map(|w| w.id).collect();
     let walk_nodes: Vec<usize> = net.walk_nodes.iter().filter(|w| w.edges.len() == 1).map(|w| w.id).collect();
     let mut sim = Simulation::new(net, params, seed);
+    sim.set_kerb_deliveries(DOUBLE_PARK_SHARE);
     for c in controllers {
         sim.add_controller(c);
     }
@@ -981,8 +991,13 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
             .map(|x| (x, lanes_of(x) * ahead(e, x)))
             .collect();
         let total: f64 = ws.iter().map(|w| w.1).sum();
+        // Trucks: about 5 % of the motor vehicles. MTA counts for the
+        // Congestion Relief Zone (January 2025, average weekday): cars,
+        // pickups and vans 57 %, taxis and for-hire vehicles 36 % of entries,
+        // so trucks, buses and motorcycles share the other 7 % [D].
         for (x, w) in ws {
-            flows.push((VehicleClass::Car, e, x, rate * w / total));
+            flows.push((VehicleClass::Car, e, x, (1.0 - TRUCK_SHARE) * rate * w / total));
+            flows.push((VehicleClass::Truck, e, x, TRUCK_SHARE * rate * w / total));
         }
     }
     // Bicycles: from avenue and street entries with bike access to exits with

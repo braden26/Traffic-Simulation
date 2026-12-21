@@ -460,6 +460,51 @@ pub struct WeatherParams {
     pub time_gap_factor: f64,
     /// Multiplier on comfortable decel b and b_safe (lower on snow).
     pub decel_factor: f64,
+    /// Multiplier on the saturation flow of the meso (distant-area) model.
+    /// Set it to the capacity change that the micro factors above give, so
+    /// that both models agree (see `WeatherParams::rain`).
+    #[serde(default = "one")]
+    pub capacity_factor: f64,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+impl WeatherParams {
+    /// Errors for factors outside the range that the model supports.
+    pub fn check(&self) -> Result<(), String> {
+        let ok = (0.5..=1.0).contains(&self.free_speed_factor)
+            && (1.0..=2.0).contains(&self.time_gap_factor)
+            && (0.5..=1.0).contains(&self.decel_factor)
+            && (0.4..=1.0).contains(&self.capacity_factor);
+        if ok {
+            Ok(())
+        } else {
+            Err("weather: free_speed 0.5-1, time_gap 1-2, decel 0.5-1, capacity 0.4-1".into())
+        }
+    }
+
+    /// Dry road, good visibility.
+    pub fn clear() -> Self {
+        WeatherParams { free_speed_factor: 1.0, time_gap_factor: 1.0, decel_factor: 1.0, capacity_factor: 1.0 }
+    }
+
+    /// Rain (about 1.6 cm/h) [V] FHWA (pass 4 Section 2): free-flow speed
+    /// -6 to -9 % (used: -7.5 %), capacity -10 to -11 % (used: -10.5 %).
+    /// The time-gap factor 1.29 gives that capacity on a signalised lane:
+    /// 1,843 -> 1,649 veh/h (examples/calibrate.rs method, 6 seeds).
+    pub fn rain() -> Self {
+        WeatherParams { free_speed_factor: 0.925, time_gap_factor: 1.29, decel_factor: 1.0, capacity_factor: 0.895 }
+    }
+
+    /// Snow [V] FHWA (pass 4 Section 2): free-flow speed -5 to -19 % (used:
+    /// -12 %), capacity -12 to -20 % (used: -16 %). Comfortable decel 0.8
+    /// [D] for lower friction. Time-gap factor 1.48 gives 1,843 -> about
+    /// 1,545 veh/h on a signalised lane (same method).
+    pub fn snow() -> Self {
+        WeatherParams { free_speed_factor: 0.88, time_gap_factor: 1.48, decel_factor: 0.8, capacity_factor: 0.84 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -833,7 +878,7 @@ impl Default for Params {
                 operating_margin: 20.0,
             },
             routing: RoutingParams { ema_alpha: 0.1, cost_noise: 0.1, far_turn_penalty: 6.0, reroute_probability: 0.05 },
-            weather: WeatherParams { free_speed_factor: 1.0, time_gap_factor: 1.0, decel_factor: 1.0 },
+            weather: WeatherParams::clear(),
             grade: GradeParams::default(),
         }
     }
@@ -897,6 +942,9 @@ impl Params {
         }
         if !(g.tunnel_time_gap_factor >= 1.0 && g.upgrade_time_gap_slope >= 0.0 && g.max_time_gap_factor >= 1.0) {
             e.push("grade: time gap factors must be >= 1 and the slope >= 0".into());
+        }
+        if let Err(m) = self.weather.check() {
+            e.push(m);
         }
         if self.mobil.b_safe_aggressive >= self.car.max_decel {
             e.push("mobil.b_safe must be below the maximum deceleration (baseline 3.2)".into());

@@ -467,7 +467,9 @@ fn stop_sign_full_stop_share_without_conflicts_matches_shrp2() {
         t.sim.step();
         for v in t.sim.vehicles.iter().filter(|v| v.alive) {
             let l = &t.sim.net.lanes[v.lane];
-            let near_line = !l.is_connector() && l.link == Some(t.south_in) && l.length - v.s < 3.0;
+            // Within 3 m of the stop line (set back for swept paths, see
+            // `Lane::stop_back`).
+            let near_line = !l.is_connector() && l.link == Some(t.south_in) && l.length - l.stop_back - v.s < 3.0;
             if near_line {
                 let m = min_speed.entry(v.agent_key).or_insert(f64::INFINITY);
                 *m = m.min(v.v);

@@ -19,15 +19,6 @@ fn scan(g: &mut Grid, seconds: f64, what: &str) {
         g.sim.step();
         let f = bridge.frame(&g.sim);
         for (a, b) in find_overlaps(&f) {
-            // Known limitation (see docs/ARCHITECTURE.md): a long rigid body
-            // (> 8 m) on a tight turn sweeps outside its lane. Junction radii
-            // are not yet sized for a design truck. Pedestrian pairs still count.
-            let fa = f.agents.iter().find(|x| x.id == a).unwrap();
-            let fb = f.agents.iter().find(|x| x.id == b).unwrap();
-            let ped = |x: &traffic_view_api::AgentView| x.kind == traffic_view_api::AgentKind::Pedestrian;
-            if !ped(fa) && !ped(fb) && (fa.length > 8.0 || fb.length > 8.0) {
-                continue;
-            }
             if faults.len() < 6 {
                 let mut msg = format!("t={:.2}", g.sim.time);
                 for id in [a, b] {

@@ -1,0 +1,132 @@
+//! Swept paths of long trucks and buses at junctions (see
+//! `network::Lane::swept`). On a tight turn the middle of a long body cuts
+//! the inside of the curve, into the opposite lane or over a stop line,
+//! further than the conflict areas (lane widths) reach. Rules:
+//!
+//! - a heavy vehicle commits to a connector only when no road user is in, or
+//!   committed to, a swept zone of it at a time that overlaps its own;
+//! - a road user commits to a connector only when no committed heavy vehicle
+//!   sweeps its path at an overlapping time;
+//! - a road user that comes to a stop line inside a swept zone waits before
+//!   the zone while a committed heavy vehicle has not passed (as a driver
+//!   stops short to let a turning truck through), and heavy and other road
+//!   users on connectors stop before a swept zone that is in use (the same
+//!   safety net as for conflict areas).
+use super::Simulation;
+use crate::junction::Window;
+use crate::network::{LaneId, PathRef, SweptZone};
+use crate::vehicle::VehicleId;
+
+impl Simulation {
+    /// Heavy users of connector `c` that are on it or committed to it and
+    /// whose body has not yet passed the zone end `end`, other than `id`.
+    fn heavy_sweepers(&self, c: LaneId, end: f64, id: VehicleId) -> impl Iterator<Item = VehicleId> + '_ {
+        self.users_of_connector(c).into_iter().filter(move |&u| {
+            let w = &self.vehicles[u];
+            u != id
+                && w.driver.heavy
+                && (w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0))
+                && self.dist_to_connector(u, c).is_some_and(|d| d + end + w.driver.length > 0.0)
+        })
+    }
+
+    /// Road lane `lane` ends at the junction of connector `c`.
+    fn lane_enters(&self, lane: LaneId, c: LaneId) -> bool {
+        let l = &self.net.lanes[lane];
+        l.link.is_some_and(|k| Some(self.net.links[k].to) == self.net.lanes[c].node)
+    }
+
+    /// Commit check for vehicle `id` on connector `c` (see module notes).
+    pub(crate) fn swept_clear(&self, id: VehicleId, c: LaneId) -> bool {
+        let h = self.params.junction.conflict_headway;
+        // Committed heavy vehicles that sweep my path.
+        for &(hc, i) in &self.net.lanes[c].swept_by {
+            let z = &self.net.lanes[hc].swept[i];
+            let Some(mine) = self.vehicle_window(id, c, z.other_begin, z.other_end, true) else { continue };
+            for u in self.heavy_sweepers(hc, z.my_end, id) {
+                if self.vehicle_window(u, hc, z.my_begin, z.my_end, false).is_some_and(|w| w.overlaps(&mine, h)) {
+                    return false;
+                }
+            }
+        }
+        if !self.vehicles[id].driver.heavy {
+            return true;
+        }
+        // My own swept zones.
+        for z in &self.net.lanes[c].swept {
+            let Some(mine) = self.vehicle_window(id, c, z.my_begin, z.my_end, true) else { continue };
+            if !self.swept_zone_free(id, z, &mine, h) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// No road user other than `id` is in the other path's part of zone `z`
+    /// at a time that overlaps `mine`.
+    fn swept_zone_free(&self, id: VehicleId, z: &SweptZone, mine: &Window, h: f64) -> bool {
+        let o = z.other;
+        if self.path_occupied(PathRef::Lane(o), z.other_begin, z.other_end, id) {
+            return false;
+        }
+        if self.net.lanes[o].is_connector() {
+            // Committed users of the other connector.
+            return !self.users_of_connector(o).into_iter().any(|u| {
+                u != id
+                    && self.vehicles[u].committed == Some(o)
+                    && self.vehicle_window(u, o, z.other_begin, z.other_end, true).is_some_and(|w| w.overlaps(mine, h))
+            });
+        }
+        // A road lane: a vehicle behind the zone that cannot stop before it
+        // with its comfortable deceleration and arrives before I leave.
+        !self.occ[o].iter().any(|q| {
+            if q.veh == id || !q.main || q.pos > z.other_begin {
+                return false;
+            }
+            let v = &self.vehicles[q.veh];
+            let d = z.other_begin - q.pos;
+            let cannot_stop = q.v * q.v > 2.0 * v.driver.idm_b * d.max(0.01);
+            cannot_stop && d / q.v.max(0.1) < mine.t_out + h
+        })
+    }
+
+    /// Stop point (distance from the start of lane `lane`) for vehicle `id`
+    /// with front at `pos` (None: not on this lane yet) because of a swept
+    /// zone over or on `lane` that is in use; None if it may go on.
+    pub(crate) fn swept_stop(&self, id: VehicleId, lane: LaneId, pos: Option<f64>) -> Option<f64> {
+        let l = &self.net.lanes[lane];
+        let mut stop: Option<f64> = None;
+        let mut add = |s: f64| stop = Some(stop.map_or(s, |t: f64| t.min(s)));
+        for &(hc, i) in &l.swept_by {
+            let z = &self.net.lanes[hc].swept[i];
+            if pos.is_some_and(|p| p > z.other_begin) {
+                continue;
+            }
+            if l.is_connector() {
+                // Safety net: a heavy body in the zone now.
+                let busy = self.occ[hc].iter().any(|q| {
+                    q.veh != id && !q.diverge && self.vehicles[q.veh].driver.heavy && q.pos > z.my_begin && q.pos - q.len < z.my_end
+                });
+                if busy {
+                    add(z.other_begin);
+                }
+            } else if self.lane_enters(lane, hc) && self.heavy_sweepers(hc, z.my_end, id).next().is_some() {
+                // A lane into the junction (a zone over its end). Over the
+                // start of a lane out of it, the road users come from
+                // connectors, whose own swept zones apply.
+                add(z.other_begin);
+            }
+        }
+        if l.is_connector() && self.vehicles[id].driver.heavy {
+            for z in &l.swept {
+                if pos.is_some_and(|p| p > z.my_begin) || z.my_begin < 0.0 {
+                    continue;
+                }
+                if self.path_occupied(PathRef::Lane(z.other), z.other_begin, z.other_end, id) {
+                    add(z.my_begin);
+                }
+            }
+        }
+        stop
+    }
+}

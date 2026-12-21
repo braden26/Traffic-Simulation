@@ -20,6 +20,29 @@
 //!    nearest to (x, y) m (within 4 m); whole = 1 blocks every car lane of
 //!    that street (direction) and closes it. Returns the number placed, or 0
 //!    (output = the reason as JSON text). `tl_clear_incidents()`.
+//!    `tl_view(x0, y0, x1, y1)`: the part of the network on screen (m).
+//!    `tl_fast_model(on)`: on = 1 runs the links outside the view (plus
+//!    [`VIEW_MARGIN`]) in the fast queue model (`Simulation::set_meso_view`);
+//!    on = 0 runs every link in the full model. Default: on, with no view
+//!    yet (all links full until the first `tl_view`).
+//!    Pick-up tool (`Simulation::pick_up`): `tl_pick_up(id)` lifts the road
+//!    user with snapshot id `id` (as in the frames) out of the traffic;
+//!    `tl_put_down(id, x, y)` puts it down near (x, y) m, and it goes on to
+//!    its destination; `tl_put_back(id)` puts it where it was taken. Each
+//!    returns 0, or 1 when refused (output = the reason as JSON text).
+//!    `tl_speed_limit(x, y, limit)`: the street nearest to (x, y) m (both
+//!    directions) gets the speed limit `limit` m/s; `limit` < 0 puts back
+//!    the limit as built. Returns the number of streets changed, or 0
+//!    (output = the reason as JSON text).
+//!    Delay map: `tl_link_lanes()`: output = the lane ids of each link (JSON
+//!    list of lists, by link id); `tl_heat()`: output = per link the mean
+//!    speed of its road users now over its speed limit, or -1 when it is
+//!    empty (JSON list, see [`LiveRun::heat`]).
+//!    `tl_trip(id)`: output = the trip of the road user with snapshot id
+//!    `id` (`TripInfo` JSON: kind, speeds, trip time, path left), for a
+//!    follow camera. Returns 0, or 1 when it is not on the road.
+//!    `tl_weather(kind)`: 0 = clear, 1 = rain, 2 = snow (FHWA presets, see
+//!    `WeatherParams::rain`); the drivers on the road take it at once.
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -34,6 +57,8 @@ use std::cell::RefCell;
 use std::sync::Once;
 
 use traffic_sim::demand::DemandProfile;
+use traffic_sim::geom::Vec2;
+use traffic_sim::params::WeatherParams;
 use traffic_sim::scenarios::DemoCity;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
@@ -42,6 +67,10 @@ use traffic_view_api::{round_frame, FrameView, NetworkView};
 
 /// Demand runs to this time (s): 30 days, longer than any page visit.
 pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
+
+/// Links within this distance (m) of the view stay in the full model, so
+/// that vehicles near the edge of the screen do not come and go.
+pub const VIEW_MARGIN: f64 = 60.0;
 
 /// The scenarios a page can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +93,10 @@ impl Scenario {
 pub struct LiveRun {
     pub city: DemoCity,
     pub bridge: ViewBridge,
+    /// Fast queue model outside the view.
+    pub fast_model: bool,
+    /// The view: lower-left and upper-right corners (m).
+    pub view: Option<(Vec2, Vec2)>,
 }
 
 /// One incident for the page: where to draw its marker.
@@ -74,6 +107,19 @@ pub struct IncidentView {
     pub y: f64,
     /// The street is closed (every car lane blocked).
     pub closed: bool,
+}
+
+/// One speed sign of a changed street, for the page to draw.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ZoneView {
+    pub x: f64,
+    pub y: f64,
+    /// Travel direction (radians from +x).
+    pub heading: f64,
+    /// Speed limit (m/s).
+    pub limit: f64,
+    /// Lanes of the street (network lane ids), to mark the zone.
+    pub lanes: Vec<usize>,
 }
 
 /// Totals for the page's statistics panel.
@@ -98,7 +144,8 @@ pub struct LiveStats {
     pub scooters: usize,
     pub trucks: usize,
     pub pedestrians: usize,
-    /// Mean speed of the cars in the network now (m/s).
+    /// Mean speed of the cars in the network now (m/s); a car in the fast
+    /// model counts with its link length over its planned time on the link.
     pub car_mean_speed: f64,
     /// Share of cars in the network that are slower than 1 m/s.
     pub cars_stopped_share: f64,
@@ -109,6 +156,15 @@ pub struct LiveStats {
     pub boardings: u64,
     /// Mean travel time of the vehicles that arrived (s).
     pub mean_trip_time: f64,
+    /// Vehicles in the fast queue model now (in the class counts too).
+    pub fast_model_vehicles: usize,
+    /// Links in the fast model now.
+    pub fast_model_links: usize,
+    /// Trucks double-parked for a kerb delivery now, and deliveries so far.
+    pub deliveries_now: usize,
+    pub deliveries: u64,
+    /// Streets with a changed speed limit: a sign at the start of each.
+    pub speed_zones: Vec<ZoneView>,
     /// Incidents now (broken-down cars).
     pub incidents: Vec<IncidentView>,
     /// Fault counters (must stay 0).
@@ -126,7 +182,21 @@ impl LiveRun {
             Scenario::Midtown => manhattan::midtown(p, seed, DEMAND_UNTIL),
         };
         let bridge = ViewBridge::new(&city.sim);
-        LiveRun { city, bridge }
+        LiveRun {
+            city,
+            bridge,
+            fast_model: true,
+            view: None,
+        }
+    }
+
+    /// Set the view and the fast-model switch, and choose the links of the
+    /// fast model from them.
+    pub fn set_view(&mut self, view: Option<(Vec2, Vec2)>, fast_model: bool) {
+        self.view = view;
+        self.fast_model = fast_model;
+        let v = if fast_model { view } else { None };
+        self.city.sim.set_meso_view(v, VIEW_MARGIN);
     }
 
     pub fn network(&self) -> &NetworkView {
@@ -205,6 +275,78 @@ impl LiveRun {
         Ok(ids)
     }
 
+    /// Speed limit `limit` (m/s; None: as built) on the street nearest to
+    /// (x, y) (a motor lane within 4 m), both directions. Returns the links
+    /// changed.
+    pub fn set_speed_limit_at(
+        &mut self,
+        x: f64,
+        y: f64,
+        limit: Option<f64>,
+    ) -> Result<Vec<usize>, String> {
+        let sim = &mut self.city.sim;
+        let p = Vec2::new(x, y);
+        let motor = traffic_sim::network::modes::MOTOR;
+        let mut best: Option<(f64, usize)> = None;
+        for l in sim.net.lanes.iter() {
+            let Some(link) = l.link else { continue };
+            if l.modes & motor == 0 {
+                continue;
+            }
+            let (s, lat) = l.geom.project(p);
+            let out = (lat.abs() - l.width / 2.0).max(0.0);
+            if s <= 0.0 || s >= l.length || out > 4.0 {
+                continue;
+            }
+            if best.is_none_or(|b| out < b.0) {
+                best = Some((out, link));
+            }
+        }
+        let Some((_, link)) = best else {
+            return Err("no street here".into());
+        };
+        let mut links = vec![link];
+        if let Some(r) = sim.net.links[link].reverse {
+            links.push(r);
+        }
+        for &l in &links {
+            sim.set_speed_limit(l, limit)?;
+        }
+        Ok(links)
+    }
+
+    /// Delay map: per link, the mean speed of the motor vehicles and riders
+    /// on it now (micro and fast model) over its speed limit, rounded to
+    /// 0.01; -1 for a link with nobody on it. Incidents and double-parked
+    /// trucks count as standing still.
+    pub fn heat(&self) -> Vec<f64> {
+        let sim = &self.city.sim;
+        let n = sim.net.links.len();
+        let (mut sum, mut cnt) = (vec![0.0; n], vec![0usize; n]);
+        for v in sim.vehicles.iter().filter(|v| v.alive) {
+            if let Some(l) = sim.net.lanes[v.lane].link {
+                sum[l] += v.v;
+                cnt[l] += 1;
+            }
+        }
+        for (l, (s, c)) in sum.iter_mut().zip(cnt.iter_mut()).enumerate() {
+            for (_, _, _, v) in sim.meso_link_vehicles(l) {
+                *s += v;
+                *c += 1;
+            }
+        }
+        (0..n)
+            .map(|l| {
+                if cnt[l] == 0 {
+                    -1.0
+                } else {
+                    let r = sum[l] / cnt[l] as f64 / sim.net.links[l].speed_limit.max(1.0);
+                    (r * 100.0).round() / 100.0
+                }
+            })
+            .collect()
+    }
+
     pub fn frame(&self) -> FrameView {
         let mut f = self.bridge.frame(&self.city.sim);
         round_frame(&mut f);
@@ -259,17 +401,48 @@ impl LiveRun {
                     }
                 })
                 .collect(),
+            deliveries_now: sim.deliveries_now().len(),
+            deliveries: sim.stats.deliveries,
+            speed_zones: sim
+                .speed_zones()
+                .iter()
+                .map(|&(link, limit)| {
+                    let lane = sim.net.links[link].lanes[0];
+                    let l = &sim.net.lanes[lane];
+                    let (p, heading) =
+                        sim.net
+                            .lane_pose(lane, (l.length / 2.0).min(12.0), -(l.width / 2.0 + 1.5));
+                    ZoneView {
+                        x: p.x,
+                        y: p.y,
+                        heading,
+                        limit,
+                        lanes: sim.net.links[link].lanes.clone(),
+                    }
+                })
+                .collect(),
+            fast_model_vehicles: sim.meso_vehicles(),
+            fast_model_links: (0..sim.net.links.len()).filter(|&l| sim.is_meso(l)).count(),
             overlaps: sim.stats.overlaps,
             conflict_overlaps: sim.stats.conflict_overlaps,
             ped_conflicts: sim.stats.ped_conflicts,
         };
         let (mut sum, mut stopped) = (0.0, 0usize);
-        for v in sim.vehicles.iter().filter(|v| v.alive) {
-            match v.class {
+        let meso = (0..sim.net.links.len())
+            .flat_map(|l| sim.meso_link_vehicles(l))
+            .map(|(_, c, _, v)| (c, v));
+        for (class, v) in sim
+            .vehicles
+            .iter()
+            .filter(|v| v.alive)
+            .map(|v| (v.class, v.v))
+            .chain(meso)
+        {
+            match class {
                 VehicleClass::Car => {
                     s.cars += 1;
-                    sum += v.v;
-                    if v.v < 1.0 {
+                    sum += v;
+                    if v < 1.0 {
                         stopped += 1;
                     }
                 }
@@ -414,6 +587,165 @@ pub extern "C" fn tl_profile() -> u32 {
     let out = serde_json::to_vec(&DemandProfile::manhattan().hourly.to_vec()).unwrap();
     STATE.with(|s| s.borrow_mut().out = out);
     0
+}
+
+/// The view on screen; see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_view(x0: f64, y0: f64, x1: f64, y1: f64) -> u32 {
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return 1;
+    }
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            let fast = run.fast_model;
+            run.set_view(
+                Some((
+                    Vec2::new(x0.min(x1), y0.min(y1)),
+                    Vec2::new(x0.max(x1), y0.max(y1)),
+                )),
+                fast,
+            );
+            0
+        }
+        None => 2,
+    })
+}
+
+/// Fast model outside the view on (1) or off (0).
+#[no_mangle]
+pub extern "C" fn tl_fast_model(on: u32) -> u32 {
+    if on > 1 {
+        return 1;
+    }
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            let view = run.view;
+            run.set_view(view, on == 1);
+            0
+        }
+        None => 2,
+    })
+}
+
+/// Trip of a road user; see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_trip(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return 1;
+    }
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        match run.city.sim.trip(id as u64) {
+            Some(t) => {
+                s.out = serde_json::to_vec(&t).unwrap();
+                0
+            }
+            None => 1,
+        }
+    })
+}
+
+/// Weather: 0 = clear, 1 = rain, 2 = snow.
+#[no_mangle]
+pub extern "C" fn tl_weather(kind: u32) -> u32 {
+    let w = match kind {
+        0 => WeatherParams::clear(),
+        1 => WeatherParams::rain(),
+        2 => WeatherParams::snow(),
+        _ => return 1,
+    };
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => match run.city.sim.set_weather(w) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        None => 2,
+    })
+}
+
+/// Run a pick-up tool call; 0, or 1 with the reason in the output.
+fn hand(f: impl FnOnce(&mut traffic_sim::Simulation) -> Result<(), String>) -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 2 };
+        match f(&mut run.city.sim) {
+            Ok(()) => 0,
+            Err(e) => {
+                s.out = serde_json::to_vec(&e).unwrap();
+                1
+            }
+        }
+    })
+}
+
+/// Speed limit on the street at (x, y); see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_speed_limit(x: f64, y: f64, limit: f64) -> u32 {
+    if !(x.is_finite() && y.is_finite() && limit.is_finite()) {
+        return 0;
+    }
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 0 };
+        match run.set_speed_limit_at(x, y, (limit >= 0.0).then_some(limit)) {
+            Ok(l) => l.len() as u32,
+            Err(e) => {
+                s.out = serde_json::to_vec(&e).unwrap();
+                0
+            }
+        }
+    })
+}
+
+/// Lane ids of each link (JSON list of lists).
+#[no_mangle]
+pub extern "C" fn tl_link_lanes() -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        let out: Vec<&Vec<usize>> = run.city.sim.net.links.iter().map(|l| &l.lanes).collect();
+        s.out = serde_json::to_vec(&out).unwrap();
+        0
+    })
+}
+
+/// Delay map values (JSON list by link id).
+#[no_mangle]
+pub extern "C" fn tl_heat() -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &s.run else { return 2 };
+        s.out = serde_json::to_vec(&run.heat()).unwrap();
+        0
+    })
+}
+
+/// Lift road user `id` (a snapshot id; exact in an f64 below 2^53).
+#[no_mangle]
+pub extern "C" fn tl_pick_up(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return 1;
+    }
+    hand(|sim| sim.pick_up(id as u64))
+}
+
+/// Put held road user `id` down near (x, y).
+#[no_mangle]
+pub extern "C" fn tl_put_down(id: f64, x: f64, y: f64) -> u32 {
+    if !((0.0..9.0e15).contains(&id) && x.is_finite() && y.is_finite()) {
+        return 1;
+    }
+    hand(|sim| sim.put_down(id as u64, Vec2::new(x, y)))
+}
+
+/// Put held road user `id` back where it was picked up.
+#[no_mangle]
+pub extern "C" fn tl_put_back(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return 1;
+    }
+    hand(|sim| sim.put_back(id as u64))
 }
 
 /// Run `seconds` more; returns the new time, or -1 without a run.

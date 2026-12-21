@@ -29,7 +29,15 @@
   #incBox button[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
   #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   #stage.placing canvas#view { cursor: crosshair; }
+  #stage.hand canvas#view { cursor: grab; }
   #incHint { color: #ffb000; }
+  #zoneBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
+  #zoneBox select { min-height: 40px; }
+  #tripCard { position: absolute; top: 8px; left: 8px; max-width: 270px; padding: 8px 10px; border-radius: 8px; background: rgba(11,18,32,0.88); border: 1px solid #2f6fbf; font-size: 13px; line-height: 1.45; pointer-events: none; }
+  #tripCard.hidden { display: none; }
+  #tripCard b { font-size: 14px; }
+  #skyBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+  #skyBox select { min-height: 40px; }
   #todBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
   #todBox select { min-height: 40px; }
   #dinfo { color: var(--muted); font-size: 13px; margin-top: 4px; min-height: 1.4em; }
@@ -90,6 +98,22 @@
       <button id="incStreet" aria-pressed="false" title="Then tap a street: every lane of that direction is blocked">Close a street</button>
       <button id="incClear" title="Remove all incidents">Clear</button>
       <span id="incCount" class="muted"></span></span>
+    <span id="zoneBox">Speed limit
+      <select id="zoneVal" aria-label="Speed limit"></select>
+      <button id="zoneBtn" aria-pressed="false" title="Then tap a street: both directions get this speed limit">Set on a street</button></span>
+    <label id="heatBox" title="Street colour: how fast the traffic on it moves now against the speed limit (green: near the limit, yellow, orange, red: queue)"><input id="heatMap" type="checkbox"> Delay map</label>
+    <span id="skyBox">Weather
+      <select id="weather" aria-label="Weather" title="Rain and snow slow the drivers and lower the capacity (FHWA values)">
+        <option value="0" selected>clear</option>
+        <option value="1">rain</option>
+        <option value="2">snow</option>
+      </select>
+      Light <select id="light" aria-label="Day or night" title="Night: dark streets, headlights and tail lights">
+        <option value="auto" selected>by the clock</option>
+        <option value="day">day</option>
+        <option value="night">night</option>
+      </select></span>
+    <button id="pickBtn" aria-pressed="false" title="Tap a car, bicycle or person to pick it up, then tap where to put it down">✋ Pick up</button>
     <span id="todBox">Time of day
       <select id="tod" aria-label="Time of day">
         <option value="off" selected>off: constant demand</option>
@@ -97,6 +121,7 @@
         <option value="fast">fast: 1 day in 24 minutes</option>
       </select>
       from <select id="todStart" aria-label="Start time"></select></span>
+    <label id="fastBox" title="Streets off the screen run in a fast queue model (same capacity and speeds); the streets on the screen run in full detail"><input id="fastModel" type="checkbox" checked> Fast model off screen</label>
   </div>
   <div id="dinfo"></div>
   <div id="incHint" aria-live="polite"></div>
@@ -112,6 +137,7 @@
     </div>
     <canvas id="overlay"></canvas>
     <div id="tip"></div>
+    <div id="tripCard" class="hidden" aria-live="polite"></div>
     <div id="zoom"><button id="zin" title="Zoom in" aria-label="Zoom in">+</button><button id="zout" title="Zoom out" aria-label="Zoom out">−</button></div>
   </div>
   <div id="bar">

@@ -31,6 +31,17 @@ use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+mod kerb;
+mod meso;
+mod pickup;
+mod swept;
+mod trip;
+mod weather;
+mod zones;
+pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
+pub use pickup::{Held, HeldBody, PED_ID_BASE};
+pub use trip::TripInfo;
+
 /// One entry of the per-lane occupancy index.
 #[derive(Clone, Copy, Debug)]
 pub struct Occ {
@@ -97,6 +108,9 @@ pub struct Stats {
     /// Incidents placed (`add_incident`).
     #[serde(default)]
     pub incidents: u64,
+    /// Kerb deliveries started (double-parked trucks).
+    #[serde(default)]
+    pub deliveries: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +180,17 @@ pub struct Simulation {
     /// union of the modes of those connectors. Derived from `net` in `new`;
     /// the network topology does not change after that.
     reach: Vec<Vec<(LinkId, ModeMask)>>,
+    /// Mesoscopic level of detail (`set_meso_links`, `set_meso_view`).
+    pub(crate) meso: meso::Meso,
+    /// Road users in the player's hand (`pick_up`, `put_down`).
+    held: Vec<Held>,
+    /// Speed limits as built (per lane, per link), kept on the first
+    /// `set_speed_limit`, and the changed streets.
+    base_limits: Vec<f64>,
+    base_link_limits: Vec<f64>,
+    zone_limits: Vec<(LinkId, f64)>,
+    /// Share of trucks that double-park for a delivery.
+    kerb_share: f64,
 }
 
 /// A transit vehicle prepares its lane for the next stop when the stop is
@@ -215,6 +240,12 @@ impl Simulation {
             })
             .collect();
         Simulation {
+            meso: meso::Meso::new(nlinks),
+            held: Vec::new(),
+            base_limits: Vec::new(),
+            base_link_limits: Vec::new(),
+            zone_limits: Vec::new(),
+            kerb_share: 0.0,
             reach,
             params,
             signals,
@@ -395,7 +426,9 @@ impl Simulation {
         self.transit_update(dt);
         // Spawn on the occupancy after the move (insert_vehicle adds the new
         // vehicles to it).
+        self.kerb_step(dt);
         self.rebuild_occupancy();
+        self.meso_step(dt);
         self.spawn();
         let t = self.time;
         self.rail.step(dt, t, &self.params, self.seed);
@@ -411,12 +444,17 @@ impl Simulation {
         }
     }
 
+    /// Vehicles on their trip: in the micro model, in meso queues and in
+    /// the player's hand.
     pub fn active_vehicles(&self) -> usize {
-        self.vehicles.iter().filter(|v| v.alive).count()
+        let held = self.held.iter().filter(|h| matches!(h.body, HeldBody::Vehicle(_))).count();
+        self.vehicles.iter().filter(|v| v.alive).count() + self.meso.count() + held
     }
 
+    /// Pedestrians on their trip (walking or in the player's hand).
     pub fn active_peds(&self) -> usize {
-        self.peds.iter().filter(|p| p.alive).count()
+        let held = self.held.iter().filter(|h| matches!(h.body, HeldBody::Pedestrian(_))).count();
+        self.peds.iter().filter(|p| p.alive).count() + held
     }
 
     /// Hash of the full dynamic state (for determinism tests).
@@ -435,6 +473,8 @@ impl Simulation {
         for t in &self.rail.trains {
             words.extend([t.pos.to_bits(), t.v.to_bits()]);
         }
+        self.meso_hash_words(&mut words);
+        words.extend(self.held.iter().map(|h| h.id));
         hash_words(&words)
     }
 
@@ -610,6 +650,7 @@ impl Simulation {
             lc_aborted: false,
             agent_key: key,
             disabled: false,
+            delivery: None,
             driver,
         };
         if id == self.vehicles.len() {
@@ -620,6 +661,7 @@ impl Simulation {
         self.stats.spawned += 1;
         let pn = self.next_on_route(id, lane, 0);
         self.vehicles[id].plan_next = pn;
+        self.plan_delivery(id);
         self.push_occ(id);
     }
 
@@ -908,6 +950,30 @@ impl Simulation {
 
     pub(crate) fn lane_cost(&self, id: VehicleId, lane: LaneId) -> (i32, i32) {
         let v = &self.vehicles[id];
+        // A truck double-parked ahead in my lane, with room to come back
+        // into the lane after it (its front at least 30 m before the lane
+        // end): go around it; past it, the usual lane costs bring the
+        // driver back.
+        if !self.net.lanes[v.lane].is_connector() && self.net.lanes[lane].link == self.net.lanes[v.lane].link {
+            let len = self.net.lanes[v.lane].length;
+            let blocked = self.occ[v.lane]
+                .iter()
+                .any(|o| o.main && o.veh != id && o.pos - o.len > v.s && o.pos < len - 30.0 && self.vehicles[o.veh].delivering());
+            if blocked {
+                if lane == v.lane {
+                    let up = self.net.lanes[lane].inner.is_some_and(|q| self.net.lanes[q].allows(v.class.mask()));
+                    return (1, if up { 1 } else { -1 });
+                }
+                return (0, 0);
+            }
+        }
+        // A truck before its kerb delivery on this link wants the kerb lane.
+        if let Some(d) = v.delivery.as_ref().filter(|d| d.until.is_none() && v.route[v.route_idx] == d.link && v.s < d.s) {
+            if self.net.lanes[lane].link == Some(d.link) {
+                let my = self.net.lanes[lane].index as i32;
+                return (my, -my.signum());
+            }
+        }
         let (line, ns) = v.transit.as_ref().map_or((None, 0), |t| (Some(t.line), t.next_stop));
         self.lane_cost_for(v.class, &v.route, v.route_idx, lane, line, ns)
     }
@@ -936,7 +1002,11 @@ impl Simulation {
             if self.net.lanes[to].link != Some(target) {
                 continue;
             }
-            let cost = self.lane_cost_for(v.class, &v.route, k + 1, to, line, ns).0;
+            let mut cost = self.lane_cost_for(v.class, &v.route, k + 1, to, line, ns).0;
+            // Into the link of a kerb delivery: the kerb lane.
+            if v.delivery.as_ref().is_some_and(|d| d.until.is_none() && d.link == target) {
+                cost = self.net.lanes[to].index as i32;
+            }
             let load = self.occ[to].len();
             if best.is_none_or(|(bc, bl, bid)| (cost, load, c) < (bc, bl, bid)) {
                 best = Some((cost, load, c));
@@ -951,7 +1021,7 @@ impl Simulation {
                 continue;
             }
             let v = &self.vehicles[id];
-            if v.disabled {
+            if v.disabled || v.delivering() {
                 self.vehicles[id].plan_next = None;
                 continue;
             }
@@ -1093,6 +1163,42 @@ impl Simulation {
                     }
                 }
             }
+            // Own kerb delivery stop on this lane.
+            if !l.is_connector() {
+                if let Some(ds) = self.delivery_stop(id, lane) {
+                    // Only a stop that the driver can make with about the
+                    // comfortable deceleration (else it drives on, and the
+                    // delivery is dropped once past the point).
+                    let dist = base + ds;
+                    let need = if dist > 0.05 { speed * speed / (2.0 * dist) } else { f64::INFINITY };
+                    if dist > -2.0 && (need <= 1.5 * p.b || speed < 1.0) {
+                        emit_stop(dist.max(0.0), 0.0, &mut acc);
+                    }
+                }
+            }
+            // A full meso link ahead that this vehicle would join: stop at its
+            // entry (only when that is comfortable; a vehicle that cannot
+            // stop joins the queue anyway).
+            if !l.is_connector() {
+                if let Some(stop) = self.meso_entry_stop(id, lane, k) {
+                    let dist = base + stop;
+                    if dist > 0.05 && speed * speed / (2.0 * dist) <= p.b {
+                        emit_stop(dist, 0.0, &mut acc);
+                    }
+                }
+            }
+            // Swept zones of long trucks and buses (see `sim::swept`): stop
+            // before one that is in use. On a road lane only when that is
+            // comfortable (or already slow); on a connector as the conflict
+            // safety net below.
+            if let Some(ss) = self.swept_stop(id, lane, first.then_some(pos0)) {
+                let dist = base + ss;
+                if l.is_connector() {
+                    emit_stop(dist.max(0.0), 0.5, &mut acc);
+                } else if dist > 0.05 && (speed * speed / (2.0 * dist) <= p.b || speed < 1.0) {
+                    emit_stop(dist, 0.5, &mut acc);
+                }
+            }
             // Conflict areas ahead (safety net for the reservation logic): stop
             // before a zone that is occupied, or that a committed user of the
             // other path will reach first while our windows overlap.
@@ -1153,7 +1259,10 @@ impl Simulation {
                         // comfortable stopping distance, so the vehicle can still
                         // stop smoothly if the request fails.
                         if v.committed != Some(c) && base + l.length <= self.request_distance(id) {
-                            emit_stop(base + l.length, 0.5, &mut acc);
+                            // At the stop line, set back for swept paths
+                            // (`Lane::stop_back`) unless already past it.
+                            let line = if first && pos0 > l.length - l.stop_back - 0.5 { l.length } else { l.length - l.stop_back };
+                            emit_stop(base + line, 0.5, &mut acc);
                             break;
                         }
                     }
@@ -1307,8 +1416,9 @@ impl Simulation {
                 continue;
             }
             let v = &self.vehicles[id];
-            if v.disabled {
-                // Stands still (it was stopped when it was placed).
+            if v.disabled || v.delivering() {
+                // Stands still (it was stopped when it was placed, or it
+                // stopped for its delivery).
                 self.accel[id] = 0.0;
                 continue;
             }
@@ -1455,7 +1565,7 @@ impl Simulation {
             // Optional removal of permanently stuck vehicles.
             let ta = self.params.junction.teleport_after;
             let v = &self.vehicles[id];
-            if ta > 0.0 && v.alive && !v.disabled && v.stuck_time > ta && v.transit.is_none() {
+            if ta > 0.0 && v.alive && !v.disabled && !v.delivering() && v.stuck_time > ta && v.transit.is_none() {
                 self.stats.teleported += 1;
                 self.remove_vehicle(id);
             }
@@ -1572,6 +1682,14 @@ impl Simulation {
     pub fn add_incident(&mut self, lane: LaneId, s: f64) -> Result<VehicleId, String> {
         let l = &self.net.lanes[lane];
         let Some(link) = l.link else { return Err("incidents go on a link lane, not inside a junction".into()) };
+        // A meso link goes back to the micro model first (the incident needs
+        // the vehicles on its lanes).
+        if self.meso.links[link].on {
+            let mut on: Vec<bool> = self.meso.links.iter().map(|m| m.on).collect();
+            on[link] = false;
+            self.set_meso_links(&on);
+        }
+        let l = &self.net.lanes[lane];
         if !l.allows(crate::network::modes::CAR) {
             return Err("the lane is not for cars".into());
         }

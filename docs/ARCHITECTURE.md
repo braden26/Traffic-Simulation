@@ -108,6 +108,77 @@ all car lanes of a link are blocked, the link is closed
 uses it choose a new route at once. `clear_incident`, `clear_incidents`,
 `incidents`, `link_closed`.
 
+Fast model for distant areas (`src/sim/meso.rs`, baseline Section 8.2):
+`set_meso_links` or `set_meso_view(view, margin)` puts links in a queue
+model of the link-transmission type. A vehicle that comes onto a meso link
+and goes on in meso links leaves the vehicle list once its rear is off the
+junction; it is due at the link end after the rest of the link at its own
+desired speed (plus the time lost speeding up). The meso fundamental diagram
+is the micro one: capacity 1,849 veh/h/ln (`MESO_SATURATION_FLOW`), storage
+length + s0 per vehicle, backward wave 6.5 m/s (space freed at the exit
+reaches the entry later). Between meso links a vehicle crosses in the queue
+model: green aspect after 2 s start-up lost time (HCM), capacity factors
+0.85 for near turns, 0.5 for far turns and from stop/yield approaches [D],
+room downstream (after 120 s without room it goes anyway, like the deadlock
+token). Into a micro link it comes back 40 m before the stop line
+(`MESO_TAIL`) where a gap check finds room, and crosses as a normal vehicle.
+A link that leaves the meso model puts its vehicles back where they have
+got to, where there is room. Signal detection counts due meso vehicles.
+Transit vehicles stay micro; links with stops or incidents stay micro.
+Meso vehicles do not meet pedestrians and do not take the random en-route
+re-route. Checks: `tests/meso.rs` (all-micro vs. meso on a 4x4 grid:
+trips +3 %, mean trip time -12 %; no footprint overlap while the view
+moves; determinism) and `live_check` (view moves every minute). Midtown
+with a 500 m x 400 m view: 2.2x faster.
+
+Pick-up tool (`src/sim/pickup.rs`): `pick_up(id)` lifts a road user (snapshot
+id; not buses, trams, trains or broken-down cars) out of the simulation into
+the hand (`held`); it still counts in `active_vehicles` / `active_peds`.
+`put_down(id, at)` puts a vehicle on the nearest lane it may use (within
+4 m; at rest, with the spawn gap checks) or a person on the nearest sidewalk
+(within 12 m), with a new route to its own destination; `put_back(id)` tries
+the place where it was picked up and places around it. Checks:
+`tests/pickup.rs`.
+
+Speed signs and slow zones (`src/sim/zones.rs`): `set_speed_limit(link,
+Some(v))` sets the limit of every motor lane of a street (cycle-only lanes
+keep a lower limit) and caps the connectors out of and into it; `None` puts
+back the limit as built. Drivers keep their own desired-speed factor on the
+new limit and brake for a lower limit ahead as usual. `speed_zones()`.
+Check: `tests/zones.rs` (20 mph on a 30 mph street: mean 12.0 -> 8.0 ->
+13.0 m/s).
+
+Kerb deliveries (`src/sim/kerb.rs`, doc 06 Section 2.6): with
+`set_kerb_deliveries(share)` that share of trucks double-parks once in the
+kerb lane of a link on its route (links with 2+ truck lanes, 60 m+), for a
+log-normal dwell (median 10 min, 80th percentile 30 min, cut at 60 min,
+Seattle curb study). The truck takes the kerb lane before the point and
+stops only if it can do so comfortably. Drivers behind it in that lane go
+around it when its front is 30 m or more before the lane end, and come back
+after it. The street is not closed for routes. Midtown: trucks are 5 % of
+the motor vehicle demand (MTA CRZ entries, January 2025: cars 57 %, taxis
+and FHVs 36 %), 6.5-10 m box trucks, and 40 % of them double-park
+(`manhattan::TRUCK_SHARE`, `DOUBLE_PARK_SHARE`). Car parking search is not
+modelled. Check: `tests/kerb.rs`.
+
+Follow camera (`src/sim/trip.rs`): `trip(id)` gives a road user's trip for
+a follow card: kind, line and load, speed and desired speed, trip time,
+waiting time, what it does now, and the path that is left (the rest of its
+lane, then the middle lane of each street of the route; a pedestrian's walk
+edges) with its length. The live pages ask for it once a second
+(`tl_trip`) while the viewer follows a road user.
+
+Weather (`src/sim/weather.rs`, doc 03 Section 2, FHWA): `set_weather` with
+`WeatherParams::clear`, `rain` or `snow` acts at once on every driver on
+the road (desired speed factor, time gap and comfortable deceleration, and
+their own means, scale by the change; clear weather gives back the drivers
+as they were) and on new drivers. Rain: free-flow speed -7.5 %, time gap
+x 1.29; snow: -12 %, x 1.48, deceleration x 0.8 [D]. The time-gap factors
+give the FHWA capacity change on a signalised lane (rain -10.7 %, snow
+-15 %, `tests/weather.rs`); the meso model scales its saturation flow by
+`capacity_factor` to match. Night (headlights) is drawn by the live pages
+only.
+
 ## 4. Lane changes
 
 MOBIL (Kesting, Treiber, Helbing 2007) with a_thr 0.1, b_safe 3 (aggressive 4),
@@ -187,6 +258,20 @@ waited more than 5 s at the line may clear at amber when its foes stop.
 A vehicle stopped behind a courtesy gap of 1 m or less is not held by it.
 Safety nets in `path_accel` stop a vehicle before any conflict area that is
 occupied, or that a committed user of the other path reaches first.
+
+Swept paths (`Lane::swept`, `src/sim/swept.rs`): on a tight turn the middle
+of a long body cuts the inside of the curve, into the opposite lane or over
+a stop line, further than the conflict areas (lane widths) reach. At build
+time each connector that trucks or buses use gets zones where the body of
+the design vehicle (the longest truck or bus) touches the path of another
+connector, the last 20 m of a lane into the junction or the first 20 m of a
+lane out of it. A heavy vehicle commits only when no road user is in, or
+committed to, such a zone at an overlapping time; other road users do not
+commit across the path of a committed heavy vehicle; and a lane into the
+junction whose end a zone covers gets a stop line set back by up to 8 m
+(`Lane::stop_back`, a stop bar set back for turning trucks), where vehicles
+wait for the junction, and they also stop there while a committed heavy
+vehicle has not passed.
 
 Gaps (pass 7): HCM two-way stop values; roundabout single-lane t_c 4.98 s,
 t_f 2.61 s; multilane 4.55 s / 2.54 s.
@@ -331,10 +416,13 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 ## 10. Known limits and open items
 
 - Long rigid vehicles (> 8 m) on tight turns sweep outside their lane in the
-  2D view. Junction radii are not yet sized for a design truck; the footprint
-  test skips vehicle pairs with such a body (pedestrian pairs still count).
-  Sidewalk corners and crossing conflict zones do allow for the swept body of
-  the longest truck or bus (`swept_body_distance` in network.rs).
+  2D view. Junction radii are not yet sized for a design truck. Sidewalk
+  corners, crossing conflict zones and the swept zones (Section 5) allow for
+  the swept body of the longest truck or bus; a stop line set back by the
+  full 8 m may still not clear an 18 m truck at a tight junction (the
+  vehicle there then waits). The footprint checks (tests/view_overlaps.rs,
+  with 12-18 m trucks, and `crates/traffic-live/examples/live_check.rs`)
+  count all vehicle pairs.
 - Road ends that meet at an acute angle are set back (`acute_end_setback`), so
   a vehicle that waits at one end keeps clear of the other road.
 - Roundabouts (`scenarios::add_roundabout`, single lane): entry capacity is
@@ -347,9 +435,8 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
 - Keep-side law: the "no passing on the kerb side above v_crit" part of the
   MOBIL paper is not modelled (city speeds are mostly below 60 km/h).
 - Not yet built: transit assignment and mode choice (transfer penalty 15 min,
-  car generalized cost `IVT_free + 1.42 IVT_congested`), mesoscopic LTM level of
-  detail, rail terminal turnback, curb deliveries (dwell distribution, illegal
-  parking share), e-scooter sidewalk riding, region preset files, lane-free
+  car generalized cost `IVT_free + 1.42 IVT_congested`), rail terminal
+  turnback, car parking search, e-scooter sidewalk riding, region preset files, lane-free
   mixed traffic.
 - Freeway calibration is open: on a single-lane ring the model's maximum
   flow is about 1,750 veh/h/ln (city time gap T = 1.0 s for all roads),
@@ -365,7 +452,7 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   bridge with design elevations [D] (4.9 m over the cross streets, 7.0 m at
   the T junction, grades up to 8.6 %); no First Avenue tunnel (its lanes are
   on the surface road), FDR Drive or Lincoln Tunnel helix (tunnels are
-  gateways at their portal roads); no trucks, parking, curb deliveries or bus lanes; four
+  gateways at their portal roads); no car parking or bus lanes; four
   subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
   At 1.0 and 1.2 the network runs steady for one hour; at 1.4 queues grow

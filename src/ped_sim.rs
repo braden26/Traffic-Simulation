@@ -645,6 +645,27 @@ impl Simulation {
                 let q_out = self.occ[to].iter().filter(|o| o.main && o.pos < 150.0).count() as f64;
                 d[g].pressure += q_in - q_out;
             }
+            // Meso vehicles due at the link end for a movement of the group.
+            let mut seen: Vec<(usize, usize)> = Vec::new();
+            for &c in &def.connectors {
+                let cl = &self.net.lanes[c];
+                let (Some(a), Some(b)) = (self.net.lanes[cl.from_lane.unwrap()].link, self.net.lanes[cl.to_lane.unwrap()].link) else {
+                    continue;
+                };
+                if seen.contains(&(a, b)) {
+                    continue;
+                }
+                seen.push((a, b));
+                for (soon, passage) in self.meso_due(a, b, cl.modes) {
+                    if soon {
+                        d[g].vehicles += 1;
+                        d[g].pressure += 1.0;
+                    }
+                    if passage {
+                        d[g].in_passage_zone = true;
+                    }
+                }
+            }
             for &x in &def.crossings {
                 d[g].peds += self.crossing_occ[x].iter().filter(|p| p.waiting).count() as u32;
             }
