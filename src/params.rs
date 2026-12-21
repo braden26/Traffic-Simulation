@@ -470,7 +470,109 @@ pub struct Params {
     pub rail: RailParams,
     pub routing: RoutingParams,
     pub weather: WeatherParams,
+    /// Grades and tunnels (research pass 10, doc 09 Section 2).
+    #[serde(default)]
+    pub grade: GradeParams,
 }
+
+/// Climbing performance of one vehicle class. The power limit acts only on
+/// an upgrade and only takes away what the grade costs, so that on level
+/// road the calibrated IDM values stay as they are (doc 09 Section 2.2):
+/// * motor vehicles: free acceleration a = min(a_IDM, max(A0, a_IDM) - g G),
+///   A0 = P/(m max(v, 1)) - g c_r(v) - c_d v^2;
+/// * riders: desired speed v0' = min(v0, v_c), with v_c the speed at which
+///   max(P/m, power to hold v0 on the level) holds the grade G.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClimbParams {
+    /// Power at the wheels per unit mass (W/kg).
+    pub power_per_mass: Normal,
+    /// Rolling resistance coefficient at standstill.
+    pub rolling: f64,
+    /// Speed (m/s) at which rolling resistance has doubled: c_r(v) =
+    /// rolling (1 + v / rolling_speed). 0: constant.
+    pub rolling_speed: f64,
+    /// Air drag per unit mass, rho Cd A / (2 m) (1/m).
+    pub drag_per_mass: f64,
+}
+
+/// Grade and tunnel effects. Elevation data comes from the network
+/// (`NetworkBuilder::set_node_z`, `LinkSpec::z`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradeParams {
+    pub car: ClimbParams,
+    pub truck: ClimbParams,
+    pub bus: ClimbParams,
+    pub bicycle: ClimbParams,
+    pub escooter: ClimbParams,
+    /// Time gap factor of motor vehicles in a tunnel (doc 09 Section 2.3:
+    /// T rises by about 5-15 % on upgrades and in tunnels) [D].
+    pub tunnel_time_gap_factor: f64,
+    /// Time gap rise per unit upgrade for motor vehicles (2.5: +10 % on a
+    /// 4 % upgrade) [D].
+    pub upgrade_time_gap_slope: f64,
+    /// Largest total time gap factor from grade and tunnel [D].
+    pub max_time_gap_factor: f64,
+}
+
+impl Default for GradeParams {
+    fn default() -> Self {
+        // Motor vehicles: engine power and weight from SwashSim (Washburn,
+        // Univ. of Florida; method of Mannering and Washburn, Principles of
+        // Highway Engineering and Traffic Analysis): passenger car 197 hp,
+        // 3,060 lb (106 W/kg); single-unit truck 300 hp, 25,000 lb
+        // (19.7 W/kg); interstate semi-trailer 485 hp, 53,000 lb (15.0 W/kg);
+        // AASHTO design truck 200 lb/hp (8.2 W/kg, fully loaded). Transit
+        // bus: Cummins L9 280-330 hp, New Flyer XD40 curb 27,750 lb plus
+        // 40 passengers (13.4 W/kg at 280 hp). Times 0.9 driveline
+        // efficiency [D]. Rolling resistance 0.01 (1 + v / 147 ft/s)
+        // (SwashSim). Drag [D]: car Cd 0.30, A 2.2 m^2, 1,390 kg; truck Cd
+        // 0.6, A 7.4 m^2, 24,000 kg; bus Cd 0.6, A 8.2 m^2, 15,600 kg; air
+        // 1.2 kg/m^3. The spreads are a design choice [D].
+        // Riders: Parkin and Rotheram (2010, Transport Policy 17): riders
+        // are prepared to put out about 250 W uphill (95 kg rider and
+        // bicycle, c_r 0.008, Cd 1.2, A 0.616 m^2, air 1.226 kg/m^3, 95 %
+        // efficiency); mean speeds 6.0 m/s level, 4.8 m/s at 3 %, 3.2 m/s at
+        // 7 %. E-scooter: 300 W motor x 0.8, 90 kg, c_r 0.012, CdA 0.6 m^2
+        // (standing rider) [D].
+        let motor = |w: f64, sd: f64, lo: f64, hi: f64, drag: f64| ClimbParams {
+            power_per_mass: Normal::new(w, sd, lo, hi),
+            rolling: 0.01,
+            rolling_speed: 147.0 * 0.3048,
+            drag_per_mass: drag,
+        };
+        GradeParams {
+            car: motor(95.0, 20.0, 55.0, 150.0, 0.5 * 1.2 * 0.30 * 2.2 / 1390.0),
+            truck: motor(12.0, 3.5, 7.4, 18.0, 0.5 * 1.2 * 0.6 * 7.4 / 24_000.0),
+            bus: motor(12.0, 1.5, 9.0, 15.0, 0.5 * 1.2 * 0.6 * 8.2 / 15_600.0),
+            bicycle: ClimbParams {
+                power_per_mass: Normal::new(250.0 * 0.95 / 95.0, 0.5, 1.5, 4.0),
+                rolling: 0.008,
+                rolling_speed: 0.0,
+                drag_per_mass: 0.5 * 1.226 * 1.2 * 0.616 / 95.0,
+            },
+            escooter: ClimbParams {
+                power_per_mass: Normal::new(300.0 * 0.8 / 90.0, 0.4, 1.5, 4.0),
+                rolling: 0.012,
+                rolling_speed: 0.0,
+                drag_per_mass: 0.5 * 1.2 * 0.6 / 90.0,
+            },
+            tunnel_time_gap_factor: 1.10,
+            upgrade_time_gap_slope: 2.5,
+            max_time_gap_factor: 1.15,
+        }
+    }
+}
+
+impl ClimbParams {
+    /// Resistance per unit mass on the level at speed v (m/s^2).
+    pub fn level_resistance(&self, v: f64) -> f64 {
+        let cr = if self.rolling_speed > 0.0 { self.rolling * (1.0 + v / self.rolling_speed) } else { self.rolling };
+        crate::params::G * cr + self.drag_per_mass * v * v
+    }
+}
+
+/// Standard gravity (m/s^2).
+pub const G: f64 = 9.81;
 
 const KMH: f64 = 1.0 / 3.6;
 const MPH: f64 = 0.44704;
@@ -701,6 +803,7 @@ impl Default for Params {
             },
             routing: RoutingParams { ema_alpha: 0.1, cost_noise: 0.1, far_turn_penalty: 6.0, reroute_probability: 0.05 },
             weather: WeatherParams { free_speed_factor: 1.0, time_gap_factor: 1.0, decel_factor: 1.0 },
+            grade: GradeParams::default(),
         }
     }
 }
@@ -750,6 +853,15 @@ impl Params {
         let d = &self.time_gap_drift;
         if d.enabled && (d.tau <= 0.0 || d.sd < 0.0 || d.min <= 0.0 || d.max < d.min) {
             e.push("time_gap_drift: tau > 0, sd >= 0, 0 < min <= max".into());
+        }
+        let g = &self.grade;
+        for (name, c) in [("car", &g.car), ("truck", &g.truck), ("bus", &g.bus), ("bicycle", &g.bicycle), ("escooter", &g.escooter)] {
+            if !(c.power_per_mass.min > 0.0 && c.rolling >= 0.0 && c.rolling_speed >= 0.0 && c.drag_per_mass >= 0.0) {
+                e.push(format!("grade.{name}: power_per_mass.min > 0; rolling, rolling_speed, drag_per_mass >= 0"));
+            }
+        }
+        if !(g.tunnel_time_gap_factor >= 1.0 && g.upgrade_time_gap_slope >= 0.0 && g.max_time_gap_factor >= 1.0) {
+            e.push("grade: time gap factors must be >= 1 and the slope >= 0".into());
         }
         if self.mobil.b_safe_aggressive >= self.car.max_decel {
             e.push("mobil.b_safe must be below the maximum deceleration (baseline 3.2)".into());

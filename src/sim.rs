@@ -19,7 +19,7 @@
 //! `transit_sim.rs` (dwell) and `safety.rs` (counters).
 
 use crate::car_following::{acc as acc_model, acc_with_free, ballistic, iidm_free, Idm};
-use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, ModeMask, Network, PathRef};
+use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, ModeMask, Network, PathRef, Structure};
 use crate::params::Params;
 use crate::pedestrian::{Ped, PedId};
 use crate::rail::RailSystem;
@@ -892,11 +892,38 @@ impl Simulation {
     pub(crate) fn path_accel(&self, id: VehicleId, lane0: LaneId, pos0: f64, lat: f64) -> (f64, f64) {
         let v = &self.vehicles[id];
         let d = &v.driver;
-        let p: Idm = d.idm();
+        let mut p: Idm = d.idm();
         let speed = v.v;
-        let v0 = d.desired_speed(self.net.lanes[lane0].speed_limit);
+        let mut v0 = d.desired_speed(self.net.lanes[lane0].speed_limit);
+        // Grade and tunnel (doc 09 Section 2): a longer time gap for drivers;
+        // on an upgrade, less power for acceleration (motor vehicles) or a
+        // lower speed (riders).
+        let mut climb = None;
+        if self.net.has_levels {
+            let grade = self.body_grade(lane0, pos0, d.length);
+            let gp = &self.params.grade;
+            let motor = !v.class.is_micro() && v.class != VehicleClass::Tram;
+            if motor {
+                let tunnel = self.net.lanes[lane0].link.is_some_and(|l| self.net.links[l].structure == Structure::Tunnel);
+                let f = 1.0 + if tunnel { gp.tunnel_time_gap_factor - 1.0 } else { 0.0 } + gp.upgrade_time_gap_slope * grade.max(0.0);
+                p.t_gap *= f.min(gp.max_time_gap_factor);
+            }
+            if let (true, Some(cp)) = (grade > 0.0 && d.climb_power > 0.0, v.class.climb(&self.params)) {
+                if motor {
+                    climb = Some((cp, grade));
+                } else {
+                    v0 = v0.min(climb_speed(cp, d.climb_power, v0, grade));
+                }
+            }
+        }
         // Free-road term, the same for every constraint below.
-        let a_free = iidm_free(&p, speed, v0);
+        let mut a_free = iidm_free(&p, speed, v0);
+        if let Some((cp, grade)) = climb {
+            // Power left on the level, less what the grade costs; never more
+            // than the driver wants.
+            let a0 = d.climb_power / speed.max(1.0) - cp.level_resistance(speed);
+            a_free = a_free.min(a0.max(a_free) - crate::params::G * grade);
+        }
         let acc_model = |p: &Idm, v: f64, v0: f64, gap: f64, vl: f64, al: f64| acc_with_free(p, v, v0, a_free, gap, vl, al);
         let mut acc = a_free.clamp(-p.b_max, p.a);
         let mut leader_gap = f64::INFINITY;
@@ -1124,6 +1151,22 @@ impl Simulation {
             let dr = &mut v.driver;
             dr.idm_t = (dr.idm_t_mean + (dr.idm_t - dr.idm_t_mean) * rho + noise * z).clamp(lo, hi);
         }
+    }
+
+    /// Mean grade under a body of length `len` whose front is at `pos` on
+    /// `lane` (the part of the body on this lane; the grade at the front if
+    /// less than 1 m of it is).
+    fn body_grade(&self, lane: LaneId, pos: f64, len: f64) -> f64 {
+        let l = &self.net.lanes[lane];
+        if l.z.is_empty() {
+            return 0.0;
+        }
+        let front = pos.clamp(0.0, l.length);
+        let rear = (front - len).max(0.0);
+        if front - rear < 1.0 {
+            return l.grade_at(front);
+        }
+        (l.z_at(front) - l.z_at(rear)) / (front - rear)
     }
 
     fn compute_accels(&mut self) {
@@ -1418,4 +1461,27 @@ impl Simulation {
     pub fn aspect_of_crossing(&self, x: CrossingId) -> Option<Aspect> {
         self.net.crossings[x].signal_group.map(|g| self.signals.aspect(g))
     }
+}
+
+/// Speed (m/s) at which a rider with climbing power `power` (W/kg) holds
+/// upgrade `grade`: v (g grade + level resistance(v)) = max(power, power
+/// to hold `v0` on the level), at most `v0`. The max keeps a strong rider
+/// at `v0` on a slight upgrade (no jump in speed at the start of a grade).
+pub(crate) fn climb_speed(cp: &crate::params::ClimbParams, power: f64, v0: f64, grade: f64) -> f64 {
+    let need = |v: f64| v * (crate::params::G * grade + cp.level_resistance(v));
+    let p = power.max(v0 * cp.level_resistance(v0));
+    if need(v0) <= p {
+        return v0;
+    }
+    // need() rises with v: bisection on [0, v0].
+    let (mut lo, mut hi) = (0.0, v0);
+    for _ in 0..40 {
+        let m = 0.5 * (lo + hi);
+        if need(m) > p {
+            hi = m;
+        } else {
+            lo = m;
+        }
+    }
+    lo
 }

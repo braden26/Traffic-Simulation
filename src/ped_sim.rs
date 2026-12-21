@@ -82,6 +82,20 @@ impl Simulation {
         (e, forward, s_dir, lat)
     }
 
+    /// Elevation (m) of pedestrian `pid`: that of its walk edge beside it
+    /// (0 if not alive).
+    pub fn ped_z(&self, pid: usize) -> f64 {
+        let p = &self.peds[pid];
+        if !p.alive || p.path.is_empty() {
+            return 0.0;
+        }
+        let edge = &self.net.walk_edges[p.path[p.edge_idx.min(p.path.len() - 1)]];
+        if edge.z.is_empty() {
+            return 0.0;
+        }
+        edge.z_at(edge.geom.project(p.pos).0)
+    }
+
     pub(crate) fn build_crossing_occ(&mut self) {
         for c in &mut self.crossing_occ {
             c.clear();
@@ -298,6 +312,9 @@ impl Simulation {
                 self.build_crossing_occ();
             }
         }
+        // Elevation of each pedestrian (on more than one level, people on
+        // different levels do not interact).
+        let ped_z: Vec<f64> = if self.net.has_levels { (0..n).map(|i| self.ped_z(i)).collect() } else { Vec::new() };
         // Forces.
         let mut acc = vec![Vec2::ZERO; n];
         let mut hold: Vec<Option<f64>> = vec![None; n];
@@ -321,6 +338,9 @@ impl Simulation {
                                 continue;
                             }
                             let q = &self.peds[j];
+                            if !ped_z.is_empty() && (ped_z[j] - ped_z[pid]).abs() >= crate::network::LEVEL_SEPARATION {
+                                continue;
+                            }
                             let dist = q.pos.distance(p.pos);
                             if dist < 1.5 {
                                 count += 1;

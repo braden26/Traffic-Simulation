@@ -452,5 +452,65 @@
     "free_speed_factor": 1.0,
     "time_gap_factor": 1.0,
     "decel_factor": 1.0
+  },
+  "grade": {
+    "car": {
+      "power_per_mass": {
+        "mean": 95.0,
+        "sd": 20.0,
+        "min": 55.0,
+        "max": 150.0
+      },
+      "rolling": 0.01,
+      "rolling_speed": 44.805600000000005,
+      "drag_per_mass": 0.00028489208633093526
+    },
+    "truck": {
+      "power_per_mass": {
+        "mean": 12.0,
+        "sd": 3.5,
+        "min": 7.4,
+        "max": 18.0
+      },
+      "rolling": 0.01,
+      "rolling_speed": 44.805600000000005,
+      "drag_per_mass": 0.000111
+    },
+    "bus": {
+      "power_per_mass": {
+        "mean": 12.0,
+        "sd": 1.5,
+        "min": 9.0,
+        "max": 15.0
+      },
+      "rolling": 0.01,
+      "rolling_speed": 44.805600000000005,
+      "drag_per_mass": 0.0001892307692307692
+    },
+    "bicycle": {
+      "power_per_mass": {
+        "mean": 2.5,
+        "sd": 0.5,
+        "min": 1.5,
+        "max": 4.0
+      },
+      "rolling": 0.008,
+      "rolling_speed": 0.0,
+      "drag_per_mass": 0.004769785263157894
+    },
+    "escooter": {
+      "power_per_mass": {
+        "mean": 2.6666666666666665,
+        "sd": 0.4,
+        "min": 1.5,
+        "max": 4.0
+      },
+      "rolling": 0.012,
+      "rolling_speed": 0.0,
+      "drag_per_mass": 0.004
+    },
+    "tunnel_time_gap_factor": 1.1,
+    "upgrade_time_gap_slope": 2.5,
+    "max_time_gap_factor": 1.15
   }
 }

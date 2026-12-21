@@ -109,6 +109,21 @@ pub struct CrossingDesign {
     pub narrowed: bool,
 }
 
+/// What a link is built on. `Tunnel` changes driving (a longer time gap,
+/// research pass 10 Section 2.3); `Bridge` is for drawing and checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Structure {
+    #[default]
+    AtGrade,
+    /// Bridge or viaduct deck.
+    Bridge,
+    Tunnel,
+}
+
+/// Vertical distance (m) from which two paths are on different levels and
+/// do not interact (the same value as `traffic_view_api::LEVEL_SEPARATION`).
+pub const LEVEL_SEPARATION: f64 = 2.5;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaneSpec {
     pub width: f64,
@@ -165,11 +180,29 @@ pub struct LinkSpec {
     pub sign: Sign,
     /// Sidewalk width on the kerb side (0 = none).
     pub sidewalk: f64,
+    /// Elevation (m) of the road surface at each `shape` point. Empty: the
+    /// surface goes linearly between the elevations of the two nodes. Inside
+    /// a junction area (the node radius) the surface is level at the node
+    /// elevation, so a value at a shape point there has no effect. If one
+    /// direction of a two-way road has no values, it takes those of the
+    /// other direction.
+    pub z: Vec<f64>,
+    pub structure: Structure,
 }
 
 impl LinkSpec {
     pub fn new(from: NodeId, to: NodeId, lanes: Vec<LaneSpec>) -> Self {
-        Self { from, to, lanes, shape: Vec::new(), priority: 0, sign: Sign::Yield, sidewalk: 0.0 }
+        Self {
+            from,
+            to,
+            lanes,
+            shape: Vec::new(),
+            priority: 0,
+            sign: Sign::Yield,
+            sidewalk: 0.0,
+            z: Vec::new(),
+            structure: Structure::AtGrade,
+        }
     }
 }
 
@@ -186,6 +219,9 @@ pub struct Node {
     pub radius: f64,
     /// True if the node is a network boundary (vehicles enter or leave here).
     pub boundary: bool,
+    /// Elevation (m). The junction area is level at this height.
+    #[serde(default)]
+    pub z: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +241,43 @@ pub struct Link {
     pub sidewalk: f64,
     /// Walk edge along this link's kerb side, if any.
     pub sidewalk_edge: Option<WalkEdgeId>,
+    /// Elevation profile of the road surface: (arc length along `reference`,
+    /// elevation) knots, ascending. Empty: level at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z: Vec<(f64, f64)>,
+    #[serde(default)]
+    pub structure: Structure,
+}
+
+impl Link {
+    /// Elevation at arc length `s` along the reference line.
+    pub fn z_at(&self, s: f64) -> f64 {
+        knot_value(&self.z, s)
+    }
+}
+
+/// Linear interpolation in ascending (s, value) knots, clamped at the ends;
+/// 0 without knots.
+fn knot_value(k: &[(f64, f64)], s: f64) -> f64 {
+    match k {
+        [] => 0.0,
+        [(_, z)] => *z,
+        _ => {
+            let i = k.partition_point(|&(ks, _)| ks <= s);
+            if i == 0 {
+                return k[0].1;
+            }
+            if i == k.len() {
+                return k[k.len() - 1].1;
+            }
+            let ((s0, z0), (s1, z1)) = (k[i - 1], k[i]);
+            if s1 - s0 > 1e-9 {
+                z0 + (z1 - z0) * (s - s0) / (s1 - s0)
+            } else {
+                z1
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +349,9 @@ pub struct Lane {
     /// of the shared start zone on this connector, m). Inside that zone the two
     /// paths are still side by side within one lane width.
     pub diverge: Vec<(LaneId, f64)>,
+    /// Elevation (m) at each point of `geom`. Empty: level at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z: Vec<f64>,
 }
 
 impl Lane {
@@ -284,6 +360,16 @@ impl Lane {
     }
     pub fn allows(&self, m: ModeMask) -> bool {
         self.modes & m != 0
+    }
+    /// Elevation (m) at arc length `s`.
+    pub fn z_at(&self, s: f64) -> f64 {
+        self.geom.profile_at(&self.z, s)
+    }
+    /// Grade (rise over run) at arc length `s`, positive uphill in the
+    /// driving direction. `s` is measured in plan; on a 6 % grade the true
+    /// length is 0.18 % longer, which the model ignores.
+    pub fn grade_at(&self, s: f64) -> f64 {
+        self.geom.profile_slope_at(&self.z, s)
     }
 }
 
@@ -308,6 +394,9 @@ pub struct WalkNode {
     pub id: WalkNodeId,
     pub pos: Vec2,
     pub edges: Vec<WalkEdgeId>,
+    /// Elevation (m).
+    #[serde(default)]
+    pub z: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -319,9 +408,16 @@ pub struct WalkEdge {
     pub geom: Polyline,
     pub width: f64,
     pub crossing: Option<CrossingId>,
+    /// Elevation (m) at each point of `geom`. Empty: level at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z: Vec<f64>,
 }
 
 impl WalkEdge {
+    /// Elevation (m) at arc length `s` from node `a`.
+    pub fn z_at(&self, s: f64) -> f64 {
+        self.geom.profile_at(&self.z, s)
+    }
     pub fn other(&self, n: WalkNodeId) -> WalkNodeId {
         if n == self.a {
             self.b
@@ -343,6 +439,8 @@ pub struct SignalGroupDef {
 #[derive(Clone, Debug, Default)]
 pub struct NetworkBuilder {
     nodes: Vec<(Vec2, NodeControl)>,
+    node_z: Vec<(NodeId, f64)>,
+    walk_node_z: Vec<(WalkNodeId, f64)>,
     links: Vec<LinkSpec>,
     crossing_requests: Vec<(NodeId, CrossingControl)>,
     manual_connections: Vec<(LinkId, usize, LinkId, usize)>,
@@ -370,6 +468,20 @@ impl NetworkBuilder {
     pub fn add_node(&mut self, pos: Vec2, control: NodeControl) -> NodeId {
         self.nodes.push((pos, control));
         self.nodes.len() - 1
+    }
+
+    /// Elevation (m) of a node (default 0). Roads that cross in plan
+    /// without a shared node must be at least `LEVEL_SEPARATION` apart in
+    /// elevation there (see `Network::plan_crossings`).
+    pub fn set_node_z(&mut self, node: NodeId, z: f64) {
+        self.node_z.retain(|e| e.0 != node);
+        self.node_z.push((node, z));
+    }
+
+    /// Elevation (m) of a user walk node (default 0).
+    pub fn set_walk_node_z(&mut self, node: WalkNodeId, z: f64) {
+        self.walk_node_z.retain(|e| e.0 != node);
+        self.walk_node_z.push((node, z));
     }
 
     pub fn add_link(&mut self, spec: LinkSpec) -> LinkId {
@@ -437,6 +549,22 @@ pub struct Network {
     pub walk_edges: Vec<WalkEdge>,
     pub signal_groups: Vec<SignalGroupDef>,
     pub left_hand_traffic: bool,
+    /// True if any elevation is not 0 (roads or walkways on more than one
+    /// level, or on a grade). False: the simulation skips all level and
+    /// grade work.
+    #[serde(default)]
+    pub has_levels: bool,
+}
+
+/// Two links whose centre lines cross in plan away from any shared node,
+/// closer in elevation than `LEVEL_SEPARATION` (see `Network::plan_crossings`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanCrossing {
+    pub a: LinkId,
+    pub b: LinkId,
+    pub pos: Vec2,
+    /// Elevation of `a` minus elevation of `b` at the crossing (m).
+    pub dz: f64,
 }
 
 /// Largest move (m) of a sidewalk corner for the swept body of a design vehicle.
@@ -587,6 +715,7 @@ impl Network {
                     crossings: vec![],
                     radius: 0.0,
                     boundary: false,
+                    z: b.node_z.iter().rev().find(|e| e.0 == i).map_or(0.0, |e| e.1),
                 })
                 .collect(),
             links: Vec::new(),
@@ -596,7 +725,14 @@ impl Network {
             walk_edges: Vec::new(),
             signal_groups: Vec::new(),
             left_hand_traffic: lht,
+            has_levels: false,
         };
+        if let Some(&(n, _)) = b.node_z.iter().find(|e| e.0 >= b.nodes.len()) {
+            return Err(BuildError(format!("set_node_z: no node {n}")));
+        }
+        if b.node_z.iter().chain(&b.walk_node_z).any(|e| !e.1.is_finite()) {
+            return Err(BuildError("elevation must be finite".into()));
+        }
 
         // 1. Links and their reference lines.
         for (i, s) in b.links.iter().enumerate() {
@@ -605,6 +741,12 @@ impl Network {
             }
             if s.lanes.is_empty() {
                 return Err(BuildError(format!("link {i}: no lanes")));
+            }
+            if !s.z.is_empty() && s.z.len() != s.shape.len() {
+                return Err(BuildError(format!("link {i}: {} elevations for {} shape points", s.z.len(), s.shape.len())));
+            }
+            if s.z.iter().any(|z| !z.is_finite()) {
+                return Err(BuildError(format!("link {i}: elevation must be finite")));
             }
             let mut pts = vec![net.nodes[s.from].pos];
             pts.extend(s.shape.iter().copied());
@@ -631,6 +773,8 @@ impl Network {
                 speed_limit: speed,
                 sidewalk: s.sidewalk,
                 sidewalk_edge: None,
+                z: Vec::new(),
+                structure: s.structure,
             });
             net.nodes[s.from].out_links.push(i);
             net.nodes[s.to].in_links.push(i);
@@ -722,6 +866,38 @@ impl Network {
             road_ends[n].iter().position(|e| e.inbound == Some(l) || e.outbound == Some(l)).map_or(net.nodes[n].radius, |k| trims[n][k])
         };
 
+        // Elevation profiles: level at the node elevation inside each
+        // junction area (the end trim), the given shape point elevations
+        // between, linear in arc length.
+        for li in 0..net.links.len() {
+            let spec = &b.links[li];
+            // A direction without values takes those of the reverse direction.
+            let own: Vec<f64> = if spec.z.is_empty() {
+                net.links[li].reverse.map(|r| b.links[r].z.iter().rev().copied().collect()).unwrap_or_default()
+            } else {
+                spec.z.clone()
+            };
+            let (z0, z1) = (net.nodes[spec.from].z, net.nodes[spec.to].z);
+            if z0 == 0.0 && z1 == 0.0 && own.iter().all(|&z| z == 0.0) {
+                continue;
+            }
+            let reference = &net.links[li].reference;
+            let len = reference.length();
+            let (r0, r1) = (end_trim(spec.from, li), end_trim(spec.to, li));
+            let mut knots = vec![(0.0, z0), (r0, z0)];
+            if own.len() == spec.shape.len() {
+                for (p, &z) in spec.shape.iter().zip(&own) {
+                    let s = reference.project(*p).0;
+                    if s > r0 + 1e-6 && s < len - r1 - 1e-6 && knots.last().is_some_and(|k| s > k.0 + 1e-6) {
+                        knots.push((s, z));
+                    }
+                }
+            }
+            knots.push(((len - r1).max(r0), z1));
+            knots.push((len, z1));
+            net.links[li].z = knots;
+        }
+
         // 3. Lanes of each link.
         for li in 0..net.links.len() {
             let spec = &b.links[li];
@@ -741,6 +917,27 @@ impl Network {
                     return Err(BuildError(format!("link {li}: too short ({len:.1} m) for junction radii {r_from:.1} + {r_to:.1} m")));
                 }
                 let geom = full.trimmed(r_from, len - r_to);
+                let z = if net.links[li].z.is_empty() {
+                    Vec::new()
+                } else {
+                    // Elevation of the reference line beside each point;
+                    // the ends are in the level junction areas.
+                    let lk = &net.links[li];
+                    let n = geom.points().len();
+                    geom.points()
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| {
+                            if k == 0 {
+                                net.nodes[spec.from].z
+                            } else if k == n - 1 {
+                                net.nodes[spec.to].z
+                            } else {
+                                lk.z_at(reference.project(*p).0)
+                            }
+                        })
+                        .collect()
+                };
                 let id = net.lanes.len();
                 net.lanes.push(Lane {
                     id,
@@ -766,6 +963,7 @@ impl Network {
                     gap: None,
                     major_lanes: 0,
                     diverge: vec![],
+                    z,
                 });
                 ids.push(id);
             }
@@ -827,14 +1025,18 @@ impl Network {
         // 5. Walk graph: user nodes/edges, sidewalks, crossings.
         for p in &b.walk_nodes {
             let id = net.walk_nodes.len();
-            net.walk_nodes.push(WalkNode { id, pos: *p, edges: vec![] });
+            let z = b.walk_node_z.iter().rev().find(|e| e.0 == id).map_or(0.0, |e| e.1);
+            net.walk_nodes.push(WalkNode { id, pos: *p, edges: vec![], z });
         }
         for &(a, c, w) in &b.walk_edges {
             if a >= net.walk_nodes.len() || c >= net.walk_nodes.len() {
                 return Err(BuildError("walk edge with bad node".into()));
             }
+            if net.walk_nodes[a].pos.distance(net.walk_nodes[c].pos) < 1e-6 {
+                return Err(BuildError(format!("walk edge {a}-{c}: the two nodes are at one point")));
+            }
             let g = Polyline::new(vec![net.walk_nodes[a].pos, net.walk_nodes[c].pos]);
-            net.add_walk_edge(a, c, g, w, None);
+            net.add_walk_edge(a, c, g, w, None, None);
         }
         let crossing_ctl: Vec<Option<CrossingControl>> =
             (0..net.nodes.len()).map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c)).collect();
@@ -860,7 +1062,54 @@ impl Network {
             net.compute_conflicts(n, &design);
         }
         net.assign_gaps(params);
+        net.has_levels = net.nodes.iter().any(|n| n.z != 0.0)
+            || net.lanes.iter().any(|l| !l.z.is_empty())
+            || net.walk_edges.iter().any(|e| !e.z.is_empty());
         Ok(net)
+    }
+
+    /// Links whose reference lines cross in plan outside the junction areas
+    /// of the nodes they share, at elevations closer than `LEVEL_SEPARATION`: there
+    /// the roads would meet without a junction (vehicles would not see each
+    /// other). Each pair once (two-way roads by their lower link id), with
+    /// the smaller link id first. A correct network has none; the builder
+    /// does not refuse them, so that an editor can show them.
+    pub fn plan_crossings(&self) -> Vec<PlanCrossing> {
+        // One link per road (two-way roads share a reference line).
+        let reps: Vec<LinkId> = (0..self.links.len()).filter(|&l| self.links[l].reverse.is_none_or(|r| r > l)).collect();
+        let bbox = |l: LinkId| {
+            let pts = self.links[l].reference.points();
+            pts.iter().fold((f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |b, p| {
+                (b.0.min(p.x), b.1.min(p.y), b.2.max(p.x), b.3.max(p.y))
+            })
+        };
+        let boxes: Vec<_> = reps.iter().map(|&l| bbox(l)).collect();
+        let mut out = Vec::new();
+        for (i, &a) in reps.iter().enumerate() {
+            for (j, &b) in reps.iter().enumerate().skip(i + 1) {
+                let (ba, bb) = (boxes[i], boxes[j]);
+                if ba.0 > bb.2 || bb.0 > ba.2 || ba.1 > bb.3 || bb.1 > ba.3 {
+                    continue;
+                }
+                let (la, lb) = (&self.links[a], &self.links[b]);
+                for h in intersect(&la.reference, &lb.reference) {
+                    // Inside the junction area of a node that both links
+                    // meet at: the junction handles it.
+                    let in_node = [la.from, la.to]
+                        .iter()
+                        .filter(|&&n| n == lb.from || n == lb.to)
+                        .any(|&n| self.nodes[n].pos.distance(h.point) <= self.nodes[n].radius.max(0.5));
+                    if in_node {
+                        continue;
+                    }
+                    let dz = la.z_at(h.s_a) - lb.z_at(h.s_b);
+                    if dz.abs() < LEVEL_SEPARATION {
+                        out.push(PlanCrossing { a, b, pos: h.point, dz });
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn road_ends(&self, n: NodeId, specs: &[LinkSpec]) -> Vec<RoadEnd> {
@@ -1066,6 +1315,15 @@ impl Network {
         };
         let id = self.lanes.len();
         let width = la.width;
+        // Level junction area: from the end of one lane to the start of the
+        // other (both at the node elevation).
+        let (za, zc) = (la.z_at(la.length), lc.z_at(0.0));
+        let z = if za == 0.0 && zc == 0.0 {
+            Vec::new()
+        } else {
+            let (cum, total) = (geom.cumulative(), geom.length());
+            cum.iter().map(|&s| za + (zc - za) * if total > 0.0 { s / total } else { 0.0 }).collect()
+        };
         self.lanes.push(Lane {
             id,
             kind: LaneKind::Connector,
@@ -1090,26 +1348,55 @@ impl Network {
             gap: None,
             major_lanes: 0,
             diverge: vec![],
+            z,
         });
         self.lanes[a].next.push(id);
         self.lanes[c].prev.push(id);
         self.nodes[node].connectors.push(id);
     }
 
-    fn add_walk_edge(&mut self, a: WalkNodeId, b: WalkNodeId, geom: Polyline, width: f64, crossing: Option<CrossingId>) -> WalkEdgeId {
+    /// Walk edge from `a` to `b`. Its elevation runs from that of `a` to that
+    /// of `b`: along the surface of `along` (a sidewalk beside that link), or
+    /// linearly in arc length.
+    fn add_walk_edge(
+        &mut self,
+        a: WalkNodeId,
+        b: WalkNodeId,
+        geom: Polyline,
+        width: f64,
+        crossing: Option<CrossingId>,
+        along: Option<LinkId>,
+    ) -> WalkEdgeId {
         let id = self.walk_edges.len();
-        self.walk_edges.push(WalkEdge { id, a, b, geom, width, crossing });
+        let (za, zb) = (self.walk_nodes[a].z, self.walk_nodes[b].z);
+        let profile = along.map(|l| &self.links[l]).filter(|l| !l.z.is_empty());
+        let z = if za == 0.0 && zb == 0.0 && profile.is_none() {
+            Vec::new()
+        } else {
+            let (cum, total, n) = (geom.cumulative(), geom.length(), geom.points().len());
+            (0..n)
+                .map(|k| match profile {
+                    _ if k == 0 => za,
+                    _ if k == n - 1 => zb,
+                    Some(l) => l.z_at(l.reference.project(geom.points()[k]).0),
+                    None => za + (zb - za) * if total > 0.0 { cum[k] / total } else { 0.0 },
+                })
+                .collect()
+        };
+        self.walk_edges.push(WalkEdge { id, a, b, geom, width, crossing, z });
         self.walk_nodes[a].edges.push(id);
         self.walk_nodes[b].edges.push(id);
         id
     }
 
-    fn walk_node_at(&mut self, p: Vec2) -> WalkNodeId {
-        if let Some(n) = self.walk_nodes.iter().find(|w| w.pos.distance(p) < 0.5) {
+    /// Walk node at `p` and elevation `z`: an existing one within 0.5 m on
+    /// the same level, or a new one.
+    fn walk_node_at(&mut self, p: Vec2, z: f64) -> WalkNodeId {
+        if let Some(n) = self.walk_nodes.iter().find(|w| w.pos.distance(p) < 0.5 && (w.z - z).abs() < LEVEL_SEPARATION) {
             return n.id;
         }
         let id = self.walk_nodes.len();
-        self.walk_nodes.push(WalkNode { id, pos: p, edges: vec![] });
+        self.walk_nodes.push(WalkNode { id, pos: p, edges: vec![], z });
         id
     }
 
@@ -1172,14 +1459,14 @@ impl Network {
                 let lp = if e.sidewalk_left > 0.0 {
                     let p = centre + e.dir * d + left_n * (e.half_left + e.sidewalk_left / 2.0);
                     let p = clear(self, p, left_n, e.sidewalk_left / 2.0);
-                    Some(self.walk_node_at(p))
+                    Some(self.walk_node_at(p, self.nodes[n].z))
                 } else {
                     None
                 };
                 let rp = if e.sidewalk_right > 0.0 {
                     let p = centre + e.dir * d - left_n * (e.half_right + e.sidewalk_right / 2.0);
                     let p = clear(self, p, -left_n, e.sidewalk_right / 2.0);
-                    Some(self.walk_node_at(p))
+                    Some(self.walk_node_at(p, self.nodes[n].z))
                 } else {
                     None
                 };
@@ -1214,7 +1501,7 @@ impl Network {
                     if let (Some(a), Some(b)) = (pa, pb) {
                         if a != b {
                             let g = sidewalk_geom(&self.links[any].reference, self.walk_nodes[a].pos, self.walk_nodes[b].pos);
-                            let eid = self.add_walk_edge(a, b, g, w, None);
+                            let eid = self.add_walk_edge(a, b, g, w, None, Some(any));
                             // Remember the sidewalk on the kerb side of each link.
                             for l in [e.outbound, e.inbound].into_iter().flatten() {
                                 if self.links[l].sidewalk_edge.is_none() {
@@ -1281,7 +1568,7 @@ impl Network {
                         }
                         pts.push(pb);
                         let g = Polyline::new(pts);
-                        self.add_walk_edge(a, b, g, width, None);
+                        self.add_walk_edge(a, b, g, width, None, None);
                     }
                 }
             }
@@ -1295,11 +1582,11 @@ impl Network {
                 let left_n = e.dir.perp_left();
                 let pa = corner_pts[n][k].1.map(|w| self.walk_nodes[w].pos).unwrap_or(centre + e.dir * d - left_n * (e.half_right + 1.0));
                 let pb = corner_pts[n][k].0.map(|w| self.walk_nodes[w].pos).unwrap_or(centre + e.dir * d + left_n * (e.half_left + 1.0));
-                let a = self.walk_node_at(pa);
-                let bnode = self.walk_node_at(pb);
+                let a = self.walk_node_at(pa, self.nodes[n].z);
+                let bnode = self.walk_node_at(pb, self.nodes[n].z);
                 let geom = Polyline::new(vec![self.walk_nodes[a].pos, self.walk_nodes[bnode].pos]);
                 let cid = self.crossings.len();
-                let edge = self.add_walk_edge(a, bnode, geom.clone(), cw, Some(cid));
+                let edge = self.add_walk_edge(a, bnode, geom.clone(), cw, Some(cid), None);
                 let road_links = [e.inbound, e.outbound].into_iter().flatten().collect();
                 self.crossings.push(Crossing {
                     id: cid,
