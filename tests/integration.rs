@@ -483,3 +483,35 @@ fn flow_that_starts_mid_route_leaves_room_for_upstream_traffic() {
     assert_eq!(faults, 0, "footprint overlaps");
     assert_safe(&sim, "spawn into a stream");
 }
+
+#[test]
+fn riders_who_pass_in_the_traffic_lane_return_to_the_cycle_lane() {
+    // A 1.5 m cycle lane beside a mixed traffic lane: riders pass each other
+    // by swinging out into the traffic lane and then go back (review finding
+    // R2: without the cycle lane preference they stayed out and held cars up).
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::Simulation;
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let c = b.add_node(Vec2::new(800.0, 0.0), NodeControl::Priority);
+    let l = b.add_link(LinkSpec::new(a, c, vec![LaneSpec::bike().with_width(1.5), LaneSpec::road()]));
+    let net = b.build(&p).unwrap();
+    let mut sim = Simulation::new(net, p, 3);
+    sim.add_flow(VehicleClass::Car, l, l, 500.0, 0.0, 1500.0);
+    sim.add_flow(VehicleClass::Bicycle, l, l, 600.0, 0.0, 1500.0);
+    let (mut sum, mut n) = (0.0, 0u64);
+    while sim.time < 1500.0 {
+        sim.step();
+        if sim.time > 300.0 {
+            for v in sim.vehicles.iter().filter(|v| v.alive && v.class == VehicleClass::Car) {
+                sum += v.v;
+                n += 1;
+            }
+        }
+    }
+    let mean = 3.6 * sum / n as f64;
+    assert!(mean > 32.0, "car mean speed {mean:.1} km/h");
+    assert_eq!(sim.stats.overlaps + sim.stats.conflict_overlaps, 0, "{:?}", sim.stats);
+}

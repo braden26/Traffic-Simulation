@@ -152,7 +152,15 @@ impl Simulation {
             }
             next_stop += 1;
             self.stats.missed_stops += 1;
-            self.vehicles[id].transit.as_mut().unwrap().next_stop = next_stop;
+            let t = self.vehicles[id].transit.as_mut().unwrap();
+            t.next_stop = next_stop;
+            if next_stop == nstops {
+                // The last stop (where everyone alights) is missed: the
+                // riders leave at the end of the route, so that alightings
+                // still balance boardings.
+                self.stats.alightings += t.load as u64;
+                t.load = 0;
+            }
         }
         next_stop
     }

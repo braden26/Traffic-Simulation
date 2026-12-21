@@ -9,6 +9,7 @@ use crate::rng::{keyed_u01, stream, SplitMix64};
 use crate::routing::walk_path;
 use crate::signals::{Aspect, GroupDemand};
 use crate::sim::{PedOcc, Simulation};
+use crate::vehicle::DwellPhase;
 
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
@@ -550,8 +551,19 @@ impl Simulation {
                         // Arrival estimate from the current speed with the
                         // driver's acceleration up to the desired speed, so a
                         // bus or tram that waits in the queue also asks.
+                        // A bus that dwells at a near-side stop asks only
+                        // when its doors close (it leaves soon after).
                         let v_des = w.driver.desired_speed(self.net.lanes[from].speed_limit);
-                        if self.lines[t.line].signal_priority && time_to_cover(dist, w.v, w.driver.idm_a, v_des) < 20.0 {
+                        let dwell_left = match &t.dwell {
+                            None => Some(0.0),
+                            Some(dw) => match dw.phase {
+                                DwellPhase::Opening | DwellPhase::Exchange => None,
+                                DwellPhase::Closing => Some((self.params.transit.door_open_close / 2.0 - dw.timer).max(0.0)),
+                                DwellPhase::Leaving => Some(0.0),
+                            },
+                        };
+                        let eta = dwell_left.map(|wait| wait + time_to_cover(dist, w.v, w.driver.idm_a, v_des));
+                        if self.lines[t.line].signal_priority && eta.is_some_and(|e| e < 20.0) {
                             d[g].transit = true;
                         }
                     }

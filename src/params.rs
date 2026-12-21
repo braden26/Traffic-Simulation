@@ -358,6 +358,16 @@ pub struct CyclistParams {
     pub kerb_margin: f64,
     /// Maximum lateral speed for in-lane manoeuvres (m/s) [D].
     pub lateral_speed: f64,
+    /// MOBIL bias (m/s^2) of a rider for a cycle-only lane: added to a
+    /// change into one, taken from a change out of one. A rider who swings
+    /// out into the traffic lane to pass returns to the cycle lane after
+    /// the pass (where a cycle lane exists, riders use it) [D].
+    #[serde(default = "default_cycle_lane_bias")]
+    pub cycle_lane_bias: f64,
+}
+
+fn default_cycle_lane_bias() -> f64 {
+    0.3
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -657,6 +667,7 @@ impl Default for Params {
                 bike_bike_clearance: 0.3,
                 kerb_margin: 0.25,
                 lateral_speed: 0.6,
+                cycle_lane_bias: default_cycle_lane_bias(),
             },
             transit: TransitParams {
                 board_smart_card: 2.75,

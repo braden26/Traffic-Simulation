@@ -179,6 +179,12 @@ impl Simulation {
                 if n_cost > cur_cost {
                     bias -= 0.5 * (n_cost - cur_cost) as f64;
                 }
+                if v.class.is_micro() {
+                    let cycle_only =
+                        |m: crate::network::ModeMask| m & crate::network::modes::MICRO != 0 && m & !crate::network::modes::MICRO == 0;
+                    let cb = self.params.cyclist.cycle_lane_bias;
+                    bias += cb * (cycle_only(nl.modes) as i32 - cycle_only(l.modes) as i32) as f64;
+                }
                 let rule = match (mp.keep_side_law, side < 0.0) {
                     (false, _) => MobilRule::Symmetric,
                     (true, true) => MobilRule::ToKerb { a_bias: mp.a_bias },
