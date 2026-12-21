@@ -1,0 +1,482 @@
+{
+ "about": "Shared cases for find_overlaps (Rust) and findOverlaps (viewer/viewer.js). Both test suites read this file. expect: pairs, smaller id first, sorted.",
+ "cases": [
+  {
+   "name": "clear gap",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 5,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "edges touch exactly: not an overlap",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 4.5,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "10 cm overlap nose to tail",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 4.4,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": [
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "side by side 1.8 m apart (touch)",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 0,
+     "y": 1.8,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "side by side 1.7 m apart",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 0,
+     "y": 1.7,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": [
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "rotated 45 deg: corner gap that only the second axis set finds",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 4.2,
+     "y": 2.2,
+     "heading": 0.7853981633974483,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "crossing at right angles",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 1.5707963267948966,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": [
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "two pedestrians may crowd",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "pedestrian",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 0.5,
+     "width": 0.5,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "pedestrian",
+     "x": 0.1,
+     "y": 0,
+     "heading": 0.0,
+     "length": 0.5,
+     "width": 0.5,
+     "speed": 0.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "pedestrian and car",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "pedestrian",
+     "x": 1,
+     "y": 0,
+     "heading": 0.0,
+     "length": 0.5,
+     "width": 0.5,
+     "speed": 0.0
+    }
+   ],
+   "expect": [
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "one underground, one on the street",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "train",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 20,
+     "width": 3,
+     "speed": 0.0,
+     "flags": 32
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "both underground",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "train",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 20,
+     "width": 3,
+     "speed": 0.0,
+     "flags": 32
+    },
+    {
+     "id": 2,
+     "kind": "train",
+     "x": 5,
+     "y": 0,
+     "heading": 0.0,
+     "length": 20,
+     "width": 3,
+     "speed": 0.0,
+     "flags": 32
+    }
+   ],
+   "expect": [
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "bridge above road: 2.5 m apart",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0,
+     "z": 6.5
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0,
+     "z": 4.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "2.4 m apart in height: same level",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0,
+     "z": 2.4
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": [
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "z absent counts as 0",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0,
+     "z": 3.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": []
+  },
+  {
+   "name": "pair across grid cells reported once, smaller id first",
+   "agents": [
+    {
+     "id": 9,
+     "kind": "car",
+     "x": 7.9,
+     "y": 7.9,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 3,
+     "kind": "car",
+     "x": 8.5,
+     "y": 8.2,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": [
+    [
+     3,
+     9
+    ]
+   ]
+  },
+  {
+   "name": "three in a row",
+   "agents": [
+    {
+     "id": 1,
+     "kind": "car",
+     "x": 0,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 2,
+     "kind": "car",
+     "x": 4,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    },
+    {
+     "id": 3,
+     "kind": "car",
+     "x": 8,
+     "y": 0,
+     "heading": 0.0,
+     "length": 4.5,
+     "width": 1.8,
+     "speed": 0.0
+    }
+   ],
+   "expect": [
+    [
+     1,
+     2
+    ],
+    [
+     2,
+     3
+    ]
+   ]
+  }
+ ]
+}

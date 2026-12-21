@@ -849,7 +849,11 @@
     const railways = [];   // rail at or above ground: ballast, sleepers, rails
     for (const l of lanes) {
       if (l.kind === "tram") {
-        rails.push({ kind: "tram", a: offsetPolyline(l.points, -0.75), b: offsetPolyline(l.points, 0.75), centre: l.points, width: l.width });
+        // By height, as the tram lane surface: in the street, on a bridge
+        // (with the deck) or in a tunnel (faint, with the tunnel outline).
+        for (const pc of piecesOf(l.id)) {
+          rails.push({ kind: "tram", layer: pc.layer, a: offsetPolyline(pc.pts, -0.75), b: offsetPolyline(pc.pts, 0.75), centre: pc.pts, width: l.width });
+        }
         continue;
       }
       if (l.kind !== "rail") continue;
@@ -1272,15 +1276,13 @@
       }
       if (layer === "ground" && us) for (const x of prep.xings) for (const r of x.rxr) drawRxr(ctx, r);
     }
-    if (layer === "ground") {
-      for (const r of prep.rails) {
-        if (r.kind !== "tram") continue;
-        stroke(ctx, r.a, "rgba(0,0,0,0.35)", 0.25);
-        stroke(ctx, r.b, "rgba(0,0,0,0.35)", 0.25);
-        const w = Math.max(0.1, 0.8 * px);
-        stroke(ctx, r.a, PAL.rail, w);
-        stroke(ctx, r.b, PAL.rail, w);
-      }
+    for (const r of prep.rails) {
+      if (r.kind !== "tram" || (r.layer || "ground") !== layer) continue;
+      stroke(ctx, r.a, "rgba(0,0,0,0.35)", 0.25);
+      stroke(ctx, r.b, "rgba(0,0,0,0.35)", 0.25);
+      const w = Math.max(0.1, 0.8 * px);
+      stroke(ctx, r.a, PAL.rail, w);
+      stroke(ctx, r.b, PAL.rail, w);
     }
     for (const rw of prep.railways) if (rw.layer === layer) drawRailRails(ctx, rw, o);
     if (o.showGuides) {
@@ -1299,8 +1301,10 @@
     ctx.lineJoin = "round";
     if (o.showUnder) {
       for (const r of prep.rails) {
-        if (r.kind !== "rail") continue;
-        for (const s of [-1, 1]) stroke(ctx, offsetPolyline(r.centre, (s * (r.width + 1)) / 2), PAL.tunnel, 0.25, [2, 2]);
+        const tram = r.kind === "tram";
+        if (tram && r.layer !== "under") continue;
+        // Tram tunnels get their outline with the other lanes (below).
+        if (!tram) for (const s of [-1, 1]) stroke(ctx, offsetPolyline(r.centre, (s * (r.width + 1)) / 2), PAL.tunnel, 0.25, [2, 2]);
         ctx.globalAlpha = 0.45;
         const w = Math.max(0.1, 0.8 * o.px);
         stroke(ctx, r.a, PAL.rail, w);

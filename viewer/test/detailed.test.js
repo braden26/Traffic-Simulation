@@ -331,6 +331,55 @@ check("signs, signals and stops by level; plan crossings drawn", () => {
   D.drawPlanCrossings(ctx, { plan_crossings: [[1, 2]] }, { scale: 4 });
   assert.ok(calls.includes("arc"));
 });
+check("tram rails follow the height of the tram lane", () => {
+  const pts = [[0, 0], [60, 0], [120, 0], [180, 0]];
+  const layers = (elevation) => {
+    const p = D.prepare({ lanes: [{ id: 1, kind: "tram", width: 3.2, points: pts, elevation }] });
+    return p.rails.filter((r) => r.kind === "tram").map((r) => r.layer);
+  };
+  eq(layers(undefined), ["ground"]);
+  const up = layers([0, 6, 6, 0]); // ground, ramp, deck, ramp, ground
+  eq([up[0], up[up.length - 1]], ["ground", "ground"]);
+  assert.ok(up.slice(1, -1).every((l) => l === "upper") && up.length >= 3, up.join());
+  assert.ok(layers([0, -8, -8, 0]).includes("under"));
+});
+// viewer.js in a sandbox with a stub page (every element accepts anything).
+const stubEl = () => new Proxy(function () {}, {
+  get: (t, k) => (k === Symbol.toPrimitive ? () => 0 : k in t ? t[k] : stubEl()),
+  set: () => true,
+  apply: () => stubEl(),
+});
+const alerts = [];
+const vbox = {
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: { getElementById: () => stubEl(), querySelector: () => stubEl(), createElement: () => stubEl(), addEventListener() {} },
+  location: { search: "" }, URLSearchParams, requestAnimationFrame() {}, performance: { now: () => 0 },
+  console: { error: (m) => alerts.push(String(m)), log() {}, warn() {} }, Math, Map, Set, JSON, Object, Array, String, Number,
+};
+vm.createContext(vbox);
+vm.runInContext(fs.readFileSync(path.join(dir, "viewer.js"), "utf8"), vbox);
+const TV = vbox.window.trafficViewer;
+check("findOverlaps passes the shared cases (same file as the Rust test)", () => {
+  const file = path.join(dir, "..", "crates", "traffic-view-api", "testdata", "overlap_cases.json");
+  const { cases } = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.ok(cases.length >= 10);
+  for (const c of cases) {
+    const got = TV.findOverlaps({ agents: c.agents }).map((p) => [p[0], p[1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    assert.strictEqual(JSON.stringify(got), JSON.stringify(c.expect), c.name);
+  }
+});
+check("a recording with a non-number agent id is refused (no markup reaches the page)", () => {
+  const net = JSON.stringify({ type: "network", schema_version: 1, lanes: [] });
+  const frame = (id) => JSON.stringify({ type: "frame", t: 0, agents: [{ id, kind: "car", x: 0, y: 0, heading: 0, length: 4, width: 2, speed: 0 }] });
+  alerts.length = 0;
+  TV.load(net + "\n" + frame("<img src=x onerror=alert(1)>"), "bad");
+  assert.ok(alerts.some((m) => /not a number/.test(m)), alerts.join());
+  assert.strictEqual(TV.recording, null);
+  alerts.length = 0;
+  TV.load(net + "\n" + frame(7), "good");
+  eq(alerts, []);
+  assert.ok(TV.recording && TV.recording.frames.length === 1);
+});
 check("station platform beside the track, clear of the ballast", () => {
   eq(sp.platforms.length, 1);
   const pf = sp.platforms[0];
