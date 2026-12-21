@@ -32,6 +32,9 @@
           x = instance.exports;
           if (x.tl_start(m.scenario, m.seed) !== 0) throw new Error("unknown scenario");
           x.tl_set_demand(m.scale);
+          x.tl_time_of_day(m.tod.on, m.tod.clock, m.tod.rate);
+          x.tl_profile();
+          postMessage({ type: "profile", profile: text() });
           for (let t = 0; t < m.warmUp; t += 10) {
             x.tl_advance(Math.min(10, m.warmUp - t));
             postMessage({ type: "progress", t: Math.min(m.warmUp, t + 10), of: m.warmUp });
@@ -41,6 +44,8 @@
           postMessage(frame());
         } else if (m.cmd === "demand") {
           x.tl_set_demand(m.scale);
+        } else if (m.cmd === "tod") {
+          x.tl_time_of_day(m.on, m.clock, m.rate);
         } else if (m.cmd === "step") {
           x.tl_advance(m.seconds);
           postMessage(frame());
@@ -70,6 +75,7 @@
   let lastStats = null;
   let hist = [];         // { t, veh, peds, speed, stopped, arrived, scale }
   let seed = 2026;
+  let profile = null;    // 24 hourly factors of the time-of-day demand
 
   const slider = $("scale"), speedSel = $("liveRate"), playBtn = $("playBtn");
 
@@ -90,7 +96,10 @@
     worker.onmessage = (e) => { if (my === runId) onWorker(e.data); };
     worker.onerror = (e) => { if (my === runId) $("prog").textContent = "The simulation stopped: " + e.message; };
     const copy = bytes().slice(); // the worker gets its own copy
-    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, warmUp: C.warmUp }, [copy.buffer]);
+    // With time of day on, the warm-up ends at the chosen start time.
+    const tod = todSetting();
+    if (tod.on) tod.clock = (tod.clock - C.warmUp * tod.rate + 86400 * 1000) % 86400;
+    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, tod, warmUp: C.warmUp }, [copy.buffer]);
     $("seed").textContent = seed;
   }
 
@@ -98,6 +107,8 @@
   function onWorker(m) {
     if (m.type === "progress") {
       $("prog").textContent = `Warming up: ${Math.round(m.t / 60)} of ${Math.round(m.of / 60)} minutes of traffic simulated…`;
+    } else if (m.type === "profile") {
+      profile = JSON.parse(m.profile);
     } else if (m.type === "network") {
       network = JSON.parse(m.network);
     } else if (m.type === "frame") {
@@ -164,12 +175,16 @@
     if (last && s.t - last.t < HIST_DT - 1e-6) return;
     const veh = s.cars + s.buses + s.trams + s.bikes + s.scooters + s.trucks;
     hist.push({ t: s.t, veh, peds: s.pedestrians, speed: s.car_mean_speed * 3.6, stopped: s.cars_stopped_share,
-      arrived: s.vehicles_arrived, scale: s.demand_scale });
+      arrived: s.vehicles_arrived, factor: s.demand_factor });
     if (hist.length > HIST_KEEP) hist.shift();
     drawCharts();
   }
 
   const fmt = (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 });
+  function hhmm(c) {
+    const m = Math.floor(c / 60) % 1440;
+    return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  }
   function clock(t) {
     const m = Math.floor(t / 60), s = Math.floor(t % 60);
     return `${m}:${String(s).padStart(2, "0")}`;
@@ -184,6 +199,7 @@
     if (old && s.t - old.t >= 60) rate = fmt(((s.vehicles_arrived - old.arrived) / (s.t - old.t)) * 3600);
     const rows = [
       ["Simulated time", clock(s.t)],
+      ...(s.clock >= 0 ? [["Time of day", hhmm(s.clock)], ["Demand now", `${fmt(s.demand_factor, 2)} × normal`]] : []),
       ["Vehicles on the streets", fmt(veh)],
       ["  cars", fmt(s.cars)],
       ["  buses and trams", fmt(s.buses + s.trams)],
@@ -207,8 +223,13 @@
     const p = C.presets.find((q) => Math.abs(q.scale - k) < 1e-6);
     for (const q of C.presets) $("p-" + q.id).setAttribute("aria-pressed", String(q === p));
     let info = p ? p.info : `${k.toFixed(2)} × normal demand`;
+    let f = k;
+    if (lastStats && lastStats.clock >= 0) {
+      f = lastStats.demand_factor * (lastStats.demand_scale > 0 ? k / lastStats.demand_scale : 0);
+      info += ` · at ${hhmm(lastStats.clock)} the time of day gives ${fmt(f, 2)} × normal`;
+    }
     if (lastStats && lastStats.base_vehicles_per_hour > 0) {
-      info += ` · about ${fmt(lastStats.base_vehicles_per_hour * k)} vehicles/h and ${fmt(lastStats.base_peds_per_hour * k)} people on foot/h enter`;
+      info += ` · about ${fmt(lastStats.base_vehicles_per_hour * f)} vehicles/h and ${fmt(lastStats.base_peds_per_hour * f)} people on foot/h enter`;
     }
     $("dinfo").textContent = info;
   }
@@ -226,10 +247,10 @@
     if (hist.length < 2) return;
     const t0 = hist[0].t, t1 = Math.max(hist[hist.length - 1].t, t0 + 60);
     const max = Math.max(1, ...hist.map((q) => q[key])) * 1.15;
-    const smax = Math.max(C.maxScale, 0.01);
+    const smax = Math.max(C.maxScale * (profile ? Math.max(...profile) : 1), 0.01);
     const X = (t) => ((t - t0) / (t1 - t0)) * (w - 4) + 2;
     g.strokeStyle = "rgba(255,255,255,.25)"; g.lineWidth = 1; g.beginPath();
-    hist.forEach((q, i) => { const y = h - 2 - (q.scale / smax) * (h - 14); if (i) g.lineTo(X(q.t), y); else g.moveTo(X(q.t), y); });
+    hist.forEach((q, i) => { const y = h - 2 - (q.factor / smax) * (h - 14); if (i) g.lineTo(X(q.t), y); else g.moveTo(X(q.t), y); });
     g.stroke();
     g.strokeStyle = colour; g.lineWidth = 2; g.beginPath();
     hist.forEach((q, i) => { const y = h - 2 - (q[key] / max) * (h - 14); if (i) g.lineTo(X(q.t), y); else g.moveTo(X(q.t), y); });
@@ -240,6 +261,33 @@
   function drawCharts() {
     drawChart("chartVeh", "veh", "#5aa9ff", "");
     drawChart("chartSpeed", "speed", "#5fd38d", " km/h");
+    drawDay();
+  }
+
+  // The 24-hour demand profile, with the clock now.
+  function drawDay() {
+    const box = $("dayBox");
+    const on = profile && lastStats && lastStats.clock >= 0;
+    box.hidden = !on;
+    if (!on) return;
+    const cv = $("chartDay");
+    const w = cv.clientWidth, h = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+    if (!w || !h) return;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    const g = cv.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const max = Math.max(...profile), bw = (w - 4) / 24;
+    const now = Math.floor(lastStats.clock / 3600) % 24;
+    profile.forEach((f, i) => {
+      const bh = (f / max) * (h - 16);
+      g.fillStyle = i === now ? "#ffb000" : "#4a5a70";
+      g.fillRect(2 + i * bw + 1, h - 12 - bh, bw - 2, bh);
+    });
+    const x = 2 + (lastStats.clock / 86400) * (w - 4);
+    g.fillStyle = "#ffb000"; g.fillRect(x - 1, 0, 2, h - 12);
+    g.fillStyle = "#9aa0a8"; g.font = "10px system-ui, sans-serif";
+    for (const hr of [0, 6, 12, 18]) g.fillText(String(hr).padStart(2, "0") + ":00", 2 + hr * bw, h - 1);
   }
 
   // ------------------------------------------------------------ controls
@@ -251,6 +299,25 @@
     if (worker) worker.postMessage({ cmd: "demand", scale: +slider.value });
     showDemand();
   }
+  // Time of day: off (constant demand), real time, or a fast day.
+  const todSel = $("tod"), todStart = $("todStart");
+  todStart.innerHTML = Array.from({ length: 24 }, (_, hr) => `<option value="${hr}">${String(hr).padStart(2, "0")}:00</option>`).join("");
+  todStart.value = "7";
+  function todSetting(keepClock) {
+    const rate = todSel.value === "fast" ? 60 : 1;
+    const on = todSel.value !== "off" ? 1 : 0;
+    const clock = keepClock && lastStats && lastStats.clock >= 0 ? lastStats.clock : +todStart.value * 3600;
+    return { on, clock, rate };
+  }
+  function setTod(keepClock) {
+    const t = todSetting(keepClock);
+    todStart.disabled = !t.on;
+    if (worker && started) worker.postMessage(Object.assign({ cmd: "tod" }, t));
+    showDemand();
+  }
+  todSel.onchange = () => setTod(true);
+  todStart.onchange = () => setTod(false);
+  todStart.disabled = true;
   slider.max = C.maxScale;
   slider.oninput = setDemand;
   playBtn.onclick = () => { playing = !playing; if (playing) lastTs = null; };
@@ -275,11 +342,12 @@
 
   // The slider and speed come back after a page update (claude.hot).
   const hot = window.claude && window.claude.hot;
-  if (hot) hot.snapshot(() => ({ scale: +slider.value, speed: speedSel.value }));
+  if (hot) hot.snapshot(() => ({ scale: +slider.value, speed: speedSel.value, tod: todSel.value, todStart: todStart.value }));
   function boot(d) {
     const fromHash = C.presets.find((q) => q.id === location.hash.slice(1));
     slider.value = d && d.scale != null ? d.scale : fromHash ? fromHash.scale : 1;
     if (d && d.speed) speedSel.value = d.speed;
+    if (d && d.tod) { todSel.value = d.tod; todStart.value = d.todStart || "7"; todStart.disabled = d.tod === "off"; }
     showDemand();
     start();
     requestAnimationFrame(tick);

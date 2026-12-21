@@ -12,6 +12,7 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 pub mod car_following;
+pub mod demand;
 pub mod geom;
 pub mod junction;
 pub mod lane_change;

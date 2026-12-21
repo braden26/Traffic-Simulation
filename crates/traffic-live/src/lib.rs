@@ -12,6 +12,10 @@
 //! 2. `tl_network()`: output = the network (`NetworkView` JSON, with
 //!    `"type":"network"`, the same as line 1 of a recording).
 //! 3. `tl_set_demand(scale)` at any time (finite, >= 0).
+//!    `tl_time_of_day(on, clock, rate)`: on = 1 uses the 24-hour demand
+//!    profile (`DemandProfile::manhattan`) with the clock at `clock` s after
+//!    midnight, running `rate` clock seconds per simulated second; on = 0
+//!    gives constant demand. `tl_profile()`: output = the 24 hourly factors.
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -25,6 +29,7 @@
 use std::cell::RefCell;
 use std::sync::Once;
 
+use traffic_sim::demand::DemandProfile;
 use traffic_sim::scenarios::DemoCity;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
@@ -63,6 +68,10 @@ pub struct LiveStats {
     /// Simulation time (s).
     pub t: f64,
     pub demand_scale: f64,
+    /// Seconds after midnight when the time-of-day demand is on, else -1.
+    pub clock: f64,
+    /// Factor on the flows now: demand scale x time-of-day factor.
+    pub demand_factor: f64,
     /// Generated demand at demand scale 1.0 now (vehicles/h, persons/h);
     /// the page multiplies by `demand_scale` to show the current demand.
     pub base_vehicles_per_hour: f64,
@@ -129,6 +138,12 @@ impl LiveRun {
         let mut s = LiveStats {
             t: sim.time,
             demand_scale: sim.demand_scale(),
+            clock: if sim.demand_profile().is_some() {
+                sim.clock()
+            } else {
+                -1.0
+            },
+            demand_factor: sim.demand_factor(),
             base_vehicles_per_hour: base_veh,
             base_peds_per_hour: base_peds,
             cars: 0,
@@ -250,6 +265,35 @@ pub extern "C" fn tl_set_demand(scale: f64) -> u32 {
     })
 }
 
+/// Time-of-day demand on (1) or off (0); see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_time_of_day(on: u32, clock: f64, rate: f64) -> u32 {
+    if on > 1 || !(clock.is_finite() && rate.is_finite() && rate >= 0.0) {
+        return 1;
+    }
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            let sim = &mut run.city.sim;
+            if on == 1 {
+                sim.set_demand_profile(Some(DemandProfile::manhattan()));
+                sim.set_clock(clock, rate);
+            } else {
+                sim.set_demand_profile(None);
+            }
+            0
+        }
+        None => 2,
+    })
+}
+
+/// Output: the 24 hourly factors of the time-of-day profile (JSON list).
+#[no_mangle]
+pub extern "C" fn tl_profile() -> u32 {
+    let out = serde_json::to_vec(&DemandProfile::manhattan().hourly.to_vec()).unwrap();
+    STATE.with(|s| s.borrow_mut().out = out);
+    0
+}
+
 /// Run `seconds` more; returns the new time, or -1 without a run.
 #[no_mangle]
 pub extern "C" fn tl_advance(seconds: f64) -> f64 {
@@ -362,5 +406,19 @@ mod tests {
         let st: serde_json::Value =
             STATE.with(|s| serde_json::from_slice(&s.borrow().out).unwrap());
         assert_eq!(st["demand_scale"], 1.5);
+        assert_eq!(st["clock"], -1.0);
+        assert_eq!(tl_time_of_day(2, 0.0, 1.0), 1);
+        assert_eq!(tl_time_of_day(1, 17.0 * 3600.0, 60.0), 0);
+        tl_advance(60.0);
+        assert_eq!(tl_stats(), 0);
+        let st: serde_json::Value =
+            STATE.with(|s| serde_json::from_slice(&s.borrow().out).unwrap());
+        let clock = st["clock"].as_f64().unwrap();
+        assert!((clock - 18.0 * 3600.0).abs() < 60.0, "clock {clock}");
+        let p = DemandProfile::manhattan();
+        assert!((st["demand_factor"].as_f64().unwrap() - 1.5 * p.factor_at(clock)).abs() < 1e-9);
+        assert_eq!(tl_profile(), 0);
+        let prof: Vec<f64> = STATE.with(|s| serde_json::from_slice(&s.borrow().out).unwrap());
+        assert_eq!(prof.len(), 24);
     }
 }

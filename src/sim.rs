@@ -132,6 +132,12 @@ pub struct Simulation {
     /// Factor on every vehicle and pedestrian flow rate (`add_flow`,
     /// `add_ped_flow`); see `set_demand_scale`.
     demand_scale: f64,
+    /// Time-of-day profile of the flow demand (None: constant).
+    demand_profile: Option<crate::demand::DemandProfile>,
+    /// Clock: seconds after midnight at time 0, and clock seconds per
+    /// simulation second (1 = real time; more for a faster game day).
+    clock_start: f64,
+    clock_rate: f64,
     pub vehicles: Vec<Vehicle>,
     free_ids: Vec<VehicleId>,
     next_key: u64,
@@ -213,6 +219,9 @@ impl Simulation {
             tick: 0,
             seed,
             demand_scale: 1.0,
+            demand_profile: None,
+            clock_start: 0.0,
+            clock_rate: 1.0,
             vehicles: Vec::new(),
             free_ids: Vec::new(),
             next_key: 0,
@@ -274,6 +283,40 @@ impl Simulation {
     /// The factor on flow rates (see `set_demand_scale`).
     pub fn demand_scale(&self) -> f64 {
         self.demand_scale
+    }
+
+    /// Set a 24-hour profile of the flow demand (None: constant demand, the
+    /// default). The flows then run at `demand_scale x profile(clock)`.
+    /// Applies from the next step.
+    pub fn set_demand_profile(&mut self, profile: Option<crate::demand::DemandProfile>) {
+        if let Some(p) = &profile {
+            assert!(p.hourly.iter().all(|f| f.is_finite() && *f >= 0.0), "profile factors must be finite and >= 0");
+        }
+        self.demand_profile = profile;
+    }
+
+    pub fn demand_profile(&self) -> Option<&crate::demand::DemandProfile> {
+        self.demand_profile.as_ref()
+    }
+
+    /// Set the clock so that it shows `clock` seconds after midnight now and
+    /// runs `rate` clock seconds per simulation second (1.0 = real time;
+    /// 60.0 = one day in 24 minutes, for a game). The clock only selects the
+    /// demand profile factor; vehicle motion is not changed.
+    pub fn set_clock(&mut self, clock: f64, rate: f64) {
+        assert!(clock.is_finite() && rate.is_finite() && rate >= 0.0, "clock must be finite, rate finite and >= 0");
+        self.clock_start = clock - self.time * rate;
+        self.clock_rate = rate;
+    }
+
+    /// Seconds after midnight now (0 to 86,400).
+    pub fn clock(&self) -> f64 {
+        (self.clock_start + self.time * self.clock_rate).rem_euclid(crate::demand::DAY)
+    }
+
+    /// The factor on flow rates now: demand scale times the profile factor.
+    pub fn demand_factor(&self) -> f64 {
+        self.demand_scale * self.demand_profile.as_ref().map_or(1.0, |p| p.factor_at(self.clock()))
     }
 
     /// The generated demand at time `t` before the demand scale: vehicles
@@ -406,13 +449,14 @@ impl Simulation {
             self.queue_trip(t.class, t.origin, t.dest);
         }
         // Poisson flows: keyed RNG per flow and tick.
+        let factor = self.demand_factor();
         for i in 0..self.flows.len() {
             let f = self.flows[i].clone();
             if self.time < f.start || self.time >= f.end {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, f.id, self.tick]);
-            let n = rng.poisson(f.rate * self.demand_scale * dt);
+            let n = rng.poisson(f.rate * factor * dt);
             for _ in 0..n {
                 self.queue_trip(f.class, f.origin, f.dest);
             }
@@ -424,7 +468,7 @@ impl Simulation {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, 1_000_000 + i as u64, self.tick]);
-            let n = rng.poisson(rate * self.demand_scale * dt);
+            let n = rng.poisson(rate * factor * dt);
             for _ in 0..n {
                 self.spawn_ped(a, b, None);
             }
