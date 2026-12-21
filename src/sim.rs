@@ -172,6 +172,9 @@ const SPAWN_TIME_GAP: f64 = 1.0;
 /// Smallest gap behind a mandatory lane changer at which a follower holds
 /// back for it (m).
 const COURTESY_MIN_GAP: f64 = 1.0;
+/// A rider within this lateral distance (m) of its kerb position may turn to
+/// the near side without waiting for the kerb side to clear [D].
+const NEAR_TURN_KERB_TOLERANCE: f64 = 0.3;
 
 impl Simulation {
     pub fn new(net: Network, params: Params, seed: u64) -> Self {
@@ -1044,6 +1047,17 @@ impl Simulation {
                         break;
                     }
                     Some(c) => {
+                        // A rider who turns to the near side from a place away
+                        // from the kerb (after a late lane change) waits at the
+                        // stop line while someone beside it on the kerb side
+                        // could ride on: turning now would cut across them.
+                        if first && lane == v.lane && v.class.is_micro() && self.net.lanes[c].turn == crate::network::Turn::Near {
+                            let kerb = self.kerb_lat(lane, v.driver.width);
+                            if (lat - kerb).abs() > NEAR_TURN_KERB_TOLERANCE && !self.lat_free(id, kerb) {
+                                emit_stop(base + l.length, 0.5, &mut acc);
+                                break;
+                            }
+                        }
                         // Uncommitted: virtual stopped leader at the stop line, but
                         // only inside the request zone. The zone is longer than the
                         // comfortable stopping distance, so the vehicle can still

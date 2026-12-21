@@ -82,6 +82,21 @@ impl Simulation {
         (e, forward, s_dir, lat)
     }
 
+    /// Progress (m) of pedestrian `p`, who is on the edge before crossing
+    /// edge `ne` (walked forward if `fwd`), towards the crossing in the
+    /// walking direction: negative before the kerb line. It is the larger of
+    /// the distance left on the current edge and the position along the
+    /// crossing axis, so a pedestrian who stands beside the end of a short
+    /// corner edge (out to the side of the corridor, towards the carriageway)
+    /// is not taken to be further back than they are.
+    fn kerb_progress(&self, p: &Ped, ne: &crate::network::WalkEdge, fwd: bool) -> f64 {
+        let (_, _, s_dir, _) = self.ped_edge_frame(p);
+        let len_here = self.net.walk_edges[p.path[p.edge_idx]].geom.length();
+        let remaining = (len_here - s_dir).max(0.0);
+        let (start, t) = if fwd { (ne.geom.first(), ne.geom.start_dir()) } else { (ne.geom.last(), -ne.geom.end_dir()) };
+        (-remaining).max((p.pos - start).dot(t))
+    }
+
     /// Elevation (m) of pedestrian `pid`: that of its walk edge beside it
     /// (0 if not alive).
     pub fn ped_z(&self, pid: usize) -> f64 {
@@ -134,8 +149,9 @@ impl Simulation {
                     }
                     let fwd = p.path_from[p.edge_idx + 1] == ne.a;
                     let len = ne.geom.length();
-                    // Not yet on the crossing: s is before its start.
-                    let s_dir_c = -remaining.max(0.0);
+                    // Not yet on the crossing (s is at most at the first lane
+                    // strip: see the kerb stop in `update_peds`).
+                    let s_dir_c = self.kerb_progress(p, ne, fwd);
                     let s = if fwd { s_dir_c } else { len - s_dir_c };
                     self.crossing_occ[x].push(PedOcc {
                         ped: p.id,
@@ -160,9 +176,12 @@ impl Simulation {
         let h = self.params.junction.conflict_headway;
         let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
         let fwd = p.path_from[p.edge_idx + 1] == ne.a;
+        // From where I stand (at the kerb line or, beside the end of a short
+        // corner edge, nearer the first lane strip).
+        let s_me = self.kerb_progress(p, ne, fwd).max(0.0);
         let me = PedOcc {
             ped: pid,
-            s: if fwd { 0.0 } else { cr.length },
+            s: if fwd { s_me } else { cr.length - s_me },
             dir: if fwd { 1.0 } else { -1.0 },
             speed: p.v_pref,
             radius: p.radius,
@@ -477,6 +496,33 @@ impl Simulation {
                     let vt = p.vel.dot(t);
                     if vt * (if forward { 1.0 } else { -1.0 }) > 0.0 {
                         p.vel = p.vel - t * vt;
+                    }
+                }
+            }
+            // Before a crossing (waiting or committed), the body must stay off
+            // the first lane strip: beside the end of a short corner edge the
+            // corridor can reach out over the carriageway.
+            if p.edge_idx + 1 < p.path.len() {
+                let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
+                if let Some(x) = ne.crossing {
+                    let fwd = p.path_from[p.edge_idx + 1] == ne.a;
+                    let cr = &self.net.crossings[x];
+                    let strip = cr
+                        .conflicts
+                        .iter()
+                        .filter(|k| matches!(k.other, PathRef::Lane(_)))
+                        .map(|k| if fwd { k.my_begin } else { cr.length - k.my_end })
+                        .fold(f64::INFINITY, f64::min);
+                    if strip.is_finite() {
+                        let (start, t) = if fwd { (ne.geom.first(), ne.geom.start_dir()) } else { (ne.geom.last(), -ne.geom.end_dir()) };
+                        let excess = (p.pos - start).dot(t) - (strip - p.radius - 0.05).max(0.0);
+                        if excess > 0.0 {
+                            p.pos = p.pos - t * excess;
+                            let vt = p.vel.dot(t);
+                            if vt > 0.0 {
+                                p.vel = p.vel - t * vt;
+                            }
+                        }
                     }
                 }
             }

@@ -48,7 +48,15 @@ fn main() -> io::Result<()> {
     let t2 = Instant::now();
     while city.sim.time < warm_up + seconds {
         if k.is_multiple_of(every) {
-            let f = bridge.frame(&city.sim);
+            let mut f = bridge.frame(&city.sim);
+            {
+                // Elevation from the snapshot (until view.rs maps AgentSnapshot.z).
+                for (av, a) in f.agents.iter_mut().zip(traffic_sim::snapshot::frame_snapshot(&city.sim).agents) {
+                    if a.z.is_some() {
+                        av.z = a.z;
+                    }
+                }
+            }
             let ov = find_overlaps(&f);
             for &(a, b) in &ov {
                 let ag = |id: u64| f.agents.iter().find(|x| x.id == id).unwrap();
