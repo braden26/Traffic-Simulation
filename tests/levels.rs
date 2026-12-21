@@ -134,10 +134,10 @@ fn traffic_on_the_bridge_and_below_does_not_interact() {
     while sim.time < 720.0 {
         sim.step();
         let snap = frame_snapshot(&sim);
-        let mut f = bridge.frame(&sim);
-        for (av, a) in f.agents.iter_mut().zip(&snap.agents) {
+        let f = bridge.frame(&sim);
+        for (av, a) in f.agents.iter().zip(&snap.agents) {
             assert_eq!(av.id, a.id);
-            av.z = a.z;
+            assert_eq!(av.z, a.z, "view z of agent {}", a.id);
             if a.kind == AgentKind::Pedestrian && a.x.abs() < 5.0 && a.y.abs() < 5.0 {
                 peds_at_crossing[(a.z.unwrap() > DECK - 0.1) as usize] = true;
             }

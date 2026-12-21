@@ -25,15 +25,7 @@ fn midtown_runs_without_overlaps() {
         if !k.is_multiple_of(4) {
             continue;
         }
-        let mut f = bridge.frame(&city.sim);
-        {
-            // Elevation from the snapshot (until view.rs maps AgentSnapshot.z).
-            for (av, a) in f.agents.iter_mut().zip(traffic_sim::snapshot::frame_snapshot(&city.sim).agents) {
-                if a.z.is_some() {
-                    av.z = a.z;
-                }
-            }
-        }
+        let f = bridge.frame(&city.sim);
         for a in &f.agents {
             kinds.insert(format!("{:?}", a.kind));
         }

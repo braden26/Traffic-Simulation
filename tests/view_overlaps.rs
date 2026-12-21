@@ -137,14 +137,7 @@ fn demo_city_has_no_footprint_overlap_and_moves() {
         while c.sim.time < 600.0 {
             c.step();
             if c.sim.tick.is_multiple_of(2) {
-                let mut f = bridge.frame(&c.sim);
-                // Elevation from the snapshot (until view.rs maps AgentSnapshot.z):
-                // the overpass crosses the freeway.
-                for (av, a) in f.agents.iter_mut().zip(traffic_sim::snapshot::frame_snapshot(&c.sim).agents) {
-                    if a.z.is_some() {
-                        av.z = a.z;
-                    }
-                }
+                let f = bridge.frame(&c.sim);
                 for (a, b) in find_overlaps(&f) {
                     faults.push((c.sim.time, a, b));
                 }
