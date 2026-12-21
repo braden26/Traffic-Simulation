@@ -129,6 +129,18 @@ impl Polyline {
         &self.pts
     }
 
+    /// Bounding box (lowest corner, highest corner). The segments lie in
+    /// it, as they lie between their points.
+    pub fn bounds(&self) -> (Vec2, Vec2) {
+        let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for p in &self.pts {
+            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+        }
+        (lo, hi)
+    }
+
     pub fn length(&self) -> f64 {
         *self.cum.last().unwrap()
     }
