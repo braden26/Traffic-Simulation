@@ -18,8 +18,8 @@
 //! lateral motion), `ped_sim.rs` (pedestrians, signal detection),
 //! `transit_sim.rs` (dwell) and `safety.rs` (counters).
 
-use crate::car_following::{acc as acc_model, ballistic, iidm_free, Idm};
-use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, Network, PathRef};
+use crate::car_following::{acc as acc_model, acc_with_free, ballistic, iidm_free, Idm};
+use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, ModeMask, Network, PathRef};
 use crate::params::Params;
 use crate::pedestrian::{Ped, PedId};
 use crate::rail::RailSystem;
@@ -91,6 +91,9 @@ pub struct Stats {
     /// Steps x conflict areas where a vehicle and a pedestrian were inside the
     /// same crossing conflict area at the same time (should be 0).
     pub ped_conflicts: u64,
+    /// Transit stops that a bus or tram passed without a dwell (spawned past
+    /// the stop, or could not reach the stop lane in time).
+    pub missed_stops: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -147,7 +150,24 @@ pub struct Simulation {
     pub(crate) token: Vec<Option<VehicleId>>,
     pub rail: RailSystem,
     pub(crate) group_demand: Vec<GroupDemand>,
+    /// Per lane: the links that its outgoing connectors reach, each with the
+    /// union of the modes of those connectors. Derived from `net` in `new`;
+    /// the network topology does not change after that.
+    reach: Vec<Vec<(LinkId, ModeMask)>>,
 }
+
+/// A transit vehicle prepares its lane for the next stop when the stop is
+/// this far (m) ahead along the route, from the end of the current link.
+const TRANSIT_STOP_LOOKAHEAD: f64 = 150.0;
+
+/// Part of a rider's body (m) outside its lane before it counts as being in
+/// the neighbour lane too.
+const OVERHANG_TOLERANCE: f64 = 0.05;
+
+/// Gap (m) plus time gap (s) at the follower's speed that a spawned vehicle
+/// leaves to road users coming into the lane from upstream.
+const SPAWN_MIN_GAP: f64 = 2.0;
+const SPAWN_TIME_GAP: f64 = 1.0;
 
 /// Smallest gap behind a mandatory lane changer at which a follower holds
 /// back for it (m).
@@ -163,7 +183,24 @@ impl Simulation {
         let nlinks = net.links.len();
         let ncross = net.crossings.len();
         let nnodes = net.nodes.len();
+        let reach = net
+            .lanes
+            .iter()
+            .map(|l| {
+                let mut r: Vec<(LinkId, ModeMask)> = Vec::new();
+                for &c in &l.next {
+                    let cl = &net.lanes[c];
+                    let Some(to) = cl.to_lane.and_then(|t| net.lanes[t].link) else { continue };
+                    match r.iter_mut().find(|e| e.0 == to) {
+                        Some(e) => e.1 |= cl.modes,
+                        None => r.push((to, cl.modes)),
+                    }
+                }
+                r
+            })
+            .collect();
         Simulation {
+            reach,
             params,
             signals,
             time: 0.0,
@@ -276,10 +313,12 @@ impl Simulation {
         self.lateral_update(dt);
         self.integrate(dt);
         self.transit_update(dt);
+        // Spawn on the occupancy after the move (insert_vehicle adds the new
+        // vehicles to it).
+        self.rebuild_occupancy();
         self.spawn();
         let t = self.time;
         self.rail.step(dt, t, &self.params, self.seed);
-        self.rebuild_occupancy();
         self.safety_check();
         self.time += dt;
         self.tick += 1;
@@ -391,6 +430,8 @@ impl Simulation {
                 used.push(lane);
                 self.next_key += 1;
                 self.insert_vehicle(req, driver, lane, v0, key);
+                // Keep the occupancy order (front first) of rebuild_occupancy.
+                self.occ[lane].sort_by(|a, b| b.pos.partial_cmp(&a.pos).unwrap().then(a.veh.cmp(&b.veh)));
             }
         }
     }
@@ -419,6 +460,9 @@ impl Simulation {
             let v_des = d.desired_speed(l.speed_limit);
             let v_safe = (2.0 * d.idm_b * (gap - d.idm_s0).max(0.0)).sqrt();
             let v = v_des.min(v_safe).min(if gap < 3.0 * v_des { lead_v } else { f64::INFINITY }).max(0.0);
+            if !self.upstream_clear(lane, v) {
+                continue;
+            }
             let cost = self.lane_cost_for(req.class, &req.route, 0, lane, req.line, 0).0;
             let score = cost * 1000 - (gap.min(500.0) as i32);
             if best.is_none_or(|(s, _, _)| score < s) {
@@ -426,6 +470,27 @@ impl Simulation {
             }
         }
         best.map(|(_, l, v)| (l, v))
+    }
+
+    /// A vehicle put at the start of `lane` (rear at 0) with speed `v` leaves
+    /// room for the road users that come into the lane from upstream: on a
+    /// connector into it, or on that connector's from-lane with it as plan.
+    /// Each needs a gap of 2 m + 1 s at its speed, and room to brake at
+    /// `mobil.b_safe` to my speed.
+    fn upstream_clear(&self, lane: LaneId, v: f64) -> bool {
+        let need = |vf: f64| SPAWN_MIN_GAP + vf * SPAWN_TIME_GAP + (vf - v).max(0.0).powi(2) / (2.0 * self.params.mobil.b_safe);
+        for &c in &self.net.lanes[lane].prev {
+            let cl = &self.net.lanes[c];
+            if self.occ[c].iter().any(|o| cl.length - o.pos < need(o.v)) {
+                return false;
+            }
+            let Some(from) = cl.from_lane.filter(|_| cl.is_connector()) else { continue };
+            let fl = self.net.lanes[from].length;
+            if self.occ[from].iter().any(|o| o.main && self.vehicles[o.veh].plan_next == Some(c) && cl.length + fl - o.pos < need(o.v)) {
+                return false;
+            }
+        }
+        true
     }
 
     fn insert_vehicle(&mut self, req: SpawnReq, driver: Driver, lane: LaneId, v: f64, key: u64) {
@@ -514,6 +579,23 @@ impl Simulation {
             let spacing = self.net.lane_spacing(from, v.lane);
             let e = Occ { pos: self.net.map_pos(v.lane, v.s, from), lat: v.lat + v.lc_side * spacing, main: false, ..base };
             self.occ[from].push(e);
+        } else if v.class.is_micro() {
+            // A rider whose body sticks out of its lane (two riders side by
+            // side in a narrow cycle lane) is also in the neighbour lane on
+            // that side, as a shadow.
+            let l = &self.net.lanes[v.lane];
+            let over = v.lat.abs() + v.driver.width / 2.0 - l.width / 2.0;
+            let side_lane = if v.lat < 0.0 { l.outer } else { l.inner };
+            if let (true, Some(n)) = (over > OVERHANG_TOLERANCE, side_lane) {
+                let side = if v.lat < 0.0 { 1.0 } else { -1.0 };
+                let e = Occ {
+                    pos: self.net.map_pos(v.lane, v.s, n),
+                    lat: v.lat + side * self.net.lane_spacing(n, v.lane),
+                    main: false,
+                    ..base
+                };
+                self.occ[n].push(e);
+            }
         }
         // Diverge zone: a body in the shared start zone of two connectors from
         // one lane also occupies the sibling connector (same position).
@@ -609,19 +691,32 @@ impl Simulation {
             (false, false) => unreachable!(),
         };
         let reach = (me.driver.width + o.width) / 2.0 + clearance;
-        // A motor vehicle that is changing into this lane moves to the lane
-        // centre (lat 0): a micro-vehicle treats it as in its path already,
-        // or it would ride on alongside until the car cuts in close ahead.
-        if me.class.is_micro() && !o.micro && o.main && self.vehicles[o.veh].lc_from.is_some() && my_lat.abs() < reach {
-            return true;
-        }
-        // The same from the other side: a motor vehicle that is changing
-        // lanes ends at the lane centre, so a rider it would then overlap is
-        // already ahead of it (or it slides in beside the rider).
-        if !me.class.is_micro() && o.micro && me.lc_from.is_some() && o.lat.abs() < reach {
-            return true;
-        }
-        (my_lat - o.lat).abs() < reach
+        // A road user that is changing lanes still moves sideways to its
+        // target position (a motor vehicle to the lane centre, a rider to its
+        // kerb position): its body takes the whole span from where it is now
+        // to that target. A motor vehicle that has begun a change is in the
+        // way of a rider beside that span (or it would ride on alongside
+        // until the car cuts in close ahead); a rider that has begun one is
+        // in the way of everyone beside its span.
+        // A rider's target is its kerb position in the new lane (where it
+        // goes once the move is free), not where a blocked move holds it now.
+        let target = |id: VehicleId, micro: bool| {
+            if micro {
+                let w = &self.vehicles[id];
+                self.kerb_lat(w.lane, w.driver.width)
+            } else {
+                0.0
+            }
+        };
+        let span = |lat: f64, t: f64| (lat.min(t), lat.max(t));
+        let mine = if me.lc_from.is_some() && (!me.class.is_micro() || my_lat == me.lat) {
+            span(my_lat, target(me.id, me.class.is_micro()))
+        } else {
+            (my_lat, my_lat)
+        };
+        let other = if o.main && self.vehicles[o.veh].lc_from.is_some() { span(o.lat, target(o.veh, o.micro)) } else { (o.lat, o.lat) };
+        let d = (other.0 - mine.1).max(mine.0 - other.1).max(0.0);
+        d < reach
     }
 
     /// Lateral offset of a micro-vehicle riding near the kerb.
@@ -668,12 +763,48 @@ impl Simulation {
             if k + 1 >= route.len() {
                 return true;
             }
-            l.next.iter().any(|&c| {
-                let cl = &self.net.lanes[c];
-                cl.allows(m) && self.net.lanes[cl.to_lane.unwrap()].link == Some(route[k + 1])
-            })
+            let target = route[k + 1];
+            self.reach[j].iter().any(|&(to, um)| to == target && um & m != 0)
         };
         let dedicated_micro = class.is_micro() && lanes.iter().any(|&j| good(j) && self.net.lanes[j].modes & modes::MOTOR == 0);
+        // Transit: the next stop is a short way down the route (far-side
+        // stops on short blocks): come in a lane that leads to the stop
+        // lane, as a vehicle that is committed to a junction does not change
+        // lanes and there is little room on each block. Over the next link:
+        // the lane change needed after the connector; further on: the lane
+        // index difference.
+        let stop_ahead = line.and_then(|li| {
+            let l = &self.lines[li];
+            let st = &self.stops[*l.stops.get(next_stop)?];
+            let sl = &self.net.lanes[st.lane];
+            let mut dist = 0.0;
+            for d in 1..route.len().saturating_sub(k) {
+                if sl.link == Some(route[k + d]) {
+                    return (dist + st.pos < TRANSIT_STOP_LOOKAHEAD).then_some((d, sl.index as i32));
+                }
+                dist += self.net.links[route[k + d]].length;
+                if dist > TRANSIT_STOP_LOOKAHEAD {
+                    break;
+                }
+            }
+            None
+        });
+        let after_cost = |j: LaneId| -> i32 {
+            match stop_ahead {
+                None => 0,
+                Some((1, si)) => self.net.lanes[j]
+                    .next
+                    .iter()
+                    .filter_map(|&c| {
+                        let cl = &self.net.lanes[c];
+                        let to = &self.net.lanes[cl.to_lane?];
+                        (cl.allows(m) && to.link == Some(route[k + 1])).then(|| (to.index as i32 - si).abs())
+                    })
+                    .min()
+                    .unwrap_or(0),
+                Some((_, si)) => (self.net.lanes[j].index as i32 - si).abs(),
+            }
+        };
         let mut best = (i32::MAX, 0);
         for &j in lanes {
             if !good(j) {
@@ -681,7 +812,7 @@ impl Simulation {
             }
             let jl = &self.net.lanes[j];
             let pref = if dedicated_micro && jl.modes & modes::MOTOR != 0 { 1 } else { 0 };
-            let c = (my_idx - jl.index as i32).abs() + pref;
+            let c = (my_idx - jl.index as i32).abs() + pref + after_cost(j);
             if c < best.0 {
                 best = (c, (jl.index as i32 - my_idx).signum());
             }
@@ -764,7 +895,10 @@ impl Simulation {
         let p: Idm = d.idm();
         let speed = v.v;
         let v0 = d.desired_speed(self.net.lanes[lane0].speed_limit);
-        let mut acc = iidm_free(&p, speed, v0).clamp(-p.b_max, p.a);
+        // Free-road term, the same for every constraint below.
+        let a_free = iidm_free(&p, speed, v0);
+        let acc_model = |p: &Idm, v: f64, v0: f64, gap: f64, vl: f64, al: f64| acc_with_free(p, v, v0, a_free, gap, vl, al);
+        let mut acc = a_free.clamp(-p.b_max, p.a);
         let mut leader_gap = f64::INFINITY;
         let look = (speed * 8.0 + speed * speed / (2.0 * p.b) + 40.0).min(400.0);
         let mut lane = lane0;
@@ -815,7 +949,12 @@ impl Simulation {
             }
             // Vehicle leader in this lane.
             if !found {
-                for o in self.occ[lane].iter().rev() {
+                // Entries are sorted by front position, descending. On an
+                // ordinary lane (no diverge copies) only those ahead of pos0
+                // can lead: skip the others at once.
+                let entries = &self.occ[lane];
+                let entries = if first && !l.is_connector() { &entries[..entries.partition_point(|o| o.pos > pos0)] } else { &entries[..] };
+                for o in entries.iter().rev() {
                     if o.veh == id {
                         continue;
                     }
@@ -941,11 +1080,10 @@ impl Simulation {
         let PathRef::Lane(o) = c.other else { return false };
         let Some(mine) = self.vehicle_window(id, lane, c.my_begin, c.my_end, true) else { return false };
         let h = self.params.junction.conflict_headway;
-        let mut users: Vec<VehicleId> = self.occ[o].iter().filter(|x| x.main).map(|x| x.veh).collect();
-        if let Some(from) = self.net.lanes[o].from_lane {
-            users.extend(self.occ[from].iter().filter(|x| x.main && self.vehicles[x.veh].committed == Some(o)).map(|x| x.veh));
-        }
-        for u in users {
+        let on = self.occ[o].iter().filter(|x| x.main).map(|x| x.veh);
+        let from = self.net.lanes[o].from_lane.map_or(&[][..], |f| &self.occ[f][..]);
+        let approaching = from.iter().filter(|x| x.main && self.vehicles[x.veh].committed == Some(o)).map(|x| x.veh);
+        for u in on.chain(approaching) {
             if u == id {
                 continue;
             }
@@ -975,13 +1113,16 @@ impl Simulation {
         }
         let rho = (-dt / d.tau).exp();
         let noise = d.sd * (1.0 - rho * rho).sqrt();
+        // The same range as at spawn (see `Driver::sample`).
+        let wf = self.params.weather.time_gap_factor;
+        let (lo, hi) = (d.min * wf, d.max * wf);
         for v in self.vehicles.iter_mut() {
             if !v.alive || v.class != VehicleClass::Car {
                 continue;
             }
             let z = crate::rng::keyed_normal(self.seed, stream::TIME_GAP_DRIFT, v.agent_key, self.tick);
             let dr = &mut v.driver;
-            dr.idm_t = (dr.idm_t_mean + (dr.idm_t - dr.idm_t_mean) * rho + noise * z).clamp(d.min, d.max);
+            dr.idm_t = (dr.idm_t_mean + (dr.idm_t - dr.idm_t_mean) * rho + noise * z).clamp(lo, hi);
         }
     }
 
@@ -994,10 +1135,22 @@ impl Simulation {
             }
             let v = &self.vehicles[id];
             let (mut a, _) = self.path_accel(id, v.lane, v.s, v.lat);
-            // During a lane change, also respect leaders in the lane being left.
-            if let Some(from) = v.lc_from {
+            // During a lane change, also respect leaders in the lane being
+            // left; a rider that sticks out of its lane, those in the
+            // neighbour lane on that side.
+            let side_lane = match v.lc_from {
+                Some(from) => Some((from, v.lc_side)),
+                None if v.class.is_micro() => {
+                    let l = &self.net.lanes[v.lane];
+                    let over = v.lat.abs() + v.driver.width / 2.0 - l.width / 2.0;
+                    let n = if v.lat < 0.0 { l.outer } else { l.inner };
+                    n.filter(|_| over > OVERHANG_TOLERANCE).map(|n| (n, if v.lat < 0.0 { 1.0 } else { -1.0 }))
+                }
+                None => None,
+            };
+            if let Some((from, side)) = side_lane {
                 let pos = self.net.map_pos(v.lane, v.s, from);
-                let lat_from = v.lat + v.lc_side * self.net.lane_spacing(from, v.lane);
+                let lat_from = v.lat + side * self.net.lane_spacing(from, v.lane);
                 let p = v.driver.idm();
                 let v0 = v.driver.desired_speed(self.net.lanes[from].speed_limit);
                 for o in self.occ[from].iter().rev() {
@@ -1007,6 +1160,14 @@ impl Simulation {
                     a = a.min(acc_model(&p, v.v, v0, o.pos - o.len - pos, o.v, o.a));
                     if !o.micro {
                         break;
+                    }
+                }
+                // A rider out of its lane drops back behind a rider alongside
+                // that is ahead of it, so that it can get in line.
+                if v.lc_from.is_none() {
+                    let alongside = self.occ[v.lane].iter().any(|o| o.veh != id && o.main && o.micro && o.pos > v.s && o.pos - o.len < v.s);
+                    if alongside {
+                        a = a.min(-v.driver.idm_b);
                     }
                 }
             }
@@ -1081,11 +1242,16 @@ impl Simulation {
                 v.lc_aborted = false;
                 if !v.class.is_micro() {
                     v.lat = 0.0;
-                } else if was_changing {
-                    // Safety net (a rider that could not stop before the line
-                    // mid-change): the body moves into the new lane.
-                    let max = (self.net.lanes[next].width - v.driver.width) / 2.0;
-                    v.lat = v.lat.clamp(-max.max(0.0), max.max(0.0));
+                } else {
+                    // The body moves into the new lane: always for a rider
+                    // that could not stop before the line mid-change (safety
+                    // net); in a lane narrower than the one before, only when
+                    // that does not cut into someone alongside.
+                    let max = ((self.net.lanes[next].width - v.driver.width) / 2.0).max(0.0);
+                    let inside = v.lat.clamp(-max, max);
+                    if inside != v.lat && (was_changing || self.lat_free(id, inside)) {
+                        self.vehicles[id].lat = inside;
+                    }
                 }
                 if self.net.lanes[next].is_connector() {
                     self.conn_last_entry[next] = self.time + dt;

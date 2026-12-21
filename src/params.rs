@@ -11,7 +11,8 @@
 use crate::rng::SplitMix64;
 use serde::{Deserialize, Serialize};
 
-/// Truncated normal distribution (resample-free: clamp).
+/// Truncated normal distribution: a normal N(mean, sd) restricted to
+/// [min, max] by resampling (no point mass at the bounds).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Normal {
     pub mean: f64,
@@ -19,6 +20,10 @@ pub struct Normal {
     pub min: f64,
     pub max: f64,
 }
+
+/// Resampling attempts before `Normal::sample_in` gives up and clamps the
+/// mean (only for bounds far out in one tail).
+const TRUNCATION_TRIES: usize = 256;
 
 impl Normal {
     pub const fn fixed(v: f64) -> Self {
@@ -28,10 +33,21 @@ impl Normal {
         Self { mean, sd, min, max }
     }
     pub fn sample(&self, rng: &mut SplitMix64) -> f64 {
-        if self.sd <= 0.0 {
-            return self.mean.clamp(self.min, self.max);
+        self.sample_in(rng, f64::NEG_INFINITY, f64::INFINITY)
+    }
+    /// Sample restricted to [min, max] and also to [lo, hi].
+    pub fn sample_in(&self, rng: &mut SplitMix64, lo: f64, hi: f64) -> f64 {
+        let (lo, hi) = (self.min.max(lo), self.max.min(hi));
+        if self.sd <= 0.0 || lo >= hi {
+            return self.mean.clamp(lo.min(hi), hi);
         }
-        (self.mean + self.sd * rng.normal()).clamp(self.min, self.max)
+        for _ in 0..TRUNCATION_TRIES {
+            let x = self.mean + self.sd * rng.normal();
+            if (lo..=hi).contains(&x) {
+                return x;
+            }
+        }
+        self.mean.clamp(lo, hi)
     }
 }
 
@@ -142,9 +158,23 @@ pub struct TimeGapDriftParams {
     pub tau: f64,
     /// Stationary standard deviation around the driver's mean T (s). [D]
     pub sd: f64,
-    /// Range of T (s). [V] 0.5-1.9.
+    /// Range of a car driver's T (s), after the driver-type factor, times
+    /// the weather time-gap factor. Spawn sampling and the drift both keep T
+    /// inside it. [V] 0.5-1.9.
     pub min: f64,
     pub max: f64,
+}
+
+// Defaults for parameters added after the first parameter files (old files
+// still load).
+fn default_minor_near_turn_multi() -> GapPair {
+    GapPair { t_c: 6.9, t_f: 3.3 }
+}
+fn default_minor_far_turn_multi() -> GapPair {
+    GapPair { t_c: 7.5, t_f: 3.5 }
+}
+fn default_three_leg_far_tc_add() -> f64 {
+    -0.7
 }
 
 /// HCM two-way-stop critical headway t_c and follow-up headway t_f (s).
@@ -164,6 +194,16 @@ pub struct JunctionParams {
     pub minor_through: GapPair,
     /// Minor-road left turn (far turn) [K] HCM.
     pub minor_far_turn: GapPair,
+    /// Minor-road right turn across a major road with 2 or more lanes per
+    /// direction [V-sec] HCM via TTI (pass 6 Section 5.4): t_c 6.9 s.
+    #[serde(default = "default_minor_near_turn_multi")]
+    pub minor_near_turn_multi: GapPair,
+    /// Minor-road left turn, same: t_c 7.5 s [V-sec].
+    #[serde(default = "default_minor_far_turn_multi")]
+    pub minor_far_turn_multi: GapPair,
+    /// t_c change for a minor-road left turn at a three-leg junction [V] -0.7 s.
+    #[serde(default = "default_three_leg_far_tc_add")]
+    pub three_leg_far_tc_add: f64,
     /// Single-lane roundabout entry. [V] derived from the HCM 6 capacity
     /// curve c = 1380 exp(-1.02e-3 v_c): t_f = 2.61 s, t_c = 4.98 s (pass 7).
     pub roundabout_entry: GapPair,
@@ -318,6 +358,25 @@ pub struct CyclistParams {
     pub kerb_margin: f64,
     /// Maximum lateral speed for in-lane manoeuvres (m/s) [D].
     pub lateral_speed: f64,
+    /// MOBIL bias (m/s^2) of a rider for a cycle-only lane: added to a
+    /// change into one, taken from a change out of one. A rider who swings
+    /// out into the traffic lane to pass returns to the cycle lane after
+    /// the pass (where a cycle lane exists, riders use it) [D].
+    #[serde(default = "default_cycle_lane_bias")]
+    pub cycle_lane_bias: f64,
+    /// Largest deceleration (m/s^2) that a rider who leaves a cycle lane
+    /// for a traffic lane makes a motor vehicle behind accept (MOBIL b_safe
+    /// for that change): riders swing out only into a clear gap [D].
+    #[serde(default = "default_cycle_lane_exit_b_safe")]
+    pub cycle_lane_exit_b_safe: f64,
+}
+
+fn default_cycle_lane_bias() -> f64 {
+    0.3
+}
+
+fn default_cycle_lane_exit_b_safe() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -434,7 +493,7 @@ impl Default for Params {
             car: VehicleClassParams {
                 v0_factor: Normal::new(1.0, 0.1, 0.8, 1.2),
                 v_max: Normal::fixed(180.0 * KMH),
-                time_gap: Normal::new(1.0, 0.25, 0.8, 2.0),
+                time_gap: Normal::new(1.0, 0.25, 0.5, 2.0),
                 min_gap: 2.0,
                 accel: Normal::new(1.6, 0.15, 1.0, 2.2),
                 decel: 2.0,
@@ -459,7 +518,7 @@ impl Default for Params {
                 coolness: 0.99,
                 max_decel: 7.0,
                 politeness: Uniform { min: 0.2, max: 0.6 },
-                length: Normal::new(14.0, 2.0, 10.0, 18.0),
+                length: Normal::new(15.0, 2.0, 12.0, 18.0),
                 width: 2.55,
                 lane_change_duration: 4.5,
                 heavy: true,
@@ -558,6 +617,9 @@ impl Default for Params {
                 minor_near_turn: GapPair { t_c: 6.2, t_f: 3.3 },
                 minor_through: GapPair { t_c: 6.5, t_f: 4.0 },
                 minor_far_turn: GapPair { t_c: 7.1, t_f: 3.5 },
+                minor_near_turn_multi: default_minor_near_turn_multi(),
+                minor_far_turn_multi: default_minor_far_turn_multi(),
+                three_leg_far_tc_add: default_three_leg_far_tc_add(),
                 roundabout_entry: GapPair { t_c: 4.98, t_f: 2.61 },
                 roundabout_entry_multi: GapPair { t_c: 4.55, t_f: 2.54 },
                 heavy_tc_add_one_lane: 1.0,
@@ -614,6 +676,8 @@ impl Default for Params {
                 bike_bike_clearance: 0.3,
                 kerb_margin: 0.25,
                 lateral_speed: 0.6,
+                cycle_lane_bias: default_cycle_lane_bias(),
+                cycle_lane_exit_b_safe: default_cycle_lane_exit_b_safe(),
             },
             transit: TransitParams {
                 board_smart_card: 2.75,

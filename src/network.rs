@@ -129,7 +129,7 @@ impl LaneSpec {
     pub fn bike() -> Self {
         Self { width: 1.8, modes: modes::MICRO, speed_limit: 30.0 / 3.6 }
     }
-    /// Bus lane (buses and bicycles).
+    /// Bus lane (buses, bicycles and e-scooters).
     pub fn bus() -> Self {
         Self { width: 3.25, modes: modes::BUS | modes::MICRO, speed_limit: 50.0 / 3.6 }
     }
@@ -442,6 +442,13 @@ pub struct Network {
 /// Largest move (m) of a sidewalk corner for the swept body of a design vehicle.
 const MAX_SWEPT_CORNER_PUSH: f64 = 1.0;
 
+/// Shortest straight distance (m) between the two lane ends that a connector joins.
+const MIN_CONNECTOR_CHORD: f64 = 0.5;
+
+/// Overlap (m) of two lane bodies that still counts as side by side (the
+/// tolerance of the safety check).
+const OVERLAP_TOLERANCE: f64 = 0.05;
+
 /// Extra separation (m) before two diverging paths count as apart.
 const DIVERGE_SWING_MARGIN: f64 = 1.0;
 
@@ -461,21 +468,50 @@ pub fn acute_end_setback(cos: f64, h_self: f64, h_other: f64) -> f64 {
     h_other / sin + h_self * cos / sin + ACUTE_END_MARGIN
 }
 
-/// Smallest distance from `p` to the body (length `len`, width `width`) of a
-/// vehicle that drives along `path` (see `body_distance`). Negative if `p` is
-/// inside the body at some point.
-fn swept_body_distance(path: &Polyline, p: Vec2, len: f64, width: f64) -> f64 {
-    let total = path.length();
-    let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
-    (0..=steps).map(|k| body_distance(path, (total + len) * k as f64 / steps as f64, len, width, p)).fold(f64::INFINITY, f64::min)
+/// `acute_end_setback` for the two roads of a plain joint (a node with only
+/// two road ends): there nearly parallel ends are a road that folds back on
+/// itself, not two roads side by side, so the set-back grows without limit
+/// as the fold closes (infinite for a full fold: the build then fails as
+/// "too short").
+fn fold_back_setback(cos: f64, h_self: f64, h_other: f64) -> f64 {
+    let cos = cos.clamp(-1.0, 1.0);
+    let sin = (1.0 - cos * cos).sqrt();
+    if cos <= 0.0 {
+        return 0.0;
+    }
+    if sin < 1e-9 {
+        return f64::INFINITY;
+    }
+    h_other / sin + h_self * cos / sin + ACUTE_END_MARGIN
 }
 
-/// Distance from `p` to the body of a vehicle (length `len`, width `width`)
-/// whose front is at `s` on `path` (extended straight at both ends): the body
-/// lies along the chord from the path point a length behind the front to the
-/// front (as drawn, see snapshot::vehicle_pose). Negative if `p` is inside.
-fn body_distance(path: &Polyline, s: f64, len: f64, width: f64, p: Vec2) -> f64 {
+/// Design vehicle for swept-path clearance (the longest truck or bus), with
+/// its body poses along every connector that it may use, computed once per
+/// network build (the corner and crossing checks query them many times).
+struct Design {
+    len: f64,
+    width: f64,
+    /// Per lane: body poses (centre, unit axis) at the sample positions of
+    /// `swept_poses`; empty for lanes that the design vehicle does not use.
+    poses: Vec<Vec<(Vec2, Vec2)>>,
+}
+
+impl Design {
+    /// Smallest distance from `p` to the swept body on lane `lane` (see
+    /// `swept_poses`). Negative if `p` is inside the body at some point.
+    fn swept_distance(&self, lane: LaneId, p: Vec2) -> f64 {
+        self.poses[lane].iter().map(|&(mid, axis)| pose_distance(mid, axis, self.len, self.width, p)).fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// Body poses (centre, unit axis) of a vehicle of length `len` that drives
+/// along `path`, front every 0.5 m or less from the start of the path to a
+/// length past its end. The body lies along the chord from the path point a
+/// length behind the front to the front (as drawn, see
+/// snapshot::vehicle_pose); the path is extended straight at both ends.
+fn swept_poses(path: &Polyline, len: f64) -> Vec<(Vec2, Vec2)> {
     let total = path.length();
+    let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
     let at = |s: f64| -> Vec2 {
         if s < 0.0 {
             path.point_at(0.0) + path.start_dir() * s
@@ -485,9 +521,18 @@ fn body_distance(path: &Polyline, s: f64, len: f64, width: f64, p: Vec2) -> f64 
             path.point_at(s)
         }
     };
-    let (front, rear) = (at(s), at(s - len));
-    let mid = (front + rear) * 0.5;
-    let axis = (front - rear).normalized();
+    (0..=steps)
+        .map(|k| {
+            let s = (total + len) * k as f64 / steps as f64;
+            let (front, rear) = (at(s), at(s - len));
+            ((front + rear) * 0.5, (front - rear).normalized())
+        })
+        .collect()
+}
+
+/// Distance from `p` to a body of length `len` and width `width` with centre
+/// `mid` and unit axis `axis`. Negative if `p` is inside.
+fn pose_distance(mid: Vec2, axis: Vec2, len: f64, width: f64, p: Vec2) -> f64 {
     let q = p - mid;
     let (a, b) = (q.dot(axis).abs() - len / 2.0, q.dot(axis.perp_left()).abs() - width / 2.0);
     if a <= 0.0 && b <= 0.0 {
@@ -617,8 +662,13 @@ impl Network {
             let half = ends.iter().map(|e| e.half_left.max(e.half_right)).fold(0.0, f64::max);
             let extra = if crossing_nodes[n] { b.crossing_width + 1.5 } else { 1.5 };
             net.nodes[n].radius = if ends.len() == 2 && !crossing_nodes[n] {
-                // A plain joint between two roads: small junction area.
-                (half * 0.5).max(1.0)
+                // A plain joint between two roads: small junction area, but
+                // at a bend the inner lanes need room for a turn: at radius
+                // w tan(deflection / 2) the inner lane ends of the two roads
+                // meet (a zero-length connector). Deflection capped at 150 deg.
+                let cos = ends[0].dir.dot(ends[1].dir).clamp(-1.0, 1.0);
+                let deflection = (std::f64::consts::PI - cos.acos()).min(150f64.to_radians());
+                (half * 0.5).max(1.0).max(half * (deflection / 2.0).tan() + 1.0)
             } else {
                 half + extra
             };
@@ -660,7 +710,8 @@ impl Network {
                             let walk = |e: &RoadEnd| if crossing_nodes[n] { e.sidewalk_left.max(e.sidewalk_right) } else { 0.0 };
                             let hi = ei.half_left.max(ei.half_right) + walk(ei);
                             let hj = ej.half_left.max(ej.half_right) + walk(ej);
-                            t = t.max(acute_end_setback(far_dir(ei).dot(far_dir(ej)), hi, hj));
+                            let cos = far_dir(ei).dot(far_dir(ej));
+                            t = t.max(if ends.len() == 2 { fold_back_setback(cos, hi, hj) } else { acute_end_setback(cos, hi, hj) });
                         }
                         t
                     })
@@ -752,6 +803,24 @@ impl Network {
             net.auto_connect(n, &mut pairs);
         }
         for (a, c, m) in pairs {
+            // Lane ends that (nearly) meet head on, for example a one-way
+            // road that folds back on itself at a plain joint, leave no room
+            // for a connector.
+            let (pa, pc) = (net.lanes[a].geom.last(), net.lanes[c].geom.first());
+            // A U-turn between two lanes whose ends are closer than their
+            // half widths: the two road ends overlap (a road that folds back
+            // too sharply), and connectors of a multi-lane fold-back cross.
+            let u_turn = net.classify_turn(net.lanes[a].geom.end_dir(), net.lanes[c].geom.start_dir()) == Turn::UTurn;
+            let body = (net.lanes[a].width + net.lanes[c].width) / 2.0 - OVERLAP_TOLERANCE;
+            if pa.distance(pc) < MIN_CONNECTOR_CHORD || (u_turn && pa.distance(pc) < body) {
+                let (il, ol) = (net.lanes[a].link.unwrap(), net.lanes[c].link.unwrap());
+                return Err(BuildError(format!(
+                    "links {il} and {ol} meet at node {} with lane ends {:.2} m apart: no room for a connector \
+                     (a road that folds back on itself needs a bend or a junction)",
+                    net.links[il].to,
+                    pa.distance(pc)
+                )));
+            }
             net.add_connector(a, c, m, &b.links, params);
         }
 
@@ -771,12 +840,24 @@ impl Network {
             (0..net.nodes.len()).map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c)).collect();
         // Design vehicle for corner clearance: the longest truck or bus.
         let (tp, bp) = (&params.truck, &params.bus);
-        let design = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
-        net.build_sidewalks_and_crossings(&road_ends, &trims, &crossing_ctl, b.crossing_width, design);
+        let (len, width) = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
+        let poses =
+            net.lanes
+                .iter()
+                .map(|l| {
+                    if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
+                        swept_poses(&l.geom, len)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+        let design = Design { len, width, poses };
+        net.build_sidewalks_and_crossings(&road_ends, &trims, &crossing_ctl, b.crossing_width, &design);
 
         // 6. Conflicts.
         for n in 0..net.nodes.len() {
-            net.compute_conflicts(n, design);
+            net.compute_conflicts(n, &design);
         }
         net.assign_gaps(params);
         Ok(net)
@@ -878,7 +959,10 @@ impl Network {
                 let d_in = self.links[il].reference.end_dir();
                 let d_out = self.links[ol].reference.start_dir();
                 let turn = self.classify_turn(d_in, d_out);
-                if turn == Turn::UTurn {
+                // A sharp bend (hairpin) where the road has no other way on
+                // still connects; elsewhere a U-turn needs an explicit connect.
+                let only_way_on = node.out_links.iter().filter(|&&o| self.links[il].reverse != Some(o)).count() == 1;
+                if turn == Turn::UTurn && !only_way_on {
                     continue;
                 }
                 for &cat in &categories {
@@ -936,13 +1020,13 @@ impl Network {
                                 add(a, o)
                             }
                         }
-                        Turn::Straight => {
+                        // A hairpin (only reached at a plain joint): lane to lane, as straight on.
+                        Turn::Straight | Turn::UTurn => {
                             for (i, &a) in ins.iter().enumerate() {
                                 let c = outs[i.min(outs.len() - 1)];
                                 add(a, c);
                             }
                         }
-                        Turn::UTurn => {}
                     }
                 }
             }
@@ -1037,7 +1121,7 @@ impl Network {
         trims: &[Vec<f64>],
         ctl: &[Option<CrossingControl>],
         cw: f64,
-        design: (f64, f64),
+        design: &Design,
     ) {
         // Distance from node centre of the crossing centre line / sidewalk end.
         let end_dist = |net: &Network, n: NodeId, k: usize| -> f64 {
@@ -1238,7 +1322,7 @@ impl Network {
     /// How far a walkway point with half width `half_w` must move to keep
     /// clear of the lanes of every connector at node `n` (0 if clear).
     /// Required clearance: lane half width + walkway half width + 0.2 m.
-    fn connector_clearance_deficit(&self, n: NodeId, p: Vec2, half_w: f64, design: (f64, f64)) -> f64 {
+    fn connector_clearance_deficit(&self, n: NodeId, p: Vec2, half_w: f64, design: &Design) -> f64 {
         let mut need: f64 = 0.0;
         for c in &self.nodes[n].connectors {
             let l = &self.lanes[*c];
@@ -1248,8 +1332,8 @@ impl Network {
             // swing out beyond the lane. Only a small push is taken here (a
             // large one would move the corner into the next road); the
             // crossing conflict zones cover the full swept body.
-            if l.allows(modes::TRUCK | modes::BUS) && design.0 > 0.0 {
-                let swept = half_w + 0.2 - swept_body_distance(&l.geom, p, design.0, design.1);
+            if l.allows(modes::TRUCK | modes::BUS) && design.len > 0.0 {
+                let swept = half_w + 0.2 - design.swept_distance(*c, p);
                 need = need.max(swept.min(MAX_SWEPT_CORNER_PUSH));
             }
         }
@@ -1297,7 +1381,7 @@ impl Network {
         c1 > c2
     }
 
-    fn compute_conflicts(&mut self, n: NodeId, design: (f64, f64)) {
+    fn compute_conflicts(&mut self, n: NodeId, design: &Design) {
         let conns = self.nodes[n].connectors.clone();
         let mut new: Vec<(PathRef, Conflict)> = Vec::new();
         let mut diverges: Vec<(LaneId, LaneId, f64)> = Vec::new();
@@ -1383,11 +1467,11 @@ impl Network {
                 if let Some((zl, mut zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
                     // A long heavy vehicle swings out beyond its lane on a
                     // turn: the zone on the crossing covers its swept body.
-                    if l.allows(modes::TRUCK | modes::BUS) && design.0 > 0.0 {
+                    if l.allows(modes::TRUCK | modes::BUS) && design.len > 0.0 {
                         let steps = (cr.length / 0.25).ceil().max(1.0) as usize;
                         for k in 0..=steps {
                             let t = cr.length * k as f64 / steps as f64;
-                            if swept_body_distance(&l.geom, cr.geom.point_at(t), design.0, design.1) < cr.width / 2.0 {
+                            if design.swept_distance(c, cr.geom.point_at(t)) < cr.width / 2.0 {
                                 zc = (zc.0.min(t), zc.1.max(t));
                             }
                         }
@@ -1464,13 +1548,31 @@ impl Network {
                 (NodeControl::Roundabout, false, _) => jp.roundabout_entry,
                 (NodeControl::Signal, _, _) => jp.major_far_turn,
                 (_, true, _) => jp.major_far_turn,
+                (_, false, Turn::Near) if major_lanes >= 2 => jp.minor_near_turn_multi,
                 (_, false, Turn::Near) => jp.minor_near_turn,
                 (_, false, Turn::Straight) => jp.minor_through,
-                (_, false, _) => jp.minor_far_turn,
+                (_, false, _) => {
+                    let mut g = if major_lanes >= 2 { jp.minor_far_turn_multi } else { jp.minor_far_turn };
+                    // Three-leg junction (a T): no opposing minor approach.
+                    if self.node_legs(node) == 3 {
+                        g.t_c += jp.three_leg_far_tc_add;
+                    }
+                    g
+                }
             };
             self.lanes[c].gap = Some(gap);
             self.lanes[c].major_lanes = major_lanes;
         }
+    }
+
+    /// Number of roads (legs) that meet at a node: neighbour nodes linked to it.
+    fn node_legs(&self, n: NodeId) -> usize {
+        let node = &self.nodes[n];
+        let mut others: Vec<NodeId> =
+            node.in_links.iter().map(|&l| self.links[l].from).chain(node.out_links.iter().map(|&l| self.links[l].to)).collect();
+        others.sort_unstable();
+        others.dedup();
+        others.len()
     }
 
     /// Create a signal group at a node with the given connectors and crossings.

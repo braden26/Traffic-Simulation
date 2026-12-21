@@ -9,6 +9,7 @@ use crate::rng::{keyed_u01, stream, SplitMix64};
 use crate::routing::walk_path;
 use crate::signals::{Aspect, GroupDemand};
 use crate::sim::{PedOcc, Simulation};
+use crate::vehicle::DwellPhase;
 
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
@@ -244,7 +245,7 @@ impl Simulation {
         }
         // Spatial hash grid.
         let cell = pp.neighbour_radius.max(1.0);
-        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        let mut grid: crate::rng::FastMap<(i64, i64), Vec<usize>> = crate::rng::FastMap::default();
         for p in &self.peds {
             if p.alive {
                 let key = ((p.pos.x / cell).floor() as i64, (p.pos.y / cell).floor() as i64);
@@ -547,7 +548,30 @@ impl Simulation {
                         d[g].in_passage_zone = true;
                     }
                     if let Some(t) = &w.transit {
-                        if self.lines[t.line].signal_priority && time_to_cover(dist, w.v, 0.0, w.v.max(1.0)) < 20.0 {
+                        // Arrival estimate from the current speed with the
+                        // driver's acceleration up to the desired speed, so a
+                        // bus or tram that waits in the queue also asks.
+                        // A bus that dwells at a near-side stop asks only
+                        // when its doors close (it leaves soon after).
+                        let v_des = w.driver.desired_speed(self.net.lanes[from].speed_limit);
+                        // A bus with its next stop still ahead on this
+                        // lane stops there first: it asks after the stop.
+                        let stop_ahead = self.lines[t.line].stops.get(t.next_stop).is_some_and(|&st| {
+                            let st = &self.stops[st];
+                            st.lane == from && st.pos > o.pos - 2.5
+                        });
+                        let dwell_left = match &t.dwell {
+                            None if stop_ahead => None,
+                            None => Some(0.0),
+                            Some(dw) => match dw.phase {
+                                DwellPhase::Opening | DwellPhase::Exchange => None,
+                                DwellPhase::Closing => Some((self.params.transit.door_open_close / 2.0 - dw.timer).max(0.0)),
+                                // Out of a bay only once there is a gap.
+                                DwellPhase::Leaving => self.bay_exit_safe(o.veh).then_some(0.0),
+                            },
+                        };
+                        let eta = dwell_left.map(|wait| wait + time_to_cover(dist, w.v, w.driver.idm_a, v_des));
+                        if self.lines[t.line].signal_priority && eta.is_some_and(|e| e < 20.0) {
                             d[g].transit = true;
                         }
                     }

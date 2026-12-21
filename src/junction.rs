@@ -462,7 +462,8 @@ impl Simulation {
         // 1. Signal.
         if let Some(g) = conn.signal_group {
             match self.signals.aspect(g) {
-                Aspect::Green => {}
+                // A new green: the next amber needs a new stop-or-go decision.
+                Aspect::Green => self.vehicles[id].amber_go = None,
                 Aspect::Amber => {
                     // Sneaker: the first vehicle of a permissive turn that
                     // has waited at the line through the green for a gap in

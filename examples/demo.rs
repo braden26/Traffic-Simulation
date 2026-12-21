@@ -28,7 +28,16 @@ fn main() -> io::Result<()> {
     while city.sim.time < warm_up + seconds {
         if k.is_multiple_of(every) {
             let f = bridge.frame(&city.sim);
-            faults += find_overlaps(&f).len() as u64;
+            let ov = find_overlaps(&f);
+            for &(a, b) in &ov {
+                let ag = |id: u64| f.agents.iter().find(|x| x.id == id).unwrap();
+                let (p, q) = (ag(a), ag(b));
+                eprintln!(
+                    "overlap t {:.2}: {} {:?} ({:.1}, {:.1}) h {:.2} v {:.1} | {} {:?} ({:.1}, {:.1}) h {:.2} v {:.1}",
+                    city.sim.time, a, p.kind, p.x, p.y, p.heading, p.speed, b, q.kind, q.x, q.y, q.heading, q.speed
+                );
+            }
+            faults += ov.len() as u64;
             w.write_frame(&f)?;
             frames += 1;
         }

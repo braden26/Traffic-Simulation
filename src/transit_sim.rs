@@ -23,6 +23,7 @@ impl Simulation {
             };
             let nstops = self.lines[line_id].stops.len();
             if !dwelling {
+                let next_stop = self.skip_missed_stops(id, line_id, next_stop);
                 if next_stop >= nstops {
                     continue;
                 }
@@ -128,7 +129,43 @@ impl Simulation {
         }
     }
 
-    fn bay_exit_safe(&self, id: VehicleId) -> bool {
+    /// Skip the stops that vehicle `id` can no longer serve: the stop link is
+    /// not ahead on its route, or the vehicle is already past the stop on
+    /// that link. Returns the new next stop index.
+    fn skip_missed_stops(&mut self, id: VehicleId, line_id: usize, mut next_stop: usize) -> usize {
+        let nstops = self.lines[line_id].stops.len();
+        while next_stop < nstops {
+            let st = &self.stops[self.lines[line_id].stops[next_stop]];
+            let v = &self.vehicles[id];
+            let lane = &self.net.lanes[v.lane];
+            let stop_link = self.net.lanes[st.lane].link;
+            let ahead = v.route[v.route_idx.min(v.route.len())..].iter().position(|&l| Some(l) == stop_link);
+            let missed = match ahead {
+                None => true,
+                // On the stop link: past the stop (with the dwell tolerance),
+                // or already on a connector that leaves the link.
+                Some(0) => lane.is_connector() || (lane.link == stop_link && v.s > st.pos + 2.5),
+                Some(_) => false,
+            };
+            if !missed {
+                break;
+            }
+            next_stop += 1;
+            self.stats.missed_stops += 1;
+            let t = self.vehicles[id].transit.as_mut().unwrap();
+            t.next_stop = next_stop;
+            if next_stop == nstops {
+                // The last stop (where everyone alights) is missed: the
+                // riders leave at the end of the route, so that alightings
+                // still balance boardings.
+                self.stats.alightings += t.load as u64;
+                t.load = 0;
+            }
+        }
+        next_stop
+    }
+
+    pub(crate) fn bay_exit_safe(&self, id: VehicleId) -> bool {
         let v = &self.vehicles[id];
         let mp = &self.params.mobil;
         for o in &self.occ[v.lane] {

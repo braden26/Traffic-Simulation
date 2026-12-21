@@ -3,12 +3,26 @@
 
 use crate::car_following::{acc as acc_model, iidm_free};
 use crate::lane_change::{mobil_incentive, mobil_safe, MobilDecision, MobilInput, MobilRule};
-use crate::network::LaneId;
+use crate::network::{LaneId, Turn};
 use crate::sim::{Occ, Simulation};
 use crate::vehicle::{DriverType, Vehicle, VehicleId};
 
+/// Cycle-only lane: micro-vehicles and nothing else.
+fn cycle_only(m: crate::network::ModeMask) -> bool {
+    m & crate::network::modes::MICRO != 0 && m & !crate::network::modes::MICRO == 0
+}
+
 /// Seconds a stalled micro-vehicle keeps trying to finish a lane change.
 const MICRO_LC_GIVE_UP: f64 = 8.0;
+
+/// Distance (m) before the stop line from which a rider that turns keeps to
+/// the side of the lane it turns to (kerb side or far side).
+const TURN_POSITION_ZONE: f64 = 30.0;
+
+/// Smallest gap (m) between two vehicles that change into the same lane in
+/// one step, plus `CLAIM_TIME_GAP` (s) times the speed of the one behind.
+const CLAIM_MIN_GAP: f64 = 2.0;
+const CLAIM_TIME_GAP: f64 = 1.0;
 
 impl Simulation {
     // ------------------------------------------------------------------
@@ -60,8 +74,8 @@ impl Simulation {
     pub(crate) fn lane_changes(&mut self) -> bool {
         let mp = self.params.mobil.clone();
         let mut changes: Vec<(VehicleId, LaneId, f64)> = Vec::new();
-        // Claimed intervals in target lanes this step: (lane, rear, front).
-        let mut claims: Vec<(LaneId, f64, f64)> = Vec::new();
+        // Claimed intervals in target lanes this step: (lane, rear, front, speed).
+        let mut claims: Vec<(LaneId, f64, f64, f64)> = Vec::new();
         let mut courtesy = Vec::new();
         for id in 0..self.vehicles.len() {
             let v = &self.vehicles[id];
@@ -104,7 +118,25 @@ impl Simulation {
                 let blocked = self.occ[n].iter().any(|o| {
                     o.veh != id && o.pos > pos_n - v.driver.length - 0.5 && o.pos - o.len < pos_n + 0.5 && self.lat_overlap(v, lat_n, o)
                 });
-                if blocked || claims.iter().any(|&(cl, r, f)| cl == n && r < pos_n + 2.0 && f > pos_n - v.driver.length - 2.0) {
+                // Two changes into the same lane in one step do not see each
+                // other in the occupancy: the one behind must be able to
+                // follow the one ahead (a time gap of 1 s, and braking at
+                // b_safe for the speed difference).
+                let claim_clash = |&(cl, r, f, vc): &(LaneId, f64, f64, f64)| -> bool {
+                    if cl != n {
+                        return false;
+                    }
+                    let (rear, front) = (pos_n - v.driver.length, pos_n);
+                    let need = |vf: f64, vl: f64| CLAIM_MIN_GAP + vf * CLAIM_TIME_GAP + (vf - vl).max(0.0).powi(2) / (2.0 * mp.b_safe);
+                    if f <= rear {
+                        rear - f < need(vc, v.v)
+                    } else if r >= front {
+                        r - front < need(v.v, vc)
+                    } else {
+                        true
+                    }
+                };
+                if blocked || claims.iter().any(claim_clash) {
                     if mandatory {
                         courtesy.push((n, id));
                     }
@@ -118,7 +150,8 @@ impl Simulation {
                         let p = f.driver.idm();
                         let v0 = f.driver.desired_speed(nl.speed_limit);
                         let gap = pos_n - v.driver.length - o.pos;
-                        let an = acc_model(&p, f.v, v0, gap, v.v, a_self);
+                        // After the change I lead it with my new acceleration.
+                        let an = acc_model(&p, f.v, v0, gap, v.v, a_new);
                         (self.accel[o.veh], an.min(self.accel[o.veh]))
                     }
                     None => (0.0, 0.0),
@@ -151,12 +184,23 @@ impl Simulation {
                 if n_cost > cur_cost {
                     bias -= 0.5 * (n_cost - cur_cost) as f64;
                 }
+                // A rider who leaves a cycle lane for the traffic lane.
+                let leaves_cycle_lane = v.class.is_micro() && cycle_only(l.modes) && !cycle_only(nl.modes);
+                if v.class.is_micro() {
+                    let cb = self.params.cyclist.cycle_lane_bias;
+                    bias += cb * (cycle_only(nl.modes) as i32 - cycle_only(l.modes) as i32) as f64;
+                }
                 let rule = match (mp.keep_side_law, side < 0.0) {
                     (false, _) => MobilRule::Symmetric,
                     (true, true) => MobilRule::ToKerb { a_bias: mp.a_bias },
                     (true, false) => MobilRule::ToCentre { a_bias: mp.a_bias },
                 };
-                let b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
+                let mut b_safe = if v.driver.dtype == DriverType::Aggressive { mp.b_safe_aggressive } else { mp.b_safe };
+                // It swings out only where a motor vehicle behind need
+                // hardly brake (review R2).
+                if leaves_cycle_lane && nf.is_some_and(|o| !o.micro) {
+                    b_safe = b_safe.min(self.params.cyclist.cycle_lane_exit_b_safe);
+                }
                 let dec = MobilDecision {
                     politeness: v.driver.politeness,
                     b_safe: b_safe * self.params.weather.decel_factor,
@@ -182,7 +226,7 @@ impl Simulation {
             }
             if let Some((_, n)) = best {
                 let pos_n = self.net.map_pos(v.lane, v.s, n);
-                claims.push((n, pos_n - v.driver.length, pos_n));
+                claims.push((n, pos_n - v.driver.length, pos_n, v.v));
                 changes.push((id, n, pos_n));
             }
         }
@@ -290,16 +334,34 @@ impl Simulation {
 
     /// In-lane lateral target of a bicycle or e-scooter: keep to the kerb,
     /// move out to pass a slower rider when the lane is wide enough.
-    fn micro_lat_target(&self, id: VehicleId) -> f64 {
+    pub(crate) fn micro_lat_target(&self, id: VehicleId) -> f64 {
         let v = &self.vehicles[id];
         let l = &self.net.lanes[v.lane];
-        let kerb = self.kerb_lat(v.lane, v.driver.width);
-        if v.lc_from.is_some() || l.is_connector() {
-            // No passing inside junctions or during a lane change: go to the kerb
-            // position when that does not cut into someone alongside.
+        // On a connector, the kerb position of the narrower of the connector
+        // and the lane it leads to (a cycle lane after a wide traffic lane).
+        let kerb = match l.to_lane {
+            Some(t) if l.is_connector() && self.net.lanes[t].width < l.width => self.kerb_lat(t, v.driver.width),
+            _ => self.kerb_lat(v.lane, v.driver.width),
+        };
+        // Before a near-side turn (towards the kerb) a rider keeps to the
+        // kerb: a rider that turns from a passing position would cut across
+        // someone who rides on at the kerb.
+        let near_turn_ahead =
+            !l.is_connector() && l.length - v.s < TURN_POSITION_ZONE && v.plan_next.is_some_and(|c| self.net.lanes[c].turn == Turn::Near);
+        if v.lc_from.is_some() || l.is_connector() || near_turn_ahead {
+            // No passing inside junctions, during a lane change or before a
+            // near-side turn: go to the kerb position when that does not cut
+            // into someone alongside.
             return if self.lat_free(id, kerb) { kerb } else { v.lat };
         }
         let max_lat = l.width / 2.0 - v.driver.width / 2.0 - 0.1;
+        // Before a far-side turn a rider moves out to the far side of the
+        // lane (as a cyclist does before a left turn in right-hand traffic):
+        // nobody passes it on the side it turns to.
+        let far_turn_ahead = l.length - v.s < TURN_POSITION_ZONE && v.plan_next.is_some_and(|c| self.net.lanes[c].turn == Turn::Far);
+        if far_turn_ahead && max_lat > kerb {
+            return if self.lat_free(id, max_lat) { max_lat } else { v.lat };
+        }
         let (a_kerb, _) = self.path_accel(id, v.lane, v.s, kerb);
         let mut best = (a_kerb + 0.15, kerb); // small preference for the kerb position
                                               // Candidate: pass the nearest slower leader.
@@ -312,7 +374,9 @@ impl Simulation {
             }
         }
         for c in cands {
-            if (c - kerb).abs() < 1e-6 || c > max_lat + 1e-9 {
+            // Never a position outside the lane (beyond the kerb position or
+            // past the far edge), even where the rider is now.
+            if (c - kerb).abs() < 1e-6 || c > max_lat + 1e-9 || c < kerb - 1e-9 {
                 continue;
             }
             if !self.lat_free(id, c) {
@@ -331,7 +395,7 @@ impl Simulation {
     }
 
     /// True if no road user overlaps the swept area when moving to `lat`.
-    fn lat_free(&self, id: VehicleId, lat: f64) -> bool {
+    pub(crate) fn lat_free(&self, id: VehicleId, lat: f64) -> bool {
         let v = &self.vehicles[id];
         let lo = v.lat.min(lat);
         let hi = v.lat.max(lat);
@@ -371,7 +435,12 @@ impl Simulation {
                 let touches = o_lat + half > lo && o_lat - half < hi;
                 // Moving straight away from someone is always allowed.
                 let away = (lat - o_lat).abs() > (v.lat - o_lat).abs() && (lat - o_lat).signum() == (v.lat - o_lat).signum();
-                touches && !away
+                // Someone already in line with me (I follow it, or it follows
+                // me) does not block a sideways move: the gap between us is
+                // kept by car following, not by the lateral position.
+                let in_line =
+                    (o_lat - v.lat).abs() < (o.width + v.driver.width) / 2.0 && !(o.pos > front - v.driver.length && o.pos - o.len < front);
+                touches && !away && !in_line
             });
             if blocked {
                 return false;
