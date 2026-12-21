@@ -91,8 +91,19 @@
     // Signals carry their last state forward when a frame leaves them out.
     const state = new Map();
     let maxSpeed = 1;
-    for (const f of frames) {
+    // Agent fields must be numbers: ids also go into the page text, so a
+    // string id could carry markup.
+    const num = (v) => typeof v === "number" && Number.isFinite(v);
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
       f.agents = f.agents || [];
+      if (!Array.isArray(f.agents)) throw new Error(`frame ${i}: agents is not a list`);
+      for (const a of f.agents) {
+        if (!a || !num(a.id) || !num(a.x) || !num(a.y) || !num(a.heading))
+          throw new Error(`frame ${i}: agent ${String(a && a.id).slice(0, 40)} has an id, x, y or heading that is not a number`);
+      }
+    }
+    for (const f of frames) {
       for (const s of f.signals || []) state.set(s.id, s.state);
       f.signalState = new Map(state);
       f.byId = new Map();
@@ -655,7 +666,7 @@
       $("stats").innerHTML = rows;
       $("overlapNow").innerHTML = ov.length
         ? `<span class="bad">${ov.length} overlap${ov.length > 1 ? "s" : ""} in this frame:</span> ` +
-          ov.slice(0, 6).map(([a, b]) => `${a}↔${b}`).join(", ") + (ov.length > 6 ? " …" : "")
+          escapeHtml(ov.slice(0, 6).map(([a, b]) => `${a}↔${b}`).join(", ")) + (ov.length > 6 ? " …" : "")
         : "No overlaps in this frame.";
     }
     if (hover) showTip(hover);
