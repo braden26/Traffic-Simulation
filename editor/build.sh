@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 # opt-level "s" is 14 % smaller but runs 20 % slower. So the defaults stay.
 cargo build --release --target wasm32-unknown-unknown -p traffic-wasm \
   --config 'profile.release.debug=0' --config 'profile.release.strip=true'
-wasm=target/wasm32-unknown-unknown/release/traffic_wasm.wasm
+wasm="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/traffic_wasm.wasm"
 out=editor/sim-wasm.js
 # Embedded as base64 so that the page also works from file:// (no fetch).
 {
