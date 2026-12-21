@@ -41,13 +41,17 @@ pub struct TravelTimes {
     /// Links closed to traffic (incidents on every motor lane): route()
     /// does not use them, except as the start link.
     pub closed: Vec<bool>,
+    /// Turns (link, next link) whose car lanes all have an incident near
+    /// the stop line (no room to go around it and come back into the lane):
+    /// route() does not use them. Few at a time, so a list.
+    pub blocked_turns: Vec<(LinkId, LinkId)>,
 }
 
 impl TravelTimes {
     pub fn new(net: &Network) -> Self {
         let ff: Vec<f64> = net.links.iter().map(|l| l.length / l.speed_limit.max(1.0)).collect();
         let closed = vec![false; ff.len()];
-        Self { ema: ff.clone(), free_flow: ff, closed }
+        Self { ema: ff.clone(), free_flow: ff, closed, blocked_turns: Vec::new() }
     }
 
     /// Record an experienced traversal time.
@@ -98,7 +102,7 @@ pub fn route(
         }
         let d_in = net.links[node].reference.end_dir();
         for nxt in net.successor_links(node, m) {
-            if tt.closed.get(nxt).copied().unwrap_or(false) {
+            if tt.closed.get(nxt).copied().unwrap_or(false) || tt.blocked_turns.contains(&(node, nxt)) {
                 continue;
             }
             let turn = net.classify_turn(d_in, net.links[nxt].reference.start_dir());

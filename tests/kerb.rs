@@ -45,3 +45,26 @@ fn delivery_trucks_double_park_and_go_on() {
     assert_eq!(s.spawned, s.arrived + g.sim.active_vehicles() as u64 + s.teleported);
     assert_eq!(g.sim.active_vehicles(), 0, "every vehicle finished (no jam left by the deliveries)");
 }
+
+/// A truck whose route is one link (it starts on its destination link) gets
+/// no delivery: the delivery link is never the first or the last link.
+#[test]
+fn a_truck_with_a_one_link_route_is_fine() {
+    let mut g = scenarios::grid(
+        2,
+        2,
+        200.0,
+        NodeControl::Signal,
+        vec![LaneSpec::road(), LaneSpec::road()],
+        ControlMode::FixedTime,
+        Params::default(),
+        3,
+    );
+    g.sim.set_kerb_deliveries(1.0);
+    let e = g.entries[0];
+    let lane = g.sim.net.links[e].lanes[0];
+    let id = g.sim.spawn_vehicle_at(VehicleClass::Truck, vec![e], lane, 20.0, 0.0);
+    assert!(g.sim.vehicles[id].delivery.is_none());
+    g.sim.run_for(60.0);
+    assert_eq!(g.sim.stats.arrived, 1);
+}
