@@ -85,7 +85,7 @@
     }
     if (!network) throw new Error("recording has no network line");
     if (!frames.length) throw new Error("recording has no frames");
-    for (const k of ["lanes", "junctions", "stops", "signals", "conflicts"]) network[k] = network[k] || [];
+    for (const k of ["lanes", "junctions", "stops", "signals", "conflicts", "signs", "buildings"]) network[k] = network[k] || [];
     for (let i = 1; i < frames.length; i++)
       if (!(frames[i].t >= frames[i - 1].t)) throw new Error(`frame ${i} time goes backwards`);
     // Signals carry their last state forward when a frame leaves them out.
@@ -242,10 +242,14 @@
     return f0.agents.map((a) => {
       const b = f1.byId.get(a.id);
       if (!b) return a;
-      return Object.assign({}, a, {
+      const patch = {
         x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u,
         heading: lerpAngle(a.heading, b.heading, u), speed: a.speed + (b.speed - a.speed) * u,
-      });
+      };
+      // Height and distance along the lane move with the agent (ramps).
+      if (a.z != null && b.z != null) patch.z = a.z + (b.z - a.z) * u;
+      if (a.lane != null && a.lane === b.lane && a.s != null && b.s != null) patch.s = a.s + (b.s - a.s) * u;
+      return Object.assign({}, a, patch);
     });
   }
 
@@ -306,7 +310,9 @@
     // guide lines (see below), not as full-width lanes.
     for (const l of lanes) {
       if (l.points.length < 2 || l.connector) continue;
-      if (l.kind === "rail" && !showUnder) continue;
+      const under = Array.isArray(l.elevation) && l.elevation.length === l.points.length
+        ? l.elevation.every((z) => z < -4) : l.kind === "rail";
+      if (under && !showUnder) continue;
       const st = LANE_STYLE[l.kind] || LANE_STYLE.road;
       ctx.lineCap = "butt";
       ctx.strokeStyle = st.fill;
@@ -526,7 +532,9 @@
     if ($("optIds").checked) {
       ctx.font = "10px system-ui, sans-serif";
       ctx.fillStyle = "#fff";
+      const showUnder = $("optUnder").checked;
       for (const a of agents) {
+        if (((a.flags | 0) & FLAG.UNDERGROUND) && !showUnder) continue;
         const [x, y] = toScreen(a.x, a.y);
         ctx.fillText(String(a.id), x, y - 8);
       }
@@ -558,6 +566,11 @@
     if (follow != null) {
       const a = agents.find((q) => q.id === follow);
       if (a) { cam.x = a.x; cam.y = a.y; } else follow = null;
+    }
+    // The tooltip shows the agent as drawn now, and goes when it leaves.
+    if (hover) {
+      hover = agents.find((q) => q.id === hover.id) || null;
+      if (!hover) $("tip").style.display = "none";
     }
     const ov = overlapsOf(idx);
     const bad = new Set();
