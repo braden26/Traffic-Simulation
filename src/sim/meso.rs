@@ -518,9 +518,14 @@ impl Simulation {
     /// the vehicle ahead, room for the vehicles behind (as for a spawn) and
     /// room to stop at the lane end.
     fn meso_gap(&self, v: &Vehicle, lane: LaneId, s: f64) -> Option<(f64, f64)> {
+        self.place_gap(v, lane, s, f64::INFINITY)
+    }
+
+    /// `meso_gap` with the speed at most `max_speed`.
+    pub(crate) fn place_gap(&self, v: &Vehicle, lane: LaneId, s: f64, max_speed: f64) -> Option<(f64, f64)> {
         let d = &v.driver;
         let l = &self.net.lanes[lane];
-        let mut speed = d.desired_speed(l.speed_limit);
+        let mut speed = d.desired_speed(l.speed_limit).min(max_speed);
         speed = speed.min((2.0 * d.idm_b * (l.length - s - 1.0).max(0.0)).sqrt());
         let mut gap_ahead = f64::INFINITY;
         let mut followers: Vec<(f64, f64)> = Vec::new();
@@ -573,7 +578,7 @@ impl Simulation {
     }
 
     /// Put a meso vehicle back into the vehicle list on `lane` at `s`.
-    fn meso_place(&mut self, mut veh: Vehicle, lane: LaneId, s: f64, speed: f64) -> VehicleId {
+    pub(crate) fn meso_place(&mut self, mut veh: Vehicle, lane: LaneId, s: f64, speed: f64) -> VehicleId {
         let id = self.free_ids.pop().unwrap_or(self.vehicles.len());
         veh.id = id;
         veh.alive = true;

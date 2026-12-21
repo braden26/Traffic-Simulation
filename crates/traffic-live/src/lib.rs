@@ -25,6 +25,11 @@
 //!    [`VIEW_MARGIN`]) in the fast queue model (`Simulation::set_meso_view`);
 //!    on = 0 runs every link in the full model. Default: on, with no view
 //!    yet (all links full until the first `tl_view`).
+//!    Pick-up tool (`Simulation::pick_up`): `tl_pick_up(id)` lifts the road
+//!    user with snapshot id `id` (as in the frames) out of the traffic;
+//!    `tl_put_down(id, x, y)` puts it down near (x, y) m, and it goes on to
+//!    its destination; `tl_put_back(id)` puts it where it was taken. Each
+//!    returns 0, or 1 when refused (output = the reason as JSON text).
 //! 4. `tl_advance(seconds)` runs the simulation and returns the new time.
 //! 5. `tl_frame()`: output = the current frame (`FrameView` JSON, rounded as
 //!    in recordings). `tl_stats()`: output = totals (JSON, see [`LiveStats`]).
@@ -496,6 +501,48 @@ pub extern "C" fn tl_fast_model(on: u32) -> u32 {
         }
         None => 2,
     })
+}
+
+/// Run a pick-up tool call; 0, or 1 with the reason in the output.
+fn hand(f: impl FnOnce(&mut traffic_sim::Simulation) -> Result<(), String>) -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 2 };
+        match f(&mut run.city.sim) {
+            Ok(()) => 0,
+            Err(e) => {
+                s.out = serde_json::to_vec(&e).unwrap();
+                1
+            }
+        }
+    })
+}
+
+/// Lift road user `id` (a snapshot id; exact in an f64 below 2^53).
+#[no_mangle]
+pub extern "C" fn tl_pick_up(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return 1;
+    }
+    hand(|sim| sim.pick_up(id as u64))
+}
+
+/// Put held road user `id` down near (x, y).
+#[no_mangle]
+pub extern "C" fn tl_put_down(id: f64, x: f64, y: f64) -> u32 {
+    if !((0.0..9.0e15).contains(&id) && x.is_finite() && y.is_finite()) {
+        return 1;
+    }
+    hand(|sim| sim.put_down(id as u64, Vec2::new(x, y)))
+}
+
+/// Put held road user `id` back where it was picked up.
+#[no_mangle]
+pub extern "C" fn tl_put_back(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return 1;
+    }
+    hand(|sim| sim.put_back(id as u64))
 }
 
 /// Run `seconds` more; returns the new time, or -1 without a run.

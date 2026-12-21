@@ -57,6 +57,12 @@
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
           x.tl_time_of_day(m.on, m.clock, m.rate);
+        } else if (m.cmd === "pick") {
+          const r = x.tl_pick_up(m.id);
+          postMessage({ type: "pick", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "drop") {
+          const r = m.back ? x.tl_put_back(m.id) : x.tl_put_down(m.id, m.x, m.y);
+          postMessage({ type: "drop", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
         } else if (m.cmd === "view") {
           x.tl_view(m.x0, m.y0, m.x1, m.y1);
         } else if (m.cmd === "fast") {
@@ -149,6 +155,8 @@
       lastT = f.t;
       sample(lastStats);
       showStats();
+    } else if (m.type === "pick" || m.type === "drop") {
+      onHand(m);
     } else if (m.type === "incident") {
       $("incHint").textContent = m.n ? (m.n > 1 ? `Street closed: ${m.n} lanes blocked. Drivers choose other routes.` : "One lane blocked.")
         : `Not placed: ${m.error}.`;
@@ -175,6 +183,7 @@
     }
     lastTs = ts;
     drawIncidents();
+    drawHand(ts);
     sendView(ts);
     // Keep frames a little ahead of the shown time. Above 4x, frames are
     // further apart (the viewer interpolates between them).
@@ -189,6 +198,128 @@
     $("goLive").disabled = live;
     $("liveState").textContent = !playing ? "paused" : behind ? "the simulation is at its speed limit" : live ? "live" : "replay";
     $("liveState").className = behind && playing ? "bad" : "muted";
+  }
+
+  // ------------------------------------------------------------ pick-up tool
+  // "Pick up": tap a car, bicycle or person to lift it out of the traffic;
+  // it wriggles in the hand. Tap a street (or a sidewalk for a person) to
+  // put it down: it goes on to where it was going. Drag still moves the
+  // map. Esc, or the button, puts a held road user back where it was.
+  let handMode = false, held = null, pending = false, handPos = null, downAt = null;
+  const LIFTABLE = new Set(["car", "truck", "bike", "e_scooter", "pedestrian"]);
+  function handHint(t) { $("incHint").textContent = t; }
+  function setHandMode(on) {
+    if (!on && held && !pending) { pending = true; worker.postMessage({ cmd: "drop", id: held.id, back: true }); }
+    handMode = on;
+    $("pickBtn").setAttribute("aria-pressed", String(on));
+    $("stage").classList.toggle("hand", on);
+    if (on && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
+    handHint(on ? "Tap a car, bicycle or person to pick it up." : "");
+  }
+  $("pickBtn").onclick = () => setHandMode(!handMode);
+  window.addEventListener("keydown", (e) => { if (e.key === "Escape" && handMode) setHandMode(false); });
+  // The road user under a world point in the frame on the screen.
+  function agentAt(wx, wy) {
+    const rec = TV.recording, cam = TV.debugCam();
+    if (!rec || !rec.frames.length) return null;
+    let f = rec.frames[0];
+    for (const g of rec.frames) { if (g.t <= TV.time + 1e-6) f = g; else break; }
+    const tol = Math.max(1.0, 14 / cam.scale);
+    let best = null, bestD = Infinity;
+    for (const a of f.agents || []) {
+      const c = Math.cos(a.heading), sn = Math.sin(a.heading), dx = wx - a.x, dy = wy - a.y;
+      const lx = Math.abs(dx * c + dy * sn) - (a.length || 1) / 2, ly = Math.abs(-dx * sn + dy * c) - (a.width || 1) / 2;
+      const d = Math.hypot(Math.max(lx, 0), Math.max(ly, 0));
+      if (d <= tol && d < bestD) { best = a; bestD = d; }
+    }
+    return best;
+  }
+  function onHand(m) {
+    pending = false;
+    if (m.type === "pick") {
+      if (m.ok) {
+        held = Object.assign({}, held, { id: m.id, since: performance.now() });
+        // Frames made before the pick still show it on the road: take it out.
+        const rec = TV.recording;
+        if (rec) for (const f of rec.frames) if (f.t >= TV.time - 1 && f.agents) f.agents = f.agents.filter((a) => a.id !== m.id);         handHint(held.kind === "pedestrian" ? "Picked up! Tap a sidewalk to put them down (Esc puts them back)." : "Picked up! Tap a street to put it down (Esc puts it back).");
+      }
+      else { held = null; handHint(`Not picked up: ${m.error}.`); }
+    } else if (m.ok) {
+      held = null;
+      handHint(handMode ? "Put down. It goes on to where it was going. Tap another road user to pick it up." : "");
+    } else {
+      handHint(`Not put down here: ${m.error}.`);
+    }
+  }
+  // Taps in hand mode (a drag still moves the map).
+  $("stage").addEventListener("pointerdown", (e) => { if (handMode) downAt = { x: e.clientX, y: e.clientY }; }, true);
+  $("stage").addEventListener("pointermove", (e) => { if (handMode) handPos = { x: e.clientX, y: e.clientY }; }, true);
+  $("stage").addEventListener("pointerup", (e) => {
+    if (!handMode || !started || e.target.closest("#zoom") || !downAt) return;
+    const tap = Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) < 8;
+    downAt = null;
+    if (!tap) return;
+    // A tap here is ours: end the viewer's drag without its tap (follow).
+    e.stopPropagation();
+    $("view").dispatchEvent(new PointerEvent("pointercancel", { pointerId: e.pointerId, bubbles: true }));
+    handPos = { x: e.clientX, y: e.clientY };
+    if (pending) return;
+    const [x, y] = worldAt(e);
+    if (held) {
+      pending = true;
+      worker.postMessage({ cmd: "drop", id: held.id, x, y });
+      return;
+    }
+    const a = agentAt(x, y);
+    if (!a) { handHint("Nothing to pick up there. Tap a car, bicycle or person."); return; }
+    if (!LIFTABLE.has(a.kind)) { handHint("Buses, trams and trains keep to their timetable: they cannot be picked up."); return; }
+    held = { kind: a.kind, length: a.length || 4.5, width: a.width || 1.8 };
+    pending = true;
+    worker.postMessage({ cmd: "pick", id: a.id });
+  }, true);
+  // The held road user, drawn at the pointer: lifted (shadow below), and
+  // wriggling. A person kicks their legs and waves their arms.
+  function drawHand(ts) {
+    if (!held || !held.id || !handPos) return;
+    const r = $("view").getBoundingClientRect(), g = $("overlay").getContext("2d"), cam = TV.debugCam();
+    const sx = handPos.x - r.left, sy = handPos.y - r.top - 18;
+    const t = (ts - held.since) / 1000;
+    // Pixels per metre: a little larger than the map, and never too small
+    // to see (a person about 40 px tall, a car about 40 px long).
+    const px = Math.max(held.kind === "pedestrian" ? 16 : 9, Math.min(8, cam.scale) * 1.6);
+    g.save();
+    g.translate(sx, sy);
+    // Shadow on the ground.
+    g.fillStyle = "rgba(0,0,0,0.28)";
+    g.beginPath(); g.ellipse(6, 22, (held.kind === "pedestrian" ? 0.6 : held.length / 2) * px, 0.5 * px + 2, 0, 0, 7); g.fill();
+    const swing = Math.sin(t * 9) * 0.35 + Math.sin(t * 23) * 0.08;
+    g.rotate(swing);
+    if (held.kind === "pedestrian") {
+      const u = px * 0.55, kick = Math.sin(t * 14) * 0.9, wave = Math.sin(t * 11 + 1) * 1.1;
+      g.lineCap = "round"; g.strokeStyle = "#1d2433"; g.lineWidth = Math.max(2, u * 0.45);
+      // Legs (kicking) and arms (waving).
+      for (const [ax, ay, ang, l] of [[-0.35, 1.2, 0.3 + kick, 1.5], [0.35, 1.2, -0.3 - kick, 1.5], [-0.6, -0.2, -0.9 - wave, 1.3], [0.6, -0.2, 0.9 + wave, 1.3]]) {
+        g.beginPath(); g.moveTo(ax * u, ay * u); g.lineTo((ax + Math.sin(ang) * l) * u, (ay + Math.cos(ang) * l) * u); g.stroke();
+      }
+      g.fillStyle = "#e85d3f"; g.beginPath(); g.roundRect(-0.75 * u, -0.6 * u, 1.5 * u, 2.0 * u, 0.5 * u); g.fill();
+      g.fillStyle = "#f2c9a0"; g.beginPath(); g.arc(0, -1.15 * u, 0.6 * u, 0, 7); g.fill();
+      // Surprised face.
+      g.fillStyle = "#1d2433"; g.beginPath(); g.arc(-0.2 * u, -1.25 * u, 0.09 * u + 0.6, 0, 7); g.arc(0.2 * u, -1.25 * u, 0.09 * u + 0.6, 0, 7); g.fill();
+      g.beginPath(); g.arc(0, -0.95 * u, 0.13 * u + 0.6, 0, 7); g.fill();
+    } else {
+      // A vehicle seen from above, nose up, with spinning wheels.
+      const L = held.length * px, W = held.width * px, spin = Math.sin(t * 30) * 0.15 * px;
+      g.fillStyle = "#222";
+      for (const [wx, wy] of [[-W / 2, -L * 0.3], [W / 2, -L * 0.3], [-W / 2, L * 0.3], [W / 2, L * 0.3]]) {
+        g.fillRect(wx - 0.15 * px, wy - 0.35 * px + spin, 0.3 * px, 0.7 * px);
+      }
+      g.fillStyle = held.kind === "truck" ? "#d9a13b" : held.kind === "car" ? "#3d7be0" : "#4caf50";
+      g.beginPath(); g.roundRect(-W / 2, -L / 2, W, L, Math.min(W, L) * 0.25); g.fill();
+      g.fillStyle = "rgba(200,230,255,0.85)";
+      if (held.kind === "car" || held.kind === "truck") { g.fillRect(-W * 0.38, -L * 0.3, W * 0.76, L * 0.16); g.fillRect(-W * 0.38, L * 0.18, W * 0.76, L * 0.1); }
+      g.strokeStyle = "#111"; g.lineWidth = 1; g.beginPath(); g.roundRect(-W / 2, -L / 2, W, L, Math.min(W, L) * 0.25); g.stroke();
+    }
+    g.restore();
   }
 
   // ------------------------------------------------------------ fast model
@@ -338,6 +469,7 @@
   let incMode = null;
   const stage = $("stage"), overlay = $("overlay");
   function setIncMode(m) {
+    if (handMode) setHandMode(false);
     incMode = incMode === m ? null : m;
     $("incLane").setAttribute("aria-pressed", String(incMode === "lane"));
     $("incStreet").setAttribute("aria-pressed", String(incMode === "street"));
@@ -350,7 +482,7 @@
   }
   for (const type of ["pointerdown", "pointermove", "pointerup", "click", "wheel"]) {
     stage.addEventListener(type, (e) => {
-      if (!incMode || e.target.closest("#zoom") || type === "wheel" || type === "pointermove") return;
+      if (!incMode || handMode || e.target.closest("#zoom") || type === "wheel" || type === "pointermove") return;
       e.stopPropagation();
       e.preventDefault();
       if (type === "pointerup" && started) {

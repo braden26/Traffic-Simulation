@@ -29,6 +29,7 @@
   #incBox button[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
   #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   #stage.placing canvas#view { cursor: crosshair; }
+  #stage.hand canvas#view { cursor: grab; }
   #incHint { color: #ffb000; }
   #todBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
   #todBox select { min-height: 40px; }
@@ -90,6 +91,7 @@
       <button id="incStreet" aria-pressed="false" title="Then tap a street: every lane of that direction is blocked">Close a street</button>
       <button id="incClear" title="Remove all incidents">Clear</button>
       <span id="incCount" class="muted"></span></span>
+    <button id="pickBtn" aria-pressed="false" title="Tap a car, bicycle or person to pick it up, then tap where to put it down">✋ Pick up</button>
     <span id="todBox">Time of day
       <select id="tod" aria-label="Time of day">
         <option value="off" selected>off: constant demand</option>

@@ -131,6 +131,15 @@ trips +3 %, mean trip time -12 %; no footprint overlap while the view
 moves; determinism) and `live_check` (view moves every minute). Midtown
 with a 500 m x 400 m view: 2.2x faster.
 
+Pick-up tool (`src/sim/pickup.rs`): `pick_up(id)` lifts a road user (snapshot
+id; not buses, trams, trains or broken-down cars) out of the simulation into
+the hand (`held`); it still counts in `active_vehicles` / `active_peds`.
+`put_down(id, at)` puts a vehicle on the nearest lane it may use (within
+4 m; at rest, with the spawn gap checks) or a person on the nearest sidewalk
+(within 12 m), with a new route to its own destination; `put_back(id)` tries
+the place where it was picked up and places around it. Checks:
+`tests/pickup.rs`.
+
 ## 4. Lane changes
 
 MOBIL (Kesting, Treiber, Helbing 2007) with a_thr 0.1, b_safe 3 (aggressive 4),

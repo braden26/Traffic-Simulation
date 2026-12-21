@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 mod meso;
+mod pickup;
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
+pub use pickup::{Held, HeldBody, PED_ID_BASE};
 
 /// One entry of the per-lane occupancy index.
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +173,8 @@ pub struct Simulation {
     reach: Vec<Vec<(LinkId, ModeMask)>>,
     /// Mesoscopic level of detail (`set_meso_links`, `set_meso_view`).
     pub(crate) meso: meso::Meso,
+    /// Road users in the player's hand (`pick_up`, `put_down`).
+    held: Vec<Held>,
 }
 
 /// A transit vehicle prepares its lane for the next stop when the stop is
@@ -221,6 +225,7 @@ impl Simulation {
             .collect();
         Simulation {
             meso: meso::Meso::new(nlinks),
+            held: Vec::new(),
             reach,
             params,
             signals,
@@ -418,13 +423,17 @@ impl Simulation {
         }
     }
 
-    /// Vehicles on the road: in the micro model and in meso queues.
+    /// Vehicles on their trip: in the micro model, in meso queues and in
+    /// the player's hand.
     pub fn active_vehicles(&self) -> usize {
-        self.vehicles.iter().filter(|v| v.alive).count() + self.meso.count()
+        let held = self.held.iter().filter(|h| matches!(h.body, HeldBody::Vehicle(_))).count();
+        self.vehicles.iter().filter(|v| v.alive).count() + self.meso.count() + held
     }
 
+    /// Pedestrians on their trip (walking or in the player's hand).
     pub fn active_peds(&self) -> usize {
-        self.peds.iter().filter(|p| p.alive).count()
+        let held = self.held.iter().filter(|h| matches!(h.body, HeldBody::Pedestrian(_))).count();
+        self.peds.iter().filter(|p| p.alive).count() + held
     }
 
     /// Hash of the full dynamic state (for determinism tests).
@@ -444,6 +453,7 @@ impl Simulation {
             words.extend([t.pos.to_bits(), t.v.to_bits()]);
         }
         self.meso_hash_words(&mut words);
+        words.extend(self.held.iter().map(|h| h.id));
         hash_words(&words)
     }
 
