@@ -474,10 +474,16 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
         if sim.net.lanes[v.lane].is_connector() {
             flags |= FLAG_IN_JUNCTION;
         }
-        if sim.net.lanes[v.lane].link.is_some_and(|l| sim.net.links[l].structure == Structure::Tunnel) {
+        let z = sim.net.has_levels.then(|| vehicle_z(sim, v));
+        // Underground: below the street level by a full level. A tunnel link
+        // without an elevation profile counts as underground all along. (A
+        // vehicle on a tunnel approach still at street level is not: viewers
+        // check overlaps only between agents with the same flag.)
+        let lane = &sim.net.lanes[v.lane];
+        let flat_tunnel = lane.z.is_empty() && lane.link.is_some_and(|l| sim.net.links[l].structure == Structure::Tunnel);
+        if flat_tunnel || z.is_some_and(|z| z <= -crate::network::LEVEL_SEPARATION) {
             flags |= FLAG_UNDERGROUND;
         }
-        let z = sim.net.has_levels.then(|| vehicle_z(sim, v));
         let (mut load, mut cap) = (None, None);
         if let Some(t) = &v.transit {
             load = Some(t.load);

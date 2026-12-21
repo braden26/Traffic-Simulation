@@ -124,6 +124,10 @@ pub enum Structure {
 /// do not interact (the same value as `traffic_view_api::LEVEL_SEPARATION`).
 pub const LEVEL_SEPARATION: f64 = 2.5;
 
+/// Search window (m of arc length) for the projection of shape points and
+/// lane points onto a link's reference line (see `Polyline::project_near`).
+const KNOT_WINDOW: f64 = 30.0;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaneSpec {
     pub width: f64,
@@ -886,8 +890,15 @@ impl Network {
             let (r0, r1) = (end_trim(spec.from, li), end_trim(spec.to, li));
             let mut knots = vec![(0.0, z0), (r0, z0)];
             if own.len() == spec.shape.len() {
-                for (p, &z) in spec.shape.iter().zip(&own) {
-                    let s = reference.project(*p).0;
+                // Arc length of each shape point along the given points: the
+                // projection only searches near it, so that a line that passes
+                // the same place twice (a helix) keeps all its knots.
+                let mut along = net.nodes[spec.from].pos.distance(spec.shape.first().copied().unwrap_or(net.nodes[spec.to].pos));
+                for (i, (p, &z)) in spec.shape.iter().zip(&own).enumerate() {
+                    if i > 0 {
+                        along += spec.shape[i - 1].distance(*p);
+                    }
+                    let s = reference.project_near(*p, along, KNOT_WINDOW).0;
                     if s > r0 + 1e-6 && s < len - r1 - 1e-6 && knots.last().is_some_and(|k| s > k.0 + 1e-6) {
                         knots.push((s, z));
                     }
@@ -921,9 +932,13 @@ impl Network {
                     Vec::new()
                 } else {
                     // Elevation of the reference line beside each point;
-                    // the ends are in the level junction areas.
+                    // the ends are in the level junction areas. The point's
+                    // arc length on the reference is known roughly (the lane
+                    // runs parallel), so the projection searches only near it.
                     let lk = &net.links[li];
                     let n = geom.points().len();
+                    let cum = geom.cumulative();
+                    let ref_per_lane = reference.length() / len.max(1e-9);
                     geom.points()
                         .iter()
                         .enumerate()
@@ -933,7 +948,7 @@ impl Network {
                             } else if k == n - 1 {
                                 net.nodes[spec.to].z
                             } else {
-                                lk.z_at(reference.project(*p).0)
+                                lk.z_at(reference.project_near(*p, (r_from + cum[k]) * ref_per_lane, KNOT_WINDOW).0)
                             }
                         })
                         .collect()
@@ -1062,7 +1077,10 @@ impl Network {
             net.compute_conflicts(n, &design);
         }
         net.assign_gaps(params);
+        // A tunnel or bridge without elevations still counts: its
+        // structure changes driver behaviour (tunnel time gap).
         net.has_levels = net.nodes.iter().any(|n| n.z != 0.0)
+            || net.links.iter().any(|l| l.structure != Structure::AtGrade)
             || net.lanes.iter().any(|l| !l.z.is_empty())
             || net.walk_edges.iter().any(|e| !e.z.is_empty());
         Ok(net)
