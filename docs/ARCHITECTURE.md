@@ -234,7 +234,8 @@ records the demonstration city (`scenarios::demo_city`, 4 x 3 blocks:
 signalised arterial with a bus line, all-way stops with zebras, a tram
 street, a T junction with a stop sign, a street at 30 degrees, a Y junction,
 a single-lane roundabout, a freeway with a deceleration lane, off-ramp,
-on-ramp and acceleration lane (eastbound only: the viewer has no bridges),
+on-ramp and acceleration lane each way (the ramps meet a street that crosses
+the freeway on a bridge; the freeway dips 3.5 m into a cut under it),
 a subway loop, cars, bicycles, e-scooters, pedestrians).
 `examples/manhattan.rs` records the Midtown scenario
 (`manhattan::midtown_scaled`, arguments: seconds, warm-up, frame interval,

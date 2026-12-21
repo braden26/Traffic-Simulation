@@ -5,7 +5,7 @@ use traffic_sim::network::{LaneSpec, LinkSpec, NetworkBuilder, NodeControl, Stru
 use traffic_sim::snapshot::{frame_snapshot, network_snapshot, AgentKind};
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
-use traffic_sim::{Params, Simulation};
+use traffic_sim::{scenarios, Params, Simulation};
 use traffic_view_api::find_overlaps;
 
 /// Deck height of the test bridge (m).
@@ -265,4 +265,26 @@ fn rail_line_elevation() {
         assert_eq!(t.flags & traffic_sim::snapshot::FLAG_UNDERGROUND, 0);
     }
     assert_eq!(network_snapshot(&city.sim).rail_elevations[0], vec![8.0; n]);
+}
+
+/// The demo city: the ramp street crosses the freeway on a bridge, the
+/// freeway dips into a cut under it, and traffic uses both levels.
+#[test]
+fn demo_city_overpass_carries_ramp_traffic_over_the_freeway() {
+    let mut c = scenarios::demo_city_scaled(Params::default(), 2026, 400.0, 1.0);
+    let net = &c.sim.net;
+    assert!(net.has_levels);
+    assert!(net.plan_crossings().is_empty(), "{:?}", net.plan_crossings());
+    assert_eq!(net.links.iter().filter(|l| l.structure == Structure::Bridge).count(), 2);
+    let (mut high, mut low) = (0.0f64, 0.0f64);
+    while c.sim.time < 400.0 {
+        c.step();
+        for v in c.sim.vehicles.iter().filter(|v| v.alive) {
+            let z = traffic_sim::snapshot::vehicle_z(&c.sim, v);
+            high = high.max(z);
+            low = low.min(z);
+        }
+    }
+    assert!(high > 1.4, "no vehicle on the overpass (highest {high:.2} m)");
+    assert!(low < -3.4, "no vehicle in the freeway cut (lowest {low:.2} m)");
 }

@@ -2,7 +2,7 @@
 //! as examples of the building API.
 
 use crate::geom::Vec2;
-use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId, Sign};
+use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId, Sign, Structure};
 use crate::params::Params;
 use crate::signals::{auto_plan, ControlMode};
 use crate::sim::Simulation;
@@ -233,8 +233,9 @@ pub fn demo_city(params: Params, seed: u64, until: f64) -> DemoCity {
 /// (row 0), a tram street (column 1), all-way stops, a T junction with a stop
 /// sign, a street that meets the grid at 30 degrees, a Y junction, a
 /// single-lane roundabout, and a freeway in the north with an off-ramp
-/// (deceleration lane) and an on-ramp (acceleration lane) on the eastbound
-/// side. The viewer has no bridges yet, so the westbound side has no ramps.
+/// (deceleration lane) and an on-ramp (acceleration lane) each way. The
+/// ramps meet a street that crosses the freeway on a bridge (the freeway
+/// dips into a cut under it).
 pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
     use crate::rail::{RailLine, Signalling, Station};
     use crate::transit::{Fare, Line};
@@ -374,7 +375,7 @@ pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64
     let eb1 = link(&mut b, f0, u, fw2.clone(), vec![]);
     let eb2 = link(&mut b, u, d, fw3.clone(), vec![]);
     let eb3 = link(&mut b, d, m, fw2.clone(), vec![]);
-    let eb4 = link(&mut b, m, a, fw3, vec![]);
+    let eb4 = link(&mut b, m, a, fw3.clone(), vec![]);
     let eb5 = link(&mut b, a, f1, fw2.clone(), vec![]);
     let off = link(&mut b, d, rs, ramp.clone(), vec![pr(xd + 70.0, y3 - 3.5), pr(275.0, 461.0), pr(298.0, 448.0), pr(311.0, 434.0)]);
     let on = link(&mut b, rs, m, ramp, vec![pr(331.0, 434.0), pr(344.0, 448.0), pr(367.0, 461.0), pr(xm - 70.0, y3 - 3.5)]);
@@ -397,13 +398,71 @@ pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64
     // Street from the ramp junction to the grid (it has priority there).
     let (to_rs, from_rs) = b.add_road(nodes[2][2], rs, street.clone(), 1, 2.5);
     let _ = (to_rs, from_rs);
-    // Westbound: two lanes, 4 m median, no ramps.
+    // Westbound: the mirror image (4 m median), with its ramps on the north
+    // side: a deceleration lane and off-ramp at x 470, an on-ramp and
+    // acceleration lane at x 180. Its three-lane parts are centred 1.75 m
+    // north of the two-lane centre line (the kerb side).
     let ywb = y3 + 1.75 + 11.0;
-    let g0 = b.add_node(pr(1000.0, ywb), NodeControl::Priority);
-    let gm = b.add_node(pr(350.0, ywb), NodeControl::Priority);
-    let g1 = b.add_node(pr(-300.0, ywb), NodeControl::Priority);
-    let wb1 = link(&mut b, g0, gm, fw2.clone(), vec![]);
-    let wb2 = link(&mut b, gm, g1, fw2, vec![]);
+    let yw3 = ywb + 1.75;
+    let g0 = b.add_node(pr(1000.0, yw3), NodeControl::Priority);
+    let wa = b.add_node(pr(xa, yw3), NodeControl::Priority);
+    let wd = b.add_node(pr(xm, yw3), NodeControl::Priority);
+    let wm = b.add_node(pr(xd, yw3), NodeControl::Priority);
+    let wu = b.add_node(pr(xu, yw3), NodeControl::Priority);
+    let g1 = b.add_node(pr(-300.0, yw3), NodeControl::Priority);
+    let rn = b.add_node(pr(320.0, yw3 + 50.0), NodeControl::Priority);
+    let wb1 = link(&mut b, g0, wa, fw2.clone(), vec![]);
+    let wb2 = link(&mut b, wa, wd, fw3.clone(), vec![]);
+    let wb3 = link(&mut b, wd, wm, fw2.clone(), vec![]);
+    let wb4 = link(&mut b, wm, wu, fw3, vec![]);
+    let wb5 = link(&mut b, wu, g1, fw2, vec![]);
+    let ramp_w = vec![LaneSpec::motor().with_width(3.5).with_speed(50.0 / 3.6)];
+    let w_off = link(
+        &mut b,
+        wd,
+        rn,
+        ramp_w.clone(),
+        vec![pr(xm - 70.0, yw3 + 3.5), pr(365.0, yw3 + 9.0), pr(342.0, yw3 + 22.0), pr(329.0, yw3 + 36.0)],
+    );
+    let w_on =
+        link(&mut b, rn, wm, ramp_w, vec![pr(311.0, yw3 + 36.0), pr(296.0, yw3 + 22.0), pr(273.0, yw3 + 9.0), pr(xd + 70.0, yw3 + 3.5)]);
+    for l in [wb1, wb3, wb5] {
+        b.set_end_offsets(l, 1.75, 1.75);
+    }
+    b.set_end_offsets(w_off, -3.5, 0.0);
+    b.set_end_offsets(w_on, 0.0, -3.5);
+    b.link_spec_mut(w_off).sign = Sign::Stop;
+    b.connect(wb1, 0, wb2, 1);
+    b.connect(wb1, 1, wb2, 2);
+    b.connect(wb2, 0, w_off, 0);
+    b.connect(wb2, 1, wb3, 0);
+    b.connect(wb2, 2, wb3, 1);
+    b.connect(wb3, 0, wb4, 1);
+    b.connect(wb3, 1, wb4, 2);
+    b.connect(w_on, 0, wb4, 0);
+    b.connect(wb4, 1, wb5, 0);
+    b.connect(wb4, 2, wb5, 1);
+    // Overpass: a street on a bridge joins the two ramp junctions over the
+    // freeway, which dips into a cut under it. 5.0 m from road to road
+    // (4.3 m clear plus the deck) [D]; grades up to 3.8 % on the freeway
+    // and 5.7 % on the overpass.
+    const FREEWAY_CUT: f64 = -3.5;
+    const OVERPASS_DECK: f64 = 1.5;
+    for (l, y) in [(eb3, y3 + 1.75), (wb3, ywb)] {
+        let (x0, x1) = if l == eb3 { (280.0, 360.0) } else { (360.0, 280.0) };
+        let spec = b.link_spec_mut(l);
+        spec.shape = vec![pr(x0, y), pr(x1, y)];
+        spec.z = vec![FREEWAY_CUT; 2];
+    }
+    // No sidewalks: the ramp terminal north of the freeway has none to
+    // join (the walk network stays as it was).
+    let (over_n, over_s) = b.add_road(rs, rn, street.clone(), 1, 0.0);
+    for (l, pts) in [(over_n, [pr(320.0, 455.0), pr(320.0, 498.0)]), (over_s, [pr(320.0, 498.0), pr(320.0, 455.0)])] {
+        let spec = b.link_spec_mut(l);
+        spec.shape = pts.to_vec();
+        spec.z = vec![OVERPASS_DECK; 2];
+        spec.structure = Structure::Bridge;
+    }
 
     for (i, col) in nodes.iter().enumerate() {
         for (j, &n) in col.iter().enumerate() {
@@ -555,17 +614,19 @@ pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64
     // Freeway demand: through traffic both ways, and eastbound traffic that
     // leaves for the city or joins from it.
     sim.add_flow(VehicleClass::Car, eb1, eb5, k * 900.0, 0.0, until);
-    sim.add_flow(VehicleClass::Car, wb1, wb2, k * 900.0, 0.0, until);
+    sim.add_flow(VehicleClass::Car, wb1, wb5, k * 900.0, 0.0, until);
     for q in 0..3 {
         sim.add_flow(VehicleClass::Car, eb1, exits[(q * 3) % n], k * 50.0, 0.0, until);
         sim.add_flow(VehicleClass::Car, entries[(q * 3 + 1) % n], eb5, k * 50.0, 0.0, until);
+        sim.add_flow(VehicleClass::Car, wb1, exits[(q * 3 + 2) % n], k * 50.0, 0.0, until);
+        sim.add_flow(VehicleClass::Car, entries[(q * 3) % n], wb5, k * 50.0, 0.0, until);
     }
     let w = walk_nodes.len();
     for i in 0..w {
         sim.add_ped_flow(walk_nodes[i], walk_nodes[(i + w / 2) % w], k * 30.0, 0.0, until);
     }
     entries.extend([eb1, wb1]);
-    exits.extend([eb5, wb2]);
+    exits.extend([eb5, wb5]);
     DemoCity { sim, entries, exits, walk_nodes, schedule }
 }
 
