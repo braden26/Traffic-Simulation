@@ -102,6 +102,23 @@ check("an agent id that is not a number is refused", () => {
   assert.throws(() => TV.livePush(bad), /not a number/);
 });
 
+check("a bad first frame leaves the current run as it was", () => {
+  const before = TV.recording;
+  const bad = frame(0);
+  bad.agents[0].x = "1";
+  assert.throws(() => TV.liveStart(network, bad, "bad"), /not a number/);
+  assert.strictEqual(TV.recording, before);
+  TV.seek(TV.time); // draws without failing
+});
+
+check("Play at the newest live frame stays there", () => {
+  const f = TV.recording.frames;
+  TV.seek(f[f.length - 1].t);
+  $("playBtn").onclick();
+  assert.strictEqual(TV.time, f[f.length - 1].t);
+  $("playBtn").onclick();
+});
+
 check("load() of a recording still works after live mode", () => {
   const text = JSON.stringify(network) + "\n" + JSON.stringify(frame(0)) + "\n" + JSON.stringify(frame(1)) + "\n";
   TV.load(text, "rec");

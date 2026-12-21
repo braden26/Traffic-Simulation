@@ -157,8 +157,11 @@
     if (!network || typeof network !== "object") throw new Error("live: no network");
     prepareNetwork(network);
     const keep = Math.max(2, ((opts && opts.keep) | 0) || 600);
-    rec = { network, frames: [], maxSpeed: 1, overlapCache: new WeakMap(), live: { keep, state: new Map(), name: name || "live" } };
-    livePush(firstFrame);
+    // Build the new run apart and switch to it only when its first frame is
+    // good, so that a bad frame leaves the current view as it was.
+    const next = { network, frames: [], maxSpeed: 1, overlapCache: new WeakMap(), live: { keep, state: new Map(), name: name || "live" } };
+    pushInto(next, firstFrame);
+    rec = next;
     resetView();
     $("recInfo").innerHTML = `${escapeHtml(rec.live.name)} (live)<br>${network.lanes.length} lanes, ${network.junctions.length} junctions, ` +
       `${network.stops.length} stops, ${network.signals.length} signals`;
@@ -169,19 +172,26 @@
 
   function livePush(frame) {
     if (!rec || !rec.live) throw new Error("live: call liveStart first");
-    const f = rec.frames;
+    const before = rec.maxSpeed;
+    const drop = pushInto(rec, frame);
+    if (drop > 0 && pin) { pin.idx -= drop; if (pin.idx < 0) pin = null; }
+    $("scrub").max = rec.frames.length - 1;
+    if (!playing) $("scrub").value = frameIndexAt(cur);
+    if (rec.maxSpeed > before && $("colourMode").value === "speed") buildLegend();
+  }
+
+  // Check and add one frame to a live run; returns how many old frames were
+  // dropped. Throws (and changes nothing) on a bad frame.
+  function pushInto(r, frame) {
+    const f = r.frames;
     if (!frame || typeof frame.t !== "number" || !Number.isFinite(frame.t)) throw new Error("live: frame time is not a number");
     if (f.length && !(frame.t >= f[f.length - 1].t)) throw new Error(`live: frame time ${frame.t} goes backwards`);
     checkAgents(frame, `t ${frame.t}`);
-    rec.maxSpeed = Math.max(rec.maxSpeed, prepareFrame(frame, rec.live.state));
+    r.maxSpeed = Math.max(r.maxSpeed, prepareFrame(frame, r.live.state));
     f.push(frame);
-    const drop = f.length - rec.live.keep;
-    if (drop > 0) {
-      f.splice(0, drop);
-      if (pin) { pin.idx -= drop; if (pin.idx < 0) pin = null; }
-    }
-    $("scrub").max = f.length - 1;
-    if (!playing) $("scrub").value = frameIndexAt(cur);
+    const drop = Math.max(0, f.length - r.live.keep);
+    if (drop > 0) f.splice(0, drop);
+    return drop;
   }
 
   // Agent fields that go into page text or geometry must be numbers.
@@ -834,7 +844,8 @@
   $("file").onchange = (e) => { if (e.target.files[0]) readFile(e.target.files[0]); e.target.value = ""; };
   $("playBtn").onclick = () => {
     if (!rec) return;
-    if (!playing && cur >= rec.frames[rec.frames.length - 1].t) cur = rec.frames[0].t;
+    // A recording plays again from the start; a live run stays at its newest frame.
+    if (!playing && !rec.live && cur >= rec.frames[rec.frames.length - 1].t) cur = rec.frames[0].t;
     playing = !playing; syncPlay();
   };
   $("stepBack").onclick = () => step(-1);
