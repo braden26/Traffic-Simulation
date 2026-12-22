@@ -52,9 +52,14 @@ impl Window {
 /// may still go on amber (a "sneaker", HCM).
 const SNEAKER_WAIT: f64 = 5.0;
 
+/// Distance (m) to the junction from which a standing vehicle waits for it
+/// (more where the stop line is further back).
+const WAIT_RANGE: f64 = 8.0;
+
 /// Waiting time (s) at a signal after which a driver gets the last free
 /// place in the lane after the junction: about two cycles [D].
 const STARVED_WAIT: f64 = 180.0;
+
 /// Wait at the line (s) after which a vehicle that yields at a merge gets
 /// the next turn from the priority stream (zipper courtesy).
 const MERGE_COURTESY_WAIT: f64 = 12.0;
@@ -161,7 +166,10 @@ impl Simulation {
                 continue;
             }
             let near_line = match v.plan_next {
-                Some(c) if self.net.lanes[c].is_connector() && v.committed.is_none() => self.net.lanes[v.lane].length - v.s < 8.0,
+                Some(c) if self.net.lanes[c].is_connector() && v.committed.is_none() => {
+                    let l = &self.net.lanes[v.lane];
+                    l.length - v.s < WAIT_RANGE.max(l.stop_back + 2.0)
+                }
                 _ => false,
             };
             let stopped = v.v < jp.stop_speed;
@@ -187,9 +195,10 @@ impl Simulation {
                     continue;
                 }
             }
-            // A vehicle that cannot go cannot use the token (it would hold
-            // it while the vehicles that could move wait for it).
-            if best[node].is_none_or(|(w, _)| v.wait_time > w) && !self.cannot_go(id, c) {
+            // A vehicle that cannot go, or that is behind another one, cannot
+            // use the token (it would hold it while the vehicles that could
+            // move wait for it).
+            if best[node].is_none_or(|(w, _)| v.wait_time > w) && !self.behind_uncommitted(id) && !self.cannot_go(id, c) {
                 best[node] = Some((v.wait_time, id));
             }
         }
@@ -256,15 +265,7 @@ impl Simulation {
             // Only the front vehicle of a queue decides: a vehicle behind an
             // uncommitted leader cannot enter first, and a commit with a free
             // arrival estimate would block foes with a false window.
-            let behind_uncommitted = self.occ[v.lane].iter().any(|o| {
-                o.main
-                    && o.veh != id
-                    && o.pos > v.s
-                    && self.vehicles[o.veh].committed.is_none()
-                    && self.lat_overlap(v, v.lat, o)
-                    && !(o.pos - o.len < v.s && self.beside_not_ahead(v, v.lat, o))
-            });
-            if behind_uncommitted {
+            if self.behind_uncommitted(id) {
                 if v.committed.is_some() && d > 0.0 {
                     self.vehicles[id].committed = None;
                     self.release_reservation(id);
@@ -335,6 +336,19 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    /// Vehicle `id` is behind one in its lane that has not committed.
+    fn behind_uncommitted(&self, id: VehicleId) -> bool {
+        let v = &self.vehicles[id];
+        self.occ[v.lane].iter().any(|o| {
+            o.main
+                && o.veh != id
+                && o.pos > v.s
+                && self.vehicles[o.veh].committed.is_none()
+                && self.lat_overlap(v, v.lat, o)
+                && !(o.pos - o.len < v.s && self.beside_not_ahead(v, v.lat, o))
+        })
     }
 
     /// The vehicle is at a transit stop or a delivery, or has one ahead on its
@@ -538,7 +552,7 @@ impl Simulation {
     }
 
     /// Full permission test for vehicle `id` to enter connector `c`, `d` m ahead.
-    fn may_commit(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
+    pub(crate) fn may_commit(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
         let jp = self.params.junction.clone();
         let conn = self.net.lanes[c].clone();
         let node = conn.node.unwrap();

@@ -45,13 +45,44 @@ pub struct TravelTimes {
     /// the stop line (no room to go around it and come back into the lane):
     /// route() does not use them. Few at a time, so a list.
     pub blocked_turns: Vec<(LinkId, LinkId)>,
+    /// Per link: how much longer (s, smoothed) the vehicles that leave it to
+    /// each next link take for it than the mean vehicle (the queue of a turn
+    /// lane, a short green for a turn).
+    turn_extra: Vec<Vec<(LinkId, f64)>>,
 }
+
+/// Smoothing of the extra time of a turn, and the time (s) in which it fades
+/// when nobody makes the turn [D].
+const TURN_ALPHA: f64 = 0.1;
+const TURN_MEMORY: f64 = 900.0;
 
 impl TravelTimes {
     pub fn new(net: &Network) -> Self {
         let ff: Vec<f64> = net.links.iter().map(|l| l.length / l.speed_limit.max(1.0)).collect();
         let closed = vec![false; ff.len()];
-        Self { ema: ff.clone(), free_flow: ff, closed, blocked_turns: Vec::new() }
+        let turn_extra = vec![Vec::new(); ff.len()];
+        Self { ema: ff.clone(), free_flow: ff, closed, blocked_turns: Vec::new(), turn_extra }
+    }
+
+    /// Record the time `t` on `link` of a vehicle that leaves it to `next`.
+    pub fn observe_turn(&mut self, link: LinkId, next: LinkId, t: f64) {
+        let extra = t - self.ema[link];
+        let turns = &mut self.turn_extra[link];
+        match turns.iter_mut().find(|x| x.0 == next) {
+            Some(x) => x.1 += TURN_ALPHA * (extra - x.1),
+            None => turns.push((next, TURN_ALPHA * extra)),
+        }
+    }
+
+    /// Extra time (s) of the turn from `link` to `next`, 0 or more.
+    pub fn turn_delay(&self, link: LinkId, next: LinkId) -> f64 {
+        self.turn_extra[link].iter().find(|x| x.0 == next).map_or(0.0, |x| x.1.max(0.0))
+    }
+
+    /// `dt` seconds go by: old observations of turns fade.
+    pub fn fade(&mut self, dt: f64) {
+        let f = (-dt / TURN_MEMORY).exp();
+        self.turn_extra.iter_mut().flatten().for_each(|x| x.1 *= f);
     }
 
     /// Record an experienced traversal time.
@@ -106,7 +137,10 @@ pub fn route(
                 continue;
             }
             let turn = net.classify_turn(d_in, net.links[nxt].reference.start_dir());
-            let pen = if turn == Turn::Far { p.far_turn_penalty } else { 0.0 };
+            let mut pen = if turn == Turn::Far { p.far_turn_penalty } else { 0.0 };
+            if node != from {
+                pen += tt.turn_delay(node, nxt);
+            }
             let cost = tt.ema[nxt] * noise(seed, agent, nxt, p.cost_noise) + pen;
             let ng = gc + cost;
             if ng < g[nxt] {

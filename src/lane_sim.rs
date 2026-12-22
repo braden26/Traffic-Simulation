@@ -83,7 +83,7 @@ impl Simulation {
         let mut courtesy = Vec::new();
         for id in 0..self.vehicles.len() {
             let v = &self.vehicles[id];
-            if !v.alive || v.disabled || v.delivering() || !v.class.can_change_lane() || v.lc_from.is_some() || v.committed.is_some() {
+            if !v.alive || v.disabled || v.delivering() || !v.class.can_change_lane() || v.lc_from.is_some() {
                 continue;
             }
             if v.transit.as_ref().is_some_and(|t| t.dwell.is_some()) {
@@ -94,8 +94,26 @@ impl Simulation {
                 continue;
             }
             let remaining = l.length - v.s;
+            // With a place in the junction (on a short block a driver has it
+            // from the start): only a change for the route that ends before
+            // the line. `change_lane` asks for a place from the new lane.
+            let committed = v.committed.is_some();
+            if committed && remaining < v.v * v.driver.lc_duration + l.stop_back + 1.0 {
+                continue;
+            }
             let detour = self.detour(id);
             let (cur_cost, cur_dir) = detour.as_ref().map_or_else(|| self.lane_cost(id, v.lane), |d| (d[0].1, EITHER_SIDE));
+            // Distance to the point where a driver must have left `lane`.
+            let room = |lane: LaneId| {
+                let after = if detour.is_some() || v.transit.is_some() || v.delivery.is_some() {
+                    0.0
+                } else {
+                    v.lane_plan.run_after(v.route_idx, self.net.lanes[lane].index)
+                };
+                remaining + after
+            };
+            // A change that must come soon: others make room for it.
+            let urgent = cur_cost > 0 && room(v.lane) < mp.mandatory_horizon * cur_cost as f64;
             let a_self = self.accel[id];
             let old_follower = self.follower_in(v.lane, v.s, v, v.lat);
             let mut best: Option<(f64, LaneId)> = None;
@@ -110,14 +128,14 @@ impl Simulation {
                     None => self.lane_cost(id, n).0,
                 };
                 let mandatory = cur_cost > 0 && n_cost < cur_cost && (cur_dir == EITHER_SIDE || side as i32 == cur_dir);
-                if n_cost > cur_cost && remaining < mp.mandatory_horizon * (n_cost as f64 + 1.0) {
+                if n_cost > cur_cost && room(n) < mp.mandatory_horizon * (n_cost as f64 + 1.0) {
                     continue;
                 }
                 // A transit vehicle does not leave the lane of its next stop.
                 if n_cost > cur_cost && v.transit.is_some() {
                     continue;
                 }
-                if !mandatory && remaining < 20.0 {
+                if !mandatory && (committed || remaining < 20.0) {
                     continue;
                 }
                 let pos_n = self.net.map_pos(v.lane, v.s, n);
@@ -145,7 +163,7 @@ impl Simulation {
                     }
                 };
                 if blocked || claims.iter().any(claim_clash) {
-                    if mandatory {
+                    if mandatory && urgent {
                         courtesy.push((n, id));
                     }
                     continue;
@@ -161,7 +179,7 @@ impl Simulation {
                     let gap = pos_n - v.driver.length - o.pos;
                     let need = f.driver.idm_s0 + (o.v - v.v).powi(2) / (2.0 * mp.b_safe);
                     if gap < need {
-                        if mandatory {
+                        if mandatory && urgent {
                             courtesy.push((n, id));
                         }
                         continue;
@@ -232,7 +250,7 @@ impl Simulation {
                     rule,
                 };
                 if !mobil_safe(&input, &dec) {
-                    if mandatory {
+                    if mandatory && urgent {
                         courtesy.push((n, id));
                     }
                     continue;
@@ -253,26 +271,61 @@ impl Simulation {
                 changes.push((id, n, pos_n));
             }
         }
+        for (_, id) in std::mem::take(&mut self.courtesy) {
+            self.vehicles[id].merge_to = None;
+        }
+        courtesy.sort_unstable();
+        for &(n, id) in &courtesy {
+            self.vehicles[id].merge_to = Some(n);
+        }
         self.courtesy = courtesy;
-        let any = !changes.is_empty();
+        let mut any = false;
         for (id, n, pos_n) in changes {
-            let old = self.vehicles[id].lane;
-            let side = if self.net.lanes[old].inner == Some(n) { 1.0 } else { -1.0 };
-            let spacing = self.net.lane_spacing(old, n);
-            let v = &mut self.vehicles[id];
-            v.lc_from = Some(old);
-            v.lc_side = side;
-            v.lc_aborted = false;
-            v.lane = n;
-            v.s = pos_n;
-            v.lat -= side * spacing;
-            v.last_lc_time = self.time;
-            v.tail = [None, None];
-            self.stats.lane_changes += 1;
-            let pn = self.next_on_route(id, n, self.vehicles[id].route_idx);
-            self.vehicles[id].plan_next = pn;
+            any |= self.change_lane(id, n, pos_n);
         }
         any
+    }
+
+    /// Start the change of vehicle `id` to lane `n`, front at `pos_n` there.
+    /// A vehicle that has a place in the junction needs one from the new lane
+    /// too: without it, it stays (false).
+    fn change_lane(&mut self, id: VehicleId, n: LaneId, pos_n: f64) -> bool {
+        let old = self.vehicles[id].lane;
+        let side = if self.net.lanes[old].inner == Some(n) { 1.0 } else { -1.0 };
+        let spacing = self.net.lane_spacing(old, n);
+        let plan = self.next_on_route(id, n, self.vehicles[id].route_idx);
+        let v = &mut self.vehicles[id];
+        let before = (v.s, v.plan_next, v.committed, v.amber_go);
+        v.lane = n;
+        v.s = pos_n;
+        v.plan_next = plan;
+        if let Some(c) = v.committed.take() {
+            self.release_reservation(id);
+            let d = self.net.lanes[n].length - pos_n;
+            match plan.filter(|&p| self.may_commit(id, p, d)) {
+                Some(p) => {
+                    self.vehicles[id].committed = Some(p);
+                    self.reserve_exit(id, p);
+                }
+                None => {
+                    let v = &mut self.vehicles[id];
+                    v.lane = old;
+                    (v.s, v.plan_next, v.committed, v.amber_go) = before;
+                    self.reserve_exit(id, c);
+                    return false;
+                }
+            }
+        }
+        let time = self.time;
+        let v = &mut self.vehicles[id];
+        v.lc_from = Some(old);
+        v.lc_side = side;
+        v.lc_aborted = false;
+        v.lat -= side * spacing;
+        v.last_lc_time = time;
+        v.tail = [None, None];
+        self.stats.lane_changes += 1;
+        true
     }
 
     // ------------------------------------------------------------------
