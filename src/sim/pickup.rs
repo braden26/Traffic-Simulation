@@ -4,14 +4,21 @@
 //! down on a street (vehicles) or a sidewalk (pedestrians), it chooses a new
 //! route from there to its own destination and goes on from rest.
 //!
+//! The same rules place a new road user (`place_new`): it goes to one of the
+//! destinations of the demand. `check_put_down` and `check_new` tell where a
+//! road user would stand, or why not, and change nothing (for a mark at the
+//! pointer).
+//!
 //! Agent ids are the snapshot ids (`AgentSnapshot.id`): a vehicle's agent
 //! key, or `PED_ID_BASE` + a pedestrian's key.
-use super::Simulation;
+use super::{stream, Simulation};
 use crate::geom::Vec2;
-use crate::network::{LaneId, WalkNodeId, LEVEL_SEPARATION};
+use crate::network::{LaneId, LinkId, WalkEdgeId, WalkNodeId, LEVEL_SEPARATION};
 use crate::pedestrian::{Ped, PedState};
+use crate::rng::{hash_words, SplitMix64};
 use crate::routing::{route, walk_path};
-use crate::vehicle::Vehicle;
+use crate::vehicle::{Driver, Vehicle, VehicleClass};
+use serde::Serialize;
 
 /// Snapshot ids of pedestrians start here.
 pub const PED_ID_BASE: u64 = 1 << 40;
@@ -21,10 +28,32 @@ const DROP_LANE_REACH: f64 = 4.0;
 const DROP_WALK_REACH: f64 = 12.0;
 /// Least way left to the destination after a put-down (m).
 const MIN_TRIP_LEFT: f64 = 8.0;
+/// Random destinations tried for a new road user, before all of them in turn.
+const NEW_DEST_TRIES: u64 = 4;
+
+// Reasons for a refusal.
+const NO_ROOM: &str = "no room there";
+const TO_DEST: &str = "that is where it was going: put it further back";
+const NO_ROUTE: &str = "from there it cannot reach its destination";
+const PED_TO_DEST: &str = "that is where they were going: put them further away";
+const PED_NO_ROUTE: &str = "from there the person cannot reach their destination";
 
 /// Level index of an elevation (0 at grade, 1 one deck up).
 fn level_of(z: f64) -> f64 {
     (z / LEVEL_SEPARATION).round()
+}
+
+/// The order in which to try destinations: a few at random (one per flow, so
+/// a busy destination comes more often), then every one. (From an exit street
+/// only one can be reached.)
+fn dest_order(mut dests: Vec<usize>, key: &[u64; 3]) -> Vec<usize> {
+    let n = dests.len() as u64;
+    let mut order: Vec<usize> =
+        (0..NEW_DEST_TRIES.min(n)).map(|k| dests[(hash_words(&[key[0], key[1], key[2], k]) % n) as usize]).collect();
+    dests.sort_unstable();
+    dests.dedup();
+    order.extend(dests);
+    order
 }
 
 /// What a held road user is.
@@ -42,6 +71,41 @@ pub struct Held {
     /// Where it was picked up.
     pub from: Vec2,
     pub body: HeldBody,
+}
+
+/// Where a road user stands after a put-down: middle, heading (radians from
+/// +x) and size (m).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PutSpot {
+    pub x: f64,
+    pub y: f64,
+    pub heading: f64,
+    pub length: f64,
+    pub width: f64,
+}
+
+/// A road user that the player can add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewUser {
+    /// Car, truck, bicycle or e-scooter.
+    Vehicle(VehicleClass),
+    Person,
+}
+
+/// A checked place for a vehicle.
+struct VehiclePlan {
+    lane: LaneId,
+    s: f64,
+    route: Vec<LinkId>,
+    spot: PutSpot,
+}
+
+/// A checked place for a pedestrian.
+struct PedPlan {
+    pos: Vec2,
+    path: Vec<WalkEdgeId>,
+    path_from: Vec<WalkNodeId>,
+    spot: PutSpot,
 }
 
 impl Simulation {
@@ -90,26 +154,152 @@ impl Simulation {
     /// the nearest lane that it may use (within 4 m), a pedestrian on the
     /// nearest sidewalk (within 12 m). It needs free room there and a route
     /// on to its destination; otherwise it stays in the hand.
-    pub fn put_down(&mut self, id: u64, at: Vec2) -> Result<(), String> {
+    pub fn put_down(&mut self, id: u64, at: Vec2) -> Result<PutSpot, String> {
         self.put_down_at(id, at, false)
     }
 
     /// `back`: put back where it was picked up. It may then be near its
     /// destination (a put-down there is refused, because it would arrive
     /// and go from the map at once).
-    fn put_down_at(&mut self, id: u64, at: Vec2, back: bool) -> Result<(), String> {
+    fn put_down_at(&mut self, id: u64, at: Vec2, back: bool) -> Result<PutSpot, String> {
         let k = self.held.iter().position(|h| h.id == id).ok_or("that road user is not in the hand")?;
-        match self.held[k].body.clone() {
-            HeldBody::Vehicle(v) => self.put_down_vehicle(*v, at, back)?,
-            HeldBody::Pedestrian(p) => self.put_down_ped(*p, at, back)?,
-        }
+        let spot = match self.held[k].body.clone() {
+            HeldBody::Vehicle(v) => {
+                let plan = self.plan_vehicle(&v, at, back)?;
+                self.commit_vehicle(*v, plan)?
+            }
+            HeldBody::Pedestrian(p) => {
+                let plan = self.plan_ped(&p, at, back)?;
+                self.commit_ped(*p, plan)
+            }
+        };
         self.held.remove(k);
-        Ok(())
+        Ok(spot)
+    }
+
+    /// Where held road user `id` would stand after `put_down(id, at)`, or
+    /// why it cannot go there. Changes nothing.
+    pub fn check_put_down(&self, id: u64, at: Vec2) -> Result<PutSpot, String> {
+        let h = self.held.iter().find(|h| h.id == id).ok_or("that road user is not in the hand")?;
+        match &h.body {
+            HeldBody::Vehicle(v) => self.plan_vehicle(v, at, false).map(|p| p.spot),
+            HeldBody::Pedestrian(p) => self.plan_ped(p, at, false).map(|p| p.spot),
+        }
+    }
+
+    /// Where `place_new(what, at)` would put a new road user, or why it
+    /// cannot go there. Changes nothing.
+    pub fn check_new(&self, what: NewUser, at: Vec2) -> Result<PutSpot, String> {
+        match what {
+            NewUser::Vehicle(c) => self.plan_new_vehicle(c, at).map(|(_, p)| p.spot),
+            NewUser::Person => self.plan_new_ped(at).map(|(_, p)| p.spot),
+        }
+    }
+
+    /// Add a new road user with its middle near `at` (the rules of
+    /// `put_down`). It starts from rest and goes to a destination of the
+    /// demand that it can reach from there. Returns its snapshot id.
+    pub fn place_new(&mut self, what: NewUser, at: Vec2) -> Result<(u64, PutSpot), String> {
+        match what {
+            NewUser::Vehicle(c) => {
+                let (v, plan) = self.plan_new_vehicle(c, at)?;
+                let id = v.agent_key;
+                let spot = self.commit_vehicle(v, plan)?;
+                self.next_key += 1;
+                self.stats.spawned += 1;
+                Ok((id, spot))
+            }
+            NewUser::Person => {
+                let (p, plan) = self.plan_new_ped(at)?;
+                let id = PED_ID_BASE + p.key;
+                let spot = self.commit_ped(p, plan);
+                self.stats.ped_spawned += 1;
+                Ok((id, spot))
+            }
+        }
+    }
+
+    /// Lanes on which a vehicle of `class` can be put down.
+    pub fn put_down_lanes(&self, class: VehicleClass) -> Vec<LaneId> {
+        let m = class.mask();
+        (0..self.net.lanes.len()).filter(|&i| self.net.lanes[i].link.is_some() && self.net.lanes[i].allows(m)).collect()
+    }
+
+    fn plan_new_vehicle(&self, class: VehicleClass, at: Vec2) -> Result<(Vehicle, VehiclePlan), String> {
+        if matches!(class, VehicleClass::Bus | VehicleClass::Tram) {
+            return Err("buses and trams come from the timetable only".into());
+        }
+        // The key (and so the driver) that the vehicle gets when it is placed.
+        let key = self.next_key;
+        let driver = Driver::sample(class, &self.params, &mut SplitMix64::keyed(&[self.seed, stream::SPAWN_PARAMS, key]));
+        let mut dests: Vec<LinkId> = self.flows.iter().filter(|f| f.class == class).map(|f| f.dest).collect();
+        if dests.is_empty() {
+            dests = self.flows.iter().map(|f| f.dest).collect();
+        }
+        if dests.is_empty() {
+            dests = (0..self.net.links.len()).collect();
+        }
+        let mut v = Vehicle::at_rest(class, driver, key, self.time);
+        let mut last = Err("there is no destination".into());
+        for d in dest_order(dests, &[self.seed, key, 0xADD0]) {
+            v.route = vec![d];
+            last = self.plan_vehicle(&v, at, false);
+            match &last {
+                Ok(_) => break,
+                Err(e) if e != TO_DEST && e != NO_ROUTE => break,
+                Err(_) => {}
+            }
+        }
+        last.map(|p| (v, p)).map_err(|e| if e == TO_DEST || e == NO_ROUTE { "from there it has no way out".into() } else { e })
+    }
+
+    fn plan_new_ped(&self, at: Vec2) -> Result<(Ped, PedPlan), String> {
+        let key = self.stats.ped_spawned;
+        let pp = &self.params.pedestrian;
+        let v_pref = pp.speed.sample(&mut SplitMix64::keyed(&[self.seed, stream::PED_PARAMS, key]));
+        let mut dests: Vec<WalkNodeId> = self.ped_flows.iter().map(|f| f.1).collect();
+        if dests.is_empty() {
+            dests = (0..self.net.walk_nodes.len()).collect();
+        }
+        if dests.is_empty() {
+            return Err("there are no sidewalks".into());
+        }
+        let mut p = Ped {
+            id: 0,
+            key,
+            alive: true,
+            pos: at,
+            vel: Vec2::new(0.0, 0.0),
+            radius: pp.radius,
+            v_pref,
+            path: Vec::new(),
+            path_from: Vec::new(),
+            edge_idx: 0,
+            state: PedState::Walking,
+            committed: None,
+            commit_time: 0.0,
+            dest: 0,
+            depart_time: self.time,
+            violator: false,
+            dest_stop: None,
+        };
+        let mut last = Err("there is no destination".into());
+        for d in dest_order(dests, &[self.seed, key, 0xADD1]) {
+            p.dest = d;
+            last = self.plan_ped(&p, at, false);
+            match &last {
+                Ok(_) => break,
+                Err(e) if e != PED_TO_DEST && e != PED_NO_ROUTE => break,
+                Err(_) => {}
+            }
+        }
+        last.map(|q| (p, q))
+            .map_err(|e| if e == PED_TO_DEST || e == PED_NO_ROUTE { "from there a person has no way out".into() } else { e })
     }
 
     /// Put held road user `id` back where it was picked up (or as near as
     /// there is room).
-    pub fn put_back(&mut self, id: u64) -> Result<(), String> {
+    pub fn put_back(&mut self, id: u64) -> Result<PutSpot, String> {
         let from = self.held.iter().find(|h| h.id == id).ok_or("that road user is not in the hand")?.from;
         let mut last = String::new();
         // Try the place itself, then places around it.
@@ -117,7 +307,7 @@ impl Simulation {
             for k in 0..if r == 0.0 { 1 } else { 8 } {
                 let a = k as f64 * std::f64::consts::FRAC_PI_4;
                 match self.put_down_at(id, from + Vec2::new(a.cos(), a.sin()) * r, true) {
-                    Ok(()) => return Ok(()),
+                    Ok(spot) => return Ok(spot),
                     Err(e) => last = e,
                 }
             }
@@ -125,7 +315,8 @@ impl Simulation {
         Err(last)
     }
 
-    fn put_down_vehicle(&mut self, mut v: Vehicle, at: Vec2, back: bool) -> Result<(), String> {
+    /// The lane, position and route of `v` put down at `at`.
+    fn plan_vehicle(&self, v: &Vehicle, at: Vec2, back: bool) -> Result<VehiclePlan, String> {
         let m = v.class.mask();
         // Nearest link lane for this class: (distance outside the lane,
         // minus the level, |offset|, lane, s of the body middle). Where
@@ -151,42 +342,61 @@ impl Simulation {
         let Some((_, _, _, lane, mid)) = best else {
             return Err(if v.class.is_micro() { "put it on a street or a cycle lane" } else { "put it on a street" }.into());
         };
+        let len = self.net.lanes[lane].length;
+        let body = v.driver.length;
+        if len < body + 1.0 {
+            return Err("the street is too short there".into());
+        }
+        let s = (mid + body / 2.0).clamp(body + 0.5, len);
+        if self.place_gap(v, lane, s, 0.0).is_none() {
+            return Err(NO_ROOM.into());
+        }
         let link = self.net.lanes[lane].link.unwrap();
         let dest = *v.route.last().unwrap();
+        // At the end of the destination street it would arrive (and go
+        // from the map) on the next step.
+        if !back && link == dest && len - s < MIN_TRIP_LEFT {
+            return Err(TO_DEST.into());
+        }
         let new_route = if link == dest {
             vec![link]
         } else {
-            let key = crate::rng::hash_words(&[v.agent_key, self.tick, 0x9D0F]);
-            route(&self.net, &self.travel_times, &self.params.routing, m, link, dest, self.seed, key)
-                .ok_or("from there it cannot reach its destination")?
+            let key = hash_words(&[v.agent_key, self.tick, 0x9D0F]);
+            route(&self.net, &self.travel_times, &self.params.routing, m, link, dest, self.seed, key).ok_or(NO_ROUTE)?
         };
-        // The street goes back to the full model if it was in the fast one.
+        let lat = if v.class.is_micro() { self.kerb_lat(lane, v.driver.width) } else { 0.0 };
+        let (front, _) = self.net.lane_pose(lane, s, lat);
+        let (rear, _) = self.net.lane_pose(lane, s - body, lat);
+        let c = (front + rear) * 0.5;
+        let spot = PutSpot { x: c.x, y: c.y, heading: (front - rear).angle(), length: body, width: v.driver.width };
+        Ok(VehiclePlan { lane, s, route: new_route, spot })
+    }
+
+    fn commit_vehicle(&mut self, mut v: Vehicle, plan: VehiclePlan) -> Result<PutSpot, String> {
+        let VehiclePlan { lane, s, route, spot } = plan;
+        // The street goes back to the full model if it was in the fast one
+        // (its vehicles then stand on the lanes: look for room again).
+        let link = route[0];
         if self.meso.links[link].on {
             let mut on: Vec<bool> = self.meso.links.iter().map(|x| x.on).collect();
             on[link] = false;
             self.set_meso_links(&on);
+            if self.place_gap(&v, lane, s, 0.0).is_none() {
+                return Err(NO_ROOM.into());
+            }
         }
-        let len = self.net.lanes[lane].length;
-        let s = (mid + v.driver.length / 2.0).clamp(v.driver.length + 0.5, len.max(v.driver.length + 0.5));
-        // At the end of the destination street it would arrive (and go
-        // from the map) on the next step.
-        if !back && link == dest && len - s < MIN_TRIP_LEFT {
-            return Err("that is where it was going: put it further back".into());
-        }
-        v.route = new_route;
+        v.route = route;
         v.route_idx = 0;
         // A truck lifted from its delivery (or before it) gives it up: it
         // would stand where it is put down, or plan a stop off its new route.
         v.delivery = None;
         v.enter_link_time = self.time;
-        if self.place_gap(&v, lane, s, 0.0).is_none() {
-            return Err("no room there".into());
-        }
         self.meso_place(v, lane, s, 0.0);
-        Ok(())
+        Ok(spot)
     }
 
-    fn put_down_ped(&mut self, mut p: Ped, at: Vec2, back: bool) -> Result<(), String> {
+    /// The place and path of `p` put down at `at`.
+    fn plan_ped(&self, p: &Ped, at: Vec2, back: bool) -> Result<PedPlan, String> {
         // Nearest sidewalk edge (not a crossing): least distance outside
         // the edge, then the top level, then the least offset from the
         // centre line (at corners several edges contain the point).
@@ -221,11 +431,11 @@ impl Simulation {
                 way = Some((d, end, rest));
             }
         }
-        let Some((left, end, rest)) = way else { return Err("from there the person cannot reach their destination".into()) };
+        let Some((left, end, rest)) = way else { return Err(PED_NO_ROUTE.into()) };
         // So near the destination the person would arrive (and go from the
         // map) on the next step.
         if !back && left < MIN_TRIP_LEFT {
-            return Err("that is where they were going: put them further away".into());
+            return Err(PED_TO_DEST.into());
         }
         let edge = &self.net.walk_edges[e];
         let start = edge.other(end);
@@ -241,8 +451,15 @@ impl Simulation {
         let pos = edge.geom.point_at(s) + edge.geom.tangent_at(s).perp_left() * lat.clamp(-half, half);
         // Room: no other person within a body width.
         if self.peds.iter().any(|q| q.alive && q.pos.distance(pos) < q.radius + p.radius + 0.1) {
-            return Err("no room there".into());
+            return Err(NO_ROOM.into());
         }
+        let ahead = edge.geom.tangent_at(s) * if end == edge.b { 1.0 } else { -1.0 };
+        let spot = PutSpot { x: pos.x, y: pos.y, heading: ahead.angle(), length: 2.0 * p.radius, width: 2.0 * p.radius };
+        Ok(PedPlan { pos, path, path_from, spot })
+    }
+
+    fn commit_ped(&mut self, mut p: Ped, plan: PedPlan) -> PutSpot {
+        let PedPlan { pos, path, path_from, spot } = plan;
         p.alive = true;
         p.pos = pos;
         p.vel = Vec2::new(0.0, 0.0);
@@ -259,6 +476,6 @@ impl Simulation {
         } else {
             self.peds[id] = p;
         }
-        Ok(())
+        spot
     }
 }

@@ -29,7 +29,18 @@
 //!    user with snapshot id `id` (as in the frames) out of the traffic;
 //!    `tl_put_down(id, x, y)` puts it down near (x, y) m, and it goes on to
 //!    its destination; `tl_put_back(id)` puts it where it was taken. Each
-//!    returns 0, or 1 when refused (output = the reason as JSON text).
+//!    returns 0, or 1 when refused (output = the reason as JSON text). A
+//!    successful `tl_put_down` or `tl_put_back` writes where the road user
+//!    stands (`PutSpot` JSON: x, y, heading, length, width).
+//!    `tl_check(id, x, y)`: the same answer as `tl_put_down`, but nothing
+//!    changes (for a mark at the pointer).
+//!    `tl_place_new(kind, x, y)` adds a new road user near (x, y) m: kind
+//!    0 = car, 1 = truck, 2 = bicycle, 3 = e-scooter, 4 = person. It goes to
+//!    a destination of the demand. Output = [snapshot id, `PutSpot`], or the
+//!    reason. `tl_check_new(kind, x, y)`: where it would stand, or the
+//!    reason; nothing changes. `tl_drop_lanes(kind)`: output = the lane ids
+//!    where a vehicle of this kind can be put (JSON list; empty for a
+//!    person, who goes on any sidewalk).
 //!    `tl_speed_limit(x, y, limit)`: the street nearest to (x, y) m (both
 //!    directions) gets the speed limit `limit` m/s; `limit` < 0 puts back
 //!    the limit as built. Returns the number of streets changed, or 0
@@ -60,6 +71,7 @@ use traffic_sim::demand::DemandProfile;
 use traffic_sim::geom::Vec2;
 use traffic_sim::params::WeatherParams;
 use traffic_sim::scenarios::DemoCity;
+use traffic_sim::sim::NewUser;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
 use traffic_sim::{manhattan, scenarios, Params};
@@ -664,13 +676,19 @@ pub extern "C" fn tl_weather(kind: u32) -> u32 {
     })
 }
 
-/// Run a pick-up tool call; 0, or 1 with the reason in the output.
-fn hand(f: impl FnOnce(&mut traffic_sim::Simulation) -> Result<(), String>) -> u32 {
+/// Run a pick-up tool call; 0 with the result in the output, or 1 with the
+/// reason in the output.
+fn hand<T: serde::Serialize>(
+    f: impl FnOnce(&mut traffic_sim::Simulation) -> Result<T, String>,
+) -> u32 {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(run) = &mut s.run else { return 2 };
         match f(&mut run.city.sim) {
-            Ok(()) => 0,
+            Ok(v) => {
+                s.out = serde_json::to_vec(&v).unwrap();
+                0
+            }
             Err(e) => {
                 s.out = serde_json::to_vec(&e).unwrap();
                 1
@@ -746,6 +764,60 @@ pub extern "C" fn tl_put_back(id: f64) -> u32 {
         return 1;
     }
     hand(|sim| sim.put_back(id as u64))
+}
+
+/// Where held road user `id` would stand if it were put down near (x, y).
+#[no_mangle]
+pub extern "C" fn tl_check(id: f64, x: f64, y: f64) -> u32 {
+    if !((0.0..9.0e15).contains(&id) && x.is_finite() && y.is_finite()) {
+        return bad_argument();
+    }
+    hand(|sim| sim.check_put_down(id as u64, Vec2::new(x, y)))
+}
+
+/// Kinds of road users that the page can add.
+fn new_user(kind: u32) -> Option<NewUser> {
+    Some(match kind {
+        0 => NewUser::Vehicle(VehicleClass::Car),
+        1 => NewUser::Vehicle(VehicleClass::Truck),
+        2 => NewUser::Vehicle(VehicleClass::Bicycle),
+        3 => NewUser::Vehicle(VehicleClass::EScooter),
+        4 => NewUser::Person,
+        _ => return None,
+    })
+}
+
+/// Status 1 with a reason in the output (the page reads it as JSON).
+fn bad_argument() -> u32 {
+    hand(|_| Err::<(), _>("bad argument".into()))
+}
+
+/// Add a new road user near (x, y); see the module documentation.
+#[no_mangle]
+pub extern "C" fn tl_place_new(kind: u32, x: f64, y: f64) -> u32 {
+    match new_user(kind) {
+        Some(k) if x.is_finite() && y.is_finite() => hand(|sim| sim.place_new(k, Vec2::new(x, y))),
+        _ => bad_argument(),
+    }
+}
+
+/// Where a new road user would stand near (x, y).
+#[no_mangle]
+pub extern "C" fn tl_check_new(kind: u32, x: f64, y: f64) -> u32 {
+    match new_user(kind) {
+        Some(k) if x.is_finite() && y.is_finite() => hand(|sim| sim.check_new(k, Vec2::new(x, y))),
+        _ => bad_argument(),
+    }
+}
+
+/// Lanes where a vehicle of this kind can be put.
+#[no_mangle]
+pub extern "C" fn tl_drop_lanes(kind: u32) -> u32 {
+    match new_user(kind) {
+        Some(NewUser::Vehicle(c)) => hand(|sim| Ok(sim.put_down_lanes(c))),
+        Some(NewUser::Person) => hand(|_| Ok(Vec::<usize>::new())),
+        None => bad_argument(),
+    }
 }
 
 /// Run `seconds` more; returns the new time, or -1 without a run.

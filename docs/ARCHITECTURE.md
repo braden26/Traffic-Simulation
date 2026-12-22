@@ -137,8 +137,16 @@ the hand (`held`); it still counts in `active_vehicles` / `active_peds`.
 `put_down(id, at)` puts a vehicle on the nearest lane it may use (within
 4 m; at rest, with the spawn gap checks) or a person on the nearest sidewalk
 (within 12 m), with a new route to its own destination; `put_back(id)` tries
-the place where it was picked up and places around it. Checks:
-`tests/pickup.rs`.
+the place where it was picked up and places around it.
+`place_new(what, at)` adds a new car, truck, bicycle, e-scooter or person by
+the same rules; it goes to a destination of the demand flows of its class
+(one at random per flow, else any that it can reach). `check_put_down` and
+`check_new` give the same answer (`PutSpot`, or the reason) and change
+nothing: the page asks them for the mark at the pointer. Checks:
+`tests/pickup.rs`; `live_check` adds one road user every 2 s at random
+places. Known limit: a truck longer than about 13 m has no room between the
+entries of the small roundabout of the demo city ("do not block the box"), so
+trucks there are 6.5-10 m, as in Midtown.
 
 Speed signs and slow zones (`src/sim/zones.rs`): `set_speed_limit(link,
 Some(v))` sets the limit of every motor lane of a street (cycle-only lanes

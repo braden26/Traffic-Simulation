@@ -279,6 +279,42 @@ pub struct Delivery {
 }
 
 impl Vehicle {
+    /// A vehicle that stands with its rear at the start of lane 0, with no
+    /// route yet: the start values of a new vehicle.
+    pub fn at_rest(class: VehicleClass, driver: Driver, agent_key: u64, time: f64) -> Self {
+        Vehicle {
+            id: 0,
+            alive: true,
+            class,
+            lane: 0,
+            s: driver.length,
+            v: 0.0,
+            a: 0.0,
+            lat: 0.0,
+            lc_from: None,
+            last_lc_time: f64::NEG_INFINITY,
+            route: Vec::new(),
+            route_idx: 0,
+            plan_next: None,
+            committed: None,
+            amber_go: None,
+            stopped_at_line: false,
+            stop_time: 0.0,
+            wait_time: 0.0,
+            tail: [None, None],
+            depart_time: time,
+            enter_link_time: time,
+            stuck_time: 0.0,
+            transit: None,
+            reservation: None,
+            lc_side: 0.0,
+            lc_aborted: false,
+            agent_key,
+            disabled: false,
+            delivery: None,
+            driver,
+        }
+    }
     pub fn rear(&self) -> f64 {
         self.s - self.driver.length
     }

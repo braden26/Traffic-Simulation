@@ -6,7 +6,7 @@ use traffic_sim::geom::Vec2;
 use traffic_sim::network::{LaneSpec, NodeControl};
 use traffic_sim::scenarios;
 use traffic_sim::signals::ControlMode;
-use traffic_sim::sim::PED_ID_BASE;
+use traffic_sim::sim::{NewUser, PED_ID_BASE};
 use traffic_sim::snapshot::frame_snapshot;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
@@ -120,7 +120,7 @@ fn no_put_down_at_the_destination() {
                 refused += 1;
                 sim.put_back(id).unwrap();
             }
-            Ok(()) => {
+            Ok(_) => {
                 // Put down near (not at) the destination: still on the map.
                 sim.run_for(0.5);
                 assert!(sim.peds.iter().any(|q| q.alive && q.key == key), "the person went from the map at once");
@@ -128,4 +128,112 @@ fn no_put_down_at_the_destination() {
         }
     }
     assert!(refused > 0);
+}
+
+/// The mark at the pointer: the check gives the same answer as the put-down
+/// (place or reason), and changes nothing.
+#[test]
+fn the_check_is_the_put_down() {
+    let mut city = scenarios::demo_city(Params::default(), 2, 3600.0);
+    let sim = &mut city.sim;
+    sim.run_for(200.0);
+    let (mut ok, mut refused) = (0, 0);
+    for trial in 0..60usize {
+        let f = frame_snapshot(sim);
+        let road: Vec<_> =
+            f.agents.iter().filter(|a| a.id >= PED_ID_BASE || a.lane.is_some_and(|l| !sim.net.lanes[l].is_connector())).collect();
+        let a = road[(trial * 7919) % road.len()];
+        let b = road[(trial * 104_729 + 3) % road.len()];
+        let (id, at) = (a.id, Vec2::new(b.x + 9.0, b.y + 1.0));
+        if sim.pick_up(id).is_err() {
+            continue; // a bus
+        }
+        let hash = sim.state_hash();
+        let check = sim.check_put_down(id, at);
+        assert_eq!(hash, sim.state_hash(), "a check changes nothing");
+        assert_eq!(check, sim.put_down(id, at), "trial {trial}");
+        match check {
+            Err(_) => {
+                refused += 1;
+                sim.put_back(id).unwrap();
+            }
+            Ok(spot) => {
+                ok += 1;
+                let f = frame_snapshot(sim);
+                let me = f.agents.iter().find(|a| a.id == id).expect("on the map");
+                assert!(Vec2::new(me.x, me.y).distance(Vec2::new(spot.x, spot.y)) < 0.05, "trial {trial}: stands at the mark");
+                if id < PED_ID_BASE {
+                    assert!((me.heading - spot.heading).sin().abs() < 0.01, "trial {trial}: heading");
+                }
+            }
+        }
+        sim.run_for(3.0);
+    }
+    assert!(ok >= 15 && refused >= 5, "{ok} put down, {refused} refused");
+}
+
+/// New road users of each kind: they stand where the check says, overlap
+/// nobody, go to a destination and leave; the counts stay right.
+#[test]
+fn new_road_users_join_the_traffic() {
+    let mut city = scenarios::demo_city(Params::default(), 4, 3600.0);
+    city.sim.run_for(120.0);
+    let kinds = [
+        NewUser::Vehicle(VehicleClass::Car),
+        NewUser::Vehicle(VehicleClass::Truck),
+        NewUser::Vehicle(VehicleClass::Bicycle),
+        NewUser::Vehicle(VehicleClass::EScooter),
+        NewUser::Person,
+    ];
+    let sim = &mut city.sim;
+    assert!(sim.place_new(NewUser::Vehicle(VehicleClass::Bus), Vec2::new(0.0, 0.0)).is_err());
+    assert!(sim.place_new(kinds[0], Vec2::new(1e6, 1e6)).is_err());
+    let bridge = ViewBridge::new(sim);
+    let mut ids = Vec::new();
+    for (k, &kind) in kinds.iter().enumerate() {
+        let mut placed = 0;
+        for n in 0..200usize {
+            // Points spread over the lanes (or sidewalks) of this kind.
+            let at = match kind {
+                NewUser::Vehicle(c) => {
+                    let l = sim.put_down_lanes(c);
+                    let q = l[(n * 7919 + k) % l.len()];
+                    sim.net.lane_pose(q, sim.net.lanes[q].length * 0.5, 0.0).0
+                }
+                NewUser::Person => {
+                    let e = &sim.net.walk_edges[(n * 7919) % sim.net.walk_edges.len()];
+                    e.geom.point_at(e.geom.length() * 0.5)
+                }
+            };
+            let hash = sim.state_hash();
+            let check = sim.check_new(kind, at);
+            assert_eq!(hash, sim.state_hash(), "a check changes nothing");
+            let got = sim.place_new(kind, at);
+            assert_eq!(check, got.clone().map(|g| g.1));
+            if let Ok((id, spot)) = got {
+                let f = bridge.frame(sim);
+                let me = f.agents.iter().find(|a| a.id == id).expect("on the map");
+                assert!(Vec2::new(me.x, me.y).distance(Vec2::new(spot.x, spot.y)) < 0.05);
+                ids.push(id);
+                placed += 1;
+            }
+            assert!(find_overlaps(&bridge.frame(sim)).is_empty(), "overlap after a new {kind:?}");
+            sim.run_for(1.0);
+            assert!(find_overlaps(&bridge.frame(sim)).is_empty(), "overlap with a new {kind:?}");
+            if placed == 12 {
+                break;
+            }
+        }
+        assert_eq!(placed, 12, "{kind:?}");
+    }
+    sim.set_demand_scale(0.0);
+    for _ in 0..900 {
+        sim.run_for(1.0);
+        assert!(find_overlaps(&bridge.frame(sim)).is_empty());
+    }
+    let left = frame_snapshot(sim).agents.iter().filter(|a| ids.contains(&a.id)).count();
+    assert!(left <= 2, "{left} of {} are still on the way", ids.len());
+    let st = &sim.stats;
+    assert_eq!(st.spawned, st.arrived + st.teleported + sim.active_vehicles() as u64);
+    assert_eq!((st.overlaps, st.conflict_overlaps, st.ped_conflicts, st.red_runs), (0, 0, 0, 0));
 }

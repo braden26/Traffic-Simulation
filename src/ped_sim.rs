@@ -455,7 +455,7 @@ impl Simulation {
             if !self.peds[pid].alive {
                 continue;
             }
-            let (e, forward, _, _) = self.ped_edge_frame(&self.peds[pid]);
+            let (e, forward, s_dir_old, _) = self.ped_edge_frame(&self.peds[pid]);
             let p = &mut self.peds[pid];
             p.vel = p.vel + acc[pid] * dt;
             let vmax = 1.5 * p.v_pref;
@@ -495,6 +495,32 @@ impl Simulation {
                     p.pos = edge.geom.point_at(s_geom) + t.perp_left() * lat_now.clamp(-half, half);
                     let vt = p.vel.dot(t);
                     if vt * (if forward { 1.0 } else { -1.0 }) > 0.0 {
+                        p.vel = p.vel - t * vt;
+                    }
+                }
+            }
+            // Over the last lane strip of a crossing: crowd forces must not
+            // push the pedestrian back onto it (drivers take it as clear;
+            // two crossings can meet at a corner, and one waits there for
+            // the next at the end of the first).
+            if let Some(x) = edge.crossing {
+                let len = edge.geom.length();
+                let clear = self.net.crossings[x]
+                    .conflicts
+                    .iter()
+                    .filter(|k| matches!(k.other, PathRef::Lane(_)))
+                    .map(|k| if forward { k.my_end } else { len - k.my_begin })
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    + p.radius;
+                let clear = clear.min(len - 0.25);
+                let (s_now, lat_now) = edge.geom.project(p.pos);
+                let s_dir_now = if forward { s_now } else { len - s_now };
+                if s_dir_old > clear - 1e-6 && s_dir_now < clear {
+                    let s_geom = if forward { clear } else { len - clear };
+                    let t = edge.geom.tangent_at(s_geom);
+                    p.pos = edge.geom.point_at(s_geom) + t.perp_left() * lat_now.clamp(-half, half);
+                    let vt = p.vel.dot(t);
+                    if vt * (if forward { 1.0 } else { -1.0 }) < 0.0 {
                         p.vel = p.vel - t * vt;
                     }
                 }
