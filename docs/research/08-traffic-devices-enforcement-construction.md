@@ -104,7 +104,7 @@ Source: FHWA Traffic Calming ePrimer, modules 3 and 4.
 - With both cross traffic and a queue the median is 0. With only one of the
   two, the medians are 2.5 and 0 mph (the text does not say clearly which is
   which). So some drivers roll also when other traffic is present.
-- Town streets (St. Cloud, Minnesota, 4 sites, n = 2,400, with and without
+- Town streets (St. Cloud, Minnesota, 4 area types, n = 2,400, with and without
   other traffic): **35% full stop, 52% rolling stop (≤ 5 mph), 13% no stop**
   (> 5 mph) [V, pass 11]. Police near the sign raise full stops.
 - Model [D]: with no conflict in sight: full stop p = **0.25**, roll at
