@@ -155,7 +155,13 @@ fn the_check_is_the_put_down() {
         match check {
             Err(_) => {
                 refused += 1;
-                sim.put_back(id).unwrap();
+                // No room now (traffic behind): it goes back a little later.
+                let mut n = 0;
+                while sim.put_back(id).is_err() {
+                    sim.run_for(1.0);
+                    n += 1;
+                    assert!(n < 60, "trial {trial}: {id} finds no room");
+                }
             }
             Ok(spot) => {
                 ok += 1;
@@ -236,4 +242,49 @@ fn new_road_users_join_the_traffic() {
     let st = &sim.stats;
     assert_eq!(st.spawned, st.arrived + st.teleported + sim.active_vehicles() as u64);
     assert_eq!((st.overlaps, st.conflict_overlaps, st.ped_conflicts, st.red_runs), (0, 0, 0, 0));
+}
+
+/// Esc puts a road user back on the street or sidewalk where it was: not on
+/// the bridge above it, and not on the crossing street.
+#[test]
+fn put_back_keeps_the_street_and_the_level() {
+    let mut city = scenarios::demo_city(Params::default(), 1, 3600.0);
+    let sim = &mut city.sim;
+    let (mut tried, mut waited) = (0, 0);
+    for _ in 0..450 {
+        sim.run_for(2.0);
+        // Vehicles on a street, at a place that another street covers too.
+        let at: Vec<(u64, usize, Vec2)> = sim
+            .vehicles
+            .iter()
+            .filter(|v| v.alive && v.transit.is_none() && sim.net.lanes[v.lane].link.is_some())
+            .map(|v| (v.agent_key, sim.net.lanes[v.lane].link.unwrap(), sim.net.lane_pose(v.lane, v.s - v.driver.length / 2.0, v.lat).0))
+            .collect();
+        for (id, link, p) in at {
+            let covered = sim.net.lanes.iter().any(|l| {
+                l.link.is_some_and(|k| k != link) && {
+                    let (s, _) = l.geom.project(p);
+                    s > 0.0 && s < l.length && l.geom.point_at(s).distance(p) < l.width / 2.0
+                }
+            });
+            if !covered {
+                continue;
+            }
+            tried += 1;
+            sim.pick_up(id).unwrap();
+            let mut n = 0;
+            while sim.put_back(id).is_err() {
+                sim.run_for(1.0); // no room now (a fast car behind)
+                n += 1;
+                assert!(n < 60, "vehicle {id} finds no room");
+            }
+            let v = sim.vehicles.iter().find(|v| v.alive && v.agent_key == id).unwrap();
+            assert_eq!(sim.net.lanes[v.lane].link, Some(link), "vehicle {id}");
+            waited += (n > 0) as usize;
+            if n > 0 {
+                break; // the list is out of date
+            }
+        }
+    }
+    assert!(tried > 100 && waited * 5 < tried, "{waited} of {tried} waited");
 }

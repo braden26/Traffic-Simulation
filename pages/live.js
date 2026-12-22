@@ -370,7 +370,15 @@
     }
   }
   // Taps in hand mode (a drag still moves the map).
-  $("stage").addEventListener("pointerdown", (e) => { if (tool) downAt = { x: e.clientX, y: e.clientY }; }, true);
+  // A second finger makes it a zoom: no tap until every finger is up.
+  const fingers = new Set();
+  $("stage").addEventListener("pointerdown", (e) => {
+    if (e.isPrimary) fingers.clear(); // the first finger (or the mouse)
+    fingers.add(e.pointerId);
+    downAt = tool && fingers.size === 1 ? { x: e.clientX, y: e.clientY } : null;
+  }, true);
+  window.addEventListener("pointerup", (e) => { fingers.delete(e.pointerId); }, true);
+  window.addEventListener("pointercancel", (e) => { if (e.isTrusted) { fingers.delete(e.pointerId); downAt = null; } }, true);
   $("stage").addEventListener("pointermove", (e) => { if (tool) handPos = { x: e.clientX, y: e.clientY }; }, true);
   $("stage").addEventListener("pointerup", (e) => {
     if (!tool || !started || e.target.closest("#zoom") || !downAt) return;

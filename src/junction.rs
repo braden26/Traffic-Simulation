@@ -387,7 +387,7 @@ impl Simulation {
 
     /// Speed at which a vehicle counts as having "stopped" at its stop line:
     /// the stop speed, or (at a stop sign with no conflicting road user in
-    /// sight) the driver's rolling speed (research pass 9 Section 4).
+    /// sight) the driver's rolling speed (research pass 11).
     fn stop_line_speed(&self, id: VehicleId, c: LaneId) -> f64 {
         let jp = &self.params.junction;
         let conn = &self.net.lanes[c];

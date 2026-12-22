@@ -359,8 +359,8 @@
     "stop_speed": 0.3,
     "teleport_after": 0.0,
     "stop_sign": {
-      "full_stop_share": 0.5,
-      "roll_share": 0.35,
+      "full_stop_share": 0.25,
+      "roll_share": 0.55,
       "roll_speed": {
         "min": 1.34112,
         "max": 2.68224
