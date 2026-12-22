@@ -543,6 +543,138 @@ check("station tool: a rail line with no length gets no station (no null positio
   assert.strictEqual(again.backup, null, "the saved work opens again");
 });
 
+check("road tool: a street across other streets gets a junction at each of them", () => {
+  for (const mode of ["grid", "free"]) {
+    const E = start();
+    E.scenario = twoRoads();
+    const before = JSON.stringify(E.scenario);
+    E.setTool("road");
+    E.setDrawMode(mode);
+    E.lookAt(100, 50, 3);
+    if (mode === "grid") { E.click(100, -60); E.click(100, 160); } else { E.click(100, -60); E.click(100, 160); key("Enter"); }
+    const S = E.scenario;
+    assert.strictEqual(S.nodes.length, 8, mode + JSON.stringify(S.nodes));
+    assert.strictEqual(S.roads.length, 7, mode + JSON.stringify(S.roads.map((r) => [r.id, r.from, r.to])));
+    for (const y of [0, 100]) {
+      const n = S.nodes.find((q) => q.x === 100 && q.y === y);
+      assert.ok(n, `${mode}: a node at (100, ${y})`);
+      assert.strictEqual(S.roads.filter((r) => r.from === n.id || r.to === n.id).length, 4);
+    }
+    coreClean(S, "a street across two streets");
+    if (core) assert.ok(!core.check(S).problems.some((q) => q.message.includes("without a junction")));
+    while (JSON.stringify(E.scenario) !== before) { const now = JSON.stringify(E.scenario); E.undo(); assert.notStrictEqual(JSON.stringify(E.scenario), now, "undo brings the old scenario back"); }
+  }
+  window.scenarioEditor.setDrawMode("grid");
+});
+
+check("road tool: a street through an old junction uses its node; without room there is no junction", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.internals.edit(() => E.internals.splitRoad(0, { x: 100, y: 0 }));
+  E.setTool("road");
+  E.setDrawMode("grid");
+  E.lookAt(100, 50, 3);
+  E.click(100, -60); E.click(100, 60);
+  assert.strictEqual(E.scenario.nodes.length, 7, "two new ends, no second node at the junction");
+  assert.strictEqual(E.scenario.roads.length, 5);
+  coreClean(E.scenario, "a street through an old junction");
+  // 10 m before the end of r1: a junction there has no room.
+  E.scenario = twoRoads();
+  E.setTool("road");
+  E.click(190, -60); E.click(190, 60);
+  assert.strictEqual(E.scenario.roads.length, 3);
+  if (core) assert.ok(core.check(E.scenario).problems.some((q) => q.path === "roads[2]" && q.message.includes("without a junction")));
+});
+
+check("road tool: a street that is refused leaves no split, and it goes on", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  const before = JSON.stringify(E.scenario);
+  E.setTool("road");
+  E.setDrawMode("grid");
+  E.lookAt(100, 50, 3);
+  E.click(60, 0);
+  const first = JSON.stringify(E.scenario);
+  toasts.length = 0;
+  E.click(120, 0); // along r1 itself
+  assert.ok(toasts.some((t) => t.includes("already have a road")), toasts.join(" | "));
+  assert.strictEqual(JSON.stringify(E.scenario), first);
+  assert.ok(E.draft, "the street still waits for its end");
+  key("Escape");
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
+check("split: signs stay at the old road ends, and a bend at the split becomes the node", () => {
+  const E = start();
+  const s = twoRoads();
+  Object.assign(s.roads[0], { sign_forward: "stop", sign_backward: "none", shape: [[100, 0], [150, 0]] });
+  E.scenario = s;
+  E.internals.edit(() => E.internals.splitRoad(0, { x: 100, y: 0 }));
+  const [a, b] = E.scenario.roads;
+  eq([a.sign_forward, a.sign_backward, b.sign_forward, b.sign_backward], [undefined, "none", "stop", undefined]);
+  eq([a.shape, b.shape], [undefined, [[150, 0]]]);
+});
+
+check("remove a lane: vehicles and stops keep their lanes", () => {
+  const E = start();
+  const s = twoRoads();
+  s.roads[0].forward = [{ type: "bike" }, { type: "road" }, { type: "motor" }];
+  const at = { road: "r1", dir: "forward" };
+  s.vehicles = [0, 1, 2].map((lane) => ({ class: "car", at, lane, pos: 0.3 + 0.2 * lane }));
+  s.vehicles.push({ class: "car", at: { road: "r1", dir: "backward" }, lane: 0, pos: 0.5 });
+  s.stops = [{ id: "s1", at, lane: 1, pos: 0.5 }];
+  E.scenario = s;
+  E.internals.edit(() => E.internals.removeLane(E.scenario.roads[0], "forward", 0));
+  eq(E.scenario.vehicles.map((v) => v.lane), [0, 0, 1, 0]);
+  assert.strictEqual(E.scenario.stops[0].lane, 0);
+  E.internals.edit(() => E.internals.removeLane(E.scenario.roads[0], "forward", 1));
+  eq(E.scenario.vehicles.map((v) => v.lane), [0, 0, 0, 0]);
+});
+
+check("select: a click on a car beside a tram takes the car", () => {
+  const E = start();
+  const s = twoRoads();
+  s.roads[0].forward = [{ type: "road" }, { type: "tram" }];
+  const at = { road: "r1", dir: "forward" };
+  s.vehicles = [{ class: "car", at, lane: 0, pos: 0.5 }, { class: "tram", at, lane: 1, pos: 0.55 }];
+  E.scenario = s;
+  E.setTool("select");
+  E.lookAt(100, 0, 8);
+  // The car is on the kerb lane (y = -4.6), the tram beside it (y = -1.5).
+  for (const [y, i] of [[-4.6, 0], [-1.5, 1]]) {
+    pointer(E, "pointerdown", 97.6, y);
+    pointer(E, "pointerup", 97.6, y);
+    eq(E.selection, { type: "vehicle", i });
+  }
+});
+
+check("keys do not change the scenario while a node is dragged", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.setTool("select");
+  E.lookAt(100, 50, 3);
+  pointer(E, "pointerdown", 0, 0);
+  pointer(E, "pointermove", 0, -20);
+  key("Delete");
+  assert.strictEqual(E.scenario.nodes.length, 4);
+  pointer(E, "pointerup", 0, -20);
+  eq([E.scenario.nodes[0].x, E.scenario.nodes[0].y], [0, -20]);
+  E.undo();
+  eq([E.scenario.nodes[0].x, E.scenario.nodes[0].y], [0, 0]);
+});
+
+check("save: a scenario name that is a number does not stop the save", () => {
+  const E = start();
+  E.open(JSON.stringify({ ...twoRoads(), name: 42 }));
+  const saved = [];
+  sandbox.URL = { createObjectURL: () => "", revokeObjectURL() {} };
+  sandbox.Blob = class {};
+  const make = document.createElement;
+  document.createElement = (t) => { const e = make(t); if (t === "a") saved.push(e); return e; };
+  try { document.getElementById("saveBtn").onclick(); } finally { document.createElement = make; }
+  assert.strictEqual(saved[0].download, "42.json");
+});
+
 check("back to the editor: the playback stops", () => {
   start();
   const btn = document.getElementById("playBtn");

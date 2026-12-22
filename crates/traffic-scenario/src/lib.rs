@@ -14,6 +14,7 @@
 //! }
 //! ```
 
+mod crossings;
 pub mod format;
 mod load;
 mod record;

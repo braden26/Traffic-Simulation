@@ -4,7 +4,7 @@
 use crate::car_following::{acc as acc_model, iidm_free};
 use crate::lane_change::{mobil_incentive, mobil_safe, MobilDecision, MobilInput, MobilRule};
 use crate::network::{LaneId, Turn};
-use crate::sim::{Occ, Simulation};
+use crate::sim::{Occ, Simulation, EITHER_SIDE, NO_WAY};
 use crate::vehicle::{DriverType, Vehicle, VehicleId};
 
 /// Closing speed (m/s) of the new follower above which a lane changer also
@@ -94,7 +94,8 @@ impl Simulation {
                 continue;
             }
             let remaining = l.length - v.s;
-            let (cur_cost, cur_dir) = self.lane_cost(id, v.lane);
+            let detour = self.detour(id);
+            let (cur_cost, cur_dir) = detour.as_ref().map_or_else(|| self.lane_cost(id, v.lane), |d| (d[0].1, EITHER_SIDE));
             let a_self = self.accel[id];
             let old_follower = self.follower_in(v.lane, v.s, v, v.lat);
             let mut best: Option<(f64, LaneId)> = None;
@@ -104,8 +105,11 @@ impl Simulation {
                 if !nl.allows(v.class.mask()) {
                     continue;
                 }
-                let (n_cost, _) = self.lane_cost(id, n);
-                let mandatory = cur_cost > 0 && n_cost < cur_cost && (side as i32) == cur_dir;
+                let n_cost = match &detour {
+                    Some(d) => d.iter().find(|c| c.0 == n).map_or(NO_WAY, |c| c.1),
+                    None => self.lane_cost(id, n).0,
+                };
+                let mandatory = cur_cost > 0 && n_cost < cur_cost && (cur_dir == EITHER_SIDE || side as i32 == cur_dir);
                 if n_cost > cur_cost && remaining < mp.mandatory_horizon * (n_cost as f64 + 1.0) {
                     continue;
                 }
@@ -415,6 +419,11 @@ impl Simulation {
 
     /// True if no road user overlaps the swept area when moving to `lat`.
     pub(crate) fn lat_free(&self, id: VehicleId, lat: f64) -> bool {
+        self.lat_free_but(id, lat, |_| false)
+    }
+
+    /// The same without the road users that `skip` names.
+    pub(crate) fn lat_free_but(&self, id: VehicleId, lat: f64, skip: impl Fn(&Occ) -> bool) -> bool {
         let v = &self.vehicles[id];
         let lo = v.lat.min(lat);
         let hi = v.lat.max(lat);
@@ -459,7 +468,7 @@ impl Simulation {
                 // kept by car following, not by the lateral position.
                 let in_line =
                     (o_lat - v.lat).abs() < (o.width + v.driver.width) / 2.0 && !(o.pos > front - v.driver.length && o.pos - o.len < front);
-                touches && !away && !in_line
+                touches && !away && !in_line && !skip(o)
             });
             if blocked {
                 return false;

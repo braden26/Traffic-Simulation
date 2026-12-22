@@ -2091,6 +2091,30 @@ impl Network {
         (p, t.angle())
     }
 
+    /// The street lane for `modes` at a point of the map (within `reach` m
+    /// of the lane edge) and the position on it. Where streets cross at
+    /// different levels, the top one: it is drawn over the others.
+    pub fn lane_at(&self, at: Vec2, reach: f64, modes: ModeMask) -> Option<(LaneId, f64)> {
+        let mut best: Option<([f64; 3], LaneId, f64)> = None;
+        for (i, l) in self.lanes.iter().enumerate() {
+            if l.link.is_none() || !l.allows(modes) {
+                continue;
+            }
+            let (s, lat) = l.geom.project(at);
+            // The true distance to the closest point (the lateral offset
+            // alone misses a point beyond a segment end).
+            let out = (l.geom.point_at(s).distance(at) - l.width / 2.0).max(0.0);
+            if s <= 0.0 || s >= l.length || out > reach {
+                continue;
+            }
+            let key = [out, -(l.z_at(s) / LEVEL_SEPARATION).round(), lat.abs()];
+            if best.is_none_or(|b| key < b.0) {
+                best = Some((key, i, s));
+            }
+        }
+        best.map(|(_, lane, s)| (lane, s))
+    }
+
     /// Position on lane `b` beside position `s` on the neighbouring lane `a`
     /// (by projection, so lanes of different length along a bend or a kink
     /// stay side by side). Beyond either end the excess carries over.

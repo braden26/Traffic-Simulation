@@ -208,3 +208,174 @@ fn a_committed_vehicle_takes_a_new_route_after_its_next_junction() {
         assert!(!(v.alive && v.agent_key == key && v.current_link() == busy), "vehicle {id} drove into the closed link");
     }
 }
+
+/// Puts an incident with its front at about `s` in every listed lane of a link.
+fn block_lanes(sim: &mut traffic_sim::Simulation, link: usize, at: &[(usize, f64)]) {
+    for &(k, s) in at {
+        let lane = sim.net.links[link].lanes[k];
+        assert!(sim.add_incident(lane, s).is_ok(), "room for the incident in lane {k} at {s}");
+    }
+}
+
+/// Only one lane of a wide road is free: the traffic of all other lanes
+/// crosses to it, also from the lane that is furthest away, and with
+/// incidents that do not stand side by side.
+#[test]
+fn traffic_reaches_the_only_free_lane_of_a_wide_road() {
+    let cases: [(usize, &[(usize, f64)]); 5] = [
+        (3, &[(0, 300.0), (1, 300.0)]),
+        (3, &[(1, 300.0), (2, 300.0)]),
+        (3, &[(0, 250.0), (1, 320.0)]),
+        (3, &[(0, 320.0), (1, 250.0)]),
+        (4, &[(1, 300.0), (2, 310.0), (3, 290.0)]),
+    ];
+    for (lanes, at) in cases {
+        let (mut sim, l1, l2) = scenarios::signal_approach(500.0, lanes, 3600.0, 0.1, Params::default(), 5);
+        sim.add_flow(VehicleClass::Car, l1, l2, 900.0, 0.0, 600.0);
+        block_lanes(&mut sim, l1, at);
+        sim.run_for(900.0);
+        let st = &sim.stats;
+        eprintln!("{lanes} lanes, incidents {at:?}: spawned {} arrived {}", st.spawned, st.arrived);
+        assert_safe(&sim, "one free lane");
+        assert_eq!(st.arrived, st.spawned, "{lanes} lanes, incidents {at:?}: every trip finished");
+    }
+}
+
+/// A bus line with one stop on a two-lane road.
+fn bus_road(at_stop: f64, incident: f64) -> traffic_sim::Simulation {
+    use traffic_sim::geom::Vec2;
+    use traffic_sim::network::{LinkSpec, NetworkBuilder};
+    use traffic_sim::transit::{Fare, Line};
+    let p = Params::default();
+    let mut b = NetworkBuilder::new();
+    let a = b.add_node(Vec2::new(0.0, 0.0), NodeControl::Priority);
+    let m = b.add_node(Vec2::new(600.0, 0.0), NodeControl::Priority);
+    let e = b.add_node(Vec2::new(1200.0, 0.0), NodeControl::Priority);
+    let l1 = b.add_link(LinkSpec::new(a, m, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let l2 = b.add_link(LinkSpec::new(m, e, vec![LaneSpec::road(), LaneSpec::motor()]));
+    let net = b.build(&p).unwrap();
+    let mut sim = traffic_sim::Simulation::new(net, p, 4);
+    let s1 = sim.add_stop("A", sim.net.links[l1].lanes[0], at_stop, false);
+    let s2 = sim.add_stop("B", sim.net.links[l2].lanes[0], 300.0, false);
+    let line = sim.add_line(Line {
+        id: 0,
+        name: "10".into(),
+        class: VehicleClass::Bus,
+        route: vec![l1, l2],
+        stops: vec![s1, s2],
+        fare: Fare::SmartCard,
+        board_streams: 1,
+        alight_streams: 1,
+        capacity: 80,
+        seats: 30,
+        alight_share: 0.3,
+        signal_priority: false,
+    });
+    block_lanes(&mut sim, l1, &[(0, incident)]);
+    for _ in 0..4 {
+        sim.dispatch(line);
+        sim.run_for(150.0);
+    }
+    sim.run_for(300.0);
+    sim
+}
+
+/// A bus serves its stop before it goes around an incident further on, and
+/// comes back to a stop after an incident.
+#[test]
+fn a_bus_serves_its_stop_near_an_incident() {
+    for (stop, incident) in [(300.0, 330.0), (300.0, 400.0), (400.0, 250.0), (500.0, 100.0)] {
+        let sim = bus_road(stop, incident);
+        let st = &sim.stats;
+        eprintln!("stop at {stop}, incident at {incident}: missed {} arrived {}", st.missed_stops, st.arrived);
+        assert_safe(&sim, "bus and incident");
+        assert_eq!(st.missed_stops, 0, "stop at {stop}, incident at {incident}");
+        assert_eq!(st.arrived, 4);
+    }
+}
+
+/// An incident in the middle lane of three, with a turn to the kerb side
+/// from the kerb lane: the turning traffic goes around it on the side of its
+/// turn, so that it does not have to cross two lanes after the incident.
+#[test]
+fn traffic_goes_around_an_incident_on_the_side_of_its_turn() {
+    for (from_end, seed) in [(20.0, 3), (45.0, 3), (45.0, 4), (80.0, 3)] {
+        let lanes = vec![LaneSpec::road(), LaneSpec::road(), LaneSpec::road()];
+        let mut g = scenarios::grid(2, 2, 250.0, NodeControl::Signal, lanes, ControlMode::FixedTime, Params::default(), seed);
+        let (entries, exits) = (g.entries.clone(), g.exits.clone());
+        for (i, &e) in entries.iter().enumerate() {
+            for k in 1..4 {
+                g.sim.add_flow(VehicleClass::Car, e, exits[(i + k) % exits.len()], 100.0, 0.0, 900.0);
+            }
+            let len = g.sim.net.lanes[g.sim.net.links[e].lanes[1]].length;
+            block_lanes(&mut g.sim, e, &[(1, len - from_end)]);
+        }
+        let mut changes_past = 0;
+        g.sim.run_for(1500.0);
+        changes_past += g.sim.stats.lane_changes;
+        let st = &g.sim.stats;
+        eprintln!(
+            "middle lane, {from_end} m before the line, seed {seed}: spawned {} arrived {} lane changes {changes_past} reroutes {} mean time {:.1}",
+            st.spawned, st.arrived, st.stranded_reroutes, st.total_travel_time / st.arrived.max(1) as f64
+        );
+        assert_safe(&g.sim, "incident in the middle lane");
+        assert_eq!(st.arrived, st.spawned, "every trip finished");
+    }
+}
+
+/// Incidents just after the junction, in one lane of streets inside the
+/// grid: the vehicles that would enter that lane take the other lane or
+/// another route. Nobody waits at the stop line for good.
+#[test]
+fn traffic_enters_a_street_with_an_incident_at_its_start() {
+    for lane in [0, 1] {
+        for control in [NodeControl::Signal, NodeControl::AllWayStop] {
+            let lanes = vec![LaneSpec::road(), LaneSpec::road()];
+            let mut g = scenarios::grid(3, 3, 200.0, control, lanes, ControlMode::FixedTime, Params::default(), 3);
+            let (entries, exits) = (g.entries.clone(), g.exits.clone());
+            let inside: Vec<usize> = (0..g.sim.net.links.len()).filter(|l| !entries.contains(l) && !exits.contains(l)).collect();
+            for (i, &e) in entries.iter().enumerate() {
+                for k in 1..4 {
+                    g.sim.add_flow(VehicleClass::Car, e, exits[(i + 2 * k) % exits.len()], 60.0, 0.0, 900.0);
+                }
+            }
+            for &l in inside.iter().step_by(4) {
+                block_lanes(&mut g.sim, l, &[(lane, 8.0)]);
+            }
+            let n = g.sim.incidents().len();
+            g.sim.run_for(1800.0);
+            let st = &g.sim.stats;
+            eprintln!(
+                "{control:?}, lane {lane}: {n} incidents, spawned {} unroutable {} arrived {} reroutes {} mean time {:.1}",
+                st.spawned,
+                st.unroutable,
+                st.arrived,
+                st.stranded_reroutes,
+                st.total_travel_time / st.arrived.max(1) as f64
+            );
+            assert_safe(&g.sim, "incidents at the start of a street");
+            assert_eq!(st.arrived, st.spawned, "every trip finished");
+        }
+    }
+}
+
+/// Two lanes with incidents 100 m apart, one in each lane: the traffic goes
+/// from side to side between them, and the street stays open.
+#[test]
+fn a_street_with_incidents_far_apart_in_different_lanes_stays_open() {
+    for (first, second) in [(0, 1), (1, 0)] {
+        let (mut sim, l1, l2) = scenarios::signal_approach(500.0, 2, 3600.0, 0.1, Params::default(), 5);
+        sim.add_flow(VehicleClass::Car, l1, l2, 500.0, 0.0, 600.0);
+        block_lanes(&mut sim, l1, &[(first, 200.0), (second, 300.0)]);
+        assert!(!sim.link_closed(l1), "room to pass between the incidents");
+        sim.run_for(900.0);
+        let st = &sim.stats;
+        eprintln!("incidents in lanes {first} and {second}: spawned {} arrived {}", st.spawned, st.arrived);
+        assert_safe(&sim, "incidents far apart");
+        assert!(st.spawned > 50);
+        assert_eq!(st.arrived, st.spawned, "every trip finished");
+        // Side by side they close the street.
+        block_lanes(&mut sim, l1, &[(first, 310.0)]);
+        assert!(sim.link_closed(l1), "no room between the incidents at 300 and 310 m");
+    }
+}

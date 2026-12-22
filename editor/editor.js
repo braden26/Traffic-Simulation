@@ -477,16 +477,21 @@
     for (let k = 0; k < (r.shape || []).length; k++) if (dist(p, P(r.shape[k])) < PX(9)) return k;
     return null;
   }
+  // The vehicle whose body is nearest to p (within 6 px). The body counts, not
+  // a circle around it: a tram is 30 m long, and a car can stand beside it.
   function hitVehicle(p) {
-    for (let i = S.vehicles.length - 1; i >= 0; i--) {
-      const v = S.vehicles[i];
+    let best = -1, bd = Infinity;
+    S.vehicles.forEach((v, i) => {
       const pose = refPose(v.at, v.lane || 0, v.pos);
-      if (!pose) continue;
-      const [l] = sizeOf(v.class);
-      const c = sub(pose.p, mul(pose.dir, l / 2));
-      if (dist(p, c) < Math.max(l / 2, PX(8))) return i;
-    }
-    return -1;
+      if (!pose) return;
+      const [l, w] = sizeOf(v.class);
+      const q = sub(p, sub(pose.p, mul(pose.dir, l / 2)));
+      const along = Math.abs(q.x * pose.dir.x + q.y * pose.dir.y), across = Math.abs(q.x * pose.dir.y - q.y * pose.dir.x);
+      const out = Math.hypot(Math.max(0, along - l / 2), Math.max(0, across - w / 2));
+      const score = out * 1000 + len(q);
+      if (out < PX(6) && score <= bd) { bd = score; best = i; }
+    });
+    return best;
   }
   function hitStop(p) {
     for (let i = 0; i < S.stops.length; i++) {
@@ -561,11 +566,12 @@
     S.roads.push(r);
     return r;
   }
-  // Split road i at point p with a new node. Fixes every reference, and the
-  // selection. A point within SPLIT_CLEAR of a road end gives that end node
-  // (no split): a split there would make a road too short for its junctions.
+  // Split road i at point p with a new node (or with `node`, which is near p).
+  // Fixes every reference, and the selection. A point within SPLIT_CLEAR of a
+  // road end gives that end node (no split): a split there would make a road
+  // too short for its junctions.
   const SPLIT_CLEAR = 6;
-  function splitRoad(i, p) {
+  function splitRoad(i, p, node = null) {
     const r = S.roads[i];
     const pts = roadPts(r);
     const pr = project(pts, p);
@@ -574,13 +580,18 @@
     if (pr.s < SPLIT_CLEAR) return nodeById(r.from) || null;
     if (L - pr.s < SPLIT_CLEAR) return nodeById(r.to) || null;
     const at = pointAt(pts, pr.s).p;
-    const n = addNode(at);
+    const n = node || addNode(at);
+    // A bend point at the split becomes the node itself.
+    const bends = (list) => list.filter((q) => dist(P(q), at) > 0.05);
     const shape = r.shape || [];
-    const before = shape.slice(0, pr.seg), after = shape.slice(pr.seg);
+    const before = bends(shape.slice(0, pr.seg)), after = bends(shape.slice(pr.seg));
     const b = JSON.parse(JSON.stringify(r));
     b.id = newId("r", S.roads);
     b.from = n.id; b.shape = after;
     r.to = n.id; r.shape = before;
+    // The signs stay at the old ends: the new junction gets none of them.
+    delete r.sign_forward;
+    delete b.sign_backward;
     if (!r.shape.length) delete r.shape;
     if (!b.shape.length) delete b.shape;
     S.roads.splice(i + 1, 0, b);
@@ -617,6 +628,60 @@
     return n;
   }
   const round4 = (v) => Math.round(v * 10000) / 10000;
+  // The point where segments a0-a1 and b0-b1 cross, or null.
+  function segCross(a0, a1, b0, b1) {
+    const r = sub(a1, a0), q = sub(b1, b0), w = sub(b0, a0);
+    const den = r.x * q.y - r.y * q.x;
+    if (Math.abs(den) < 1e-12) return null;
+    const t = (w.x * q.y - w.y * q.x) / den, u = (w.x * r.y - w.y * r.x) / den;
+    return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? add(a0, mul(r, t)) : null;
+  }
+  // The first place along road r where it crosses another road and there is
+  // room for a junction: { s, p, id } or null. Without room (an end of one of
+  // the roads is near) the roads stay as they are, and the check reports it.
+  function firstCrossing(r) {
+    const g = geo(r), a = g.pts;
+    let best = null;
+    for (const o of S.roads) {
+      const h = o !== r && geo(o);
+      if (!h || !boxesMeet(g.box, h.box)) continue;
+      for (let i = 1; i < a.length; i++) for (let j = 1; j < h.pts.length; j++) {
+        const p = segCross(a[i - 1], a[i], h.pts[j - 1], h.pts[j]);
+        if (!p) continue;
+        const s = polyLen(a.slice(0, i)) + dist(a[i - 1], p), so = polyLen(h.pts.slice(0, j)) + dist(h.pts[j - 1], p);
+        if (s < END_CLEAR || g.L - s < END_CLEAR || (best && best.s <= s)) continue;
+        // splitRoad uses the end node of the other road when it is this near.
+        const end = so < SPLIT_CLEAR ? o.from : h.L - so < SPLIT_CLEAR ? o.to : null;
+        if (end ? end === r.from || end === r.to : so < END_CLEAR || h.L - so < END_CLEAR) continue;
+        best = { s, p, id: o.id };
+      }
+    }
+    return best;
+  }
+  // A new road that goes across other roads gets a junction at each of them:
+  // all roads are on one level, so without a node the traffic of the two roads
+  // would drive through each other. Returns the number of junctions.
+  function joinCrossings(r) {
+    let made = 0;
+    for (let x; (x = firstCrossing(r)); made++) {
+      const n = splitRoad(roadIndex(x.id), x.p);
+      const i = S.roads.indexOf(r);
+      splitRoad(i, x.p, n);
+      r = S.roads[i + 1]; // the part after the junction
+    }
+    return made;
+  }
+  // Remove lane k of a road direction. Vehicles and stops stay on their lanes,
+  // whose numbers change; those on the removed lane go to the next lane.
+  function removeLane(r, side, k) {
+    const lanes = r[side];
+    lanes.splice(k, 1);
+    for (const o of [...S.vehicles, ...S.stops]) {
+      if (o.at.road !== r.id || dirOf(o.at) !== side) continue;
+      const at = o.lane || 0;
+      if (at > k || at >= lanes.length) o.lane = Math.max(0, at - 1);
+    }
+  }
   function deleteRoad(id) {
     const msgs = [];
     const uses = (ref) => ref && ref.road === id;
@@ -741,22 +806,42 @@
     }
     return { entries, exits };
   }
+  // Flows from every entry to every exit that has a route. The search here
+  // knows the roads, but not the lanes at the junctions (a bicycle on the kerb
+  // lane of an avenue cannot turn left), so the core checks the routes first.
   function autoDemand(cls, perEntry) {
     const { entries, exits } = boundaryRefs();
-    let made = 0;
     const graph = refGraph(cls);
-    edit(() => {
-      for (const e of entries) {
-        if (!refAllows(e, cls)) continue;
-        const { distTo } = routesFrom(e, cls, graph); // one search per entry
-        const targets = exits.filter((x) => x.road !== e.road && refAllows(x, cls) && distTo.has(refKey(x)));
-        for (const x of targets) {
-          S.flows.push({ class: cls, from: { ...e }, to: { ...x }, per_hour: Math.round((perEntry / targets.length) * 10) / 10 });
-          made++;
-        }
-      }
-    });
-    toast(made ? `Added ${made} ${cls} flows (${perEntry}/h from each entry).` : "No entry and exit pair found. Entries are road ends at nodes with one road.");
+    const pairs = [];
+    for (const from of entries) {
+      if (!refAllows(from, cls)) continue;
+      const { distTo } = routesFrom(from, cls, graph); // one search per entry
+      for (const to of exits) if (to.road !== from.road && refAllows(to, cls) && distTo.has(refKey(to))) pairs.push({ class: cls, from: { ...from }, to: { ...to }, per_hour: 0 });
+    }
+    if (!wasm || !pairs.length) { addDemand(pairs, cls, perEntry); return; }
+    const now = snapshot();
+    toast("Looking for the routes…", 60000);
+    // Only the roads and the new flows: other parts can have their own errors.
+    const probe = { ...emptyScenario(), nodes: S.nodes, roads: S.roads, flows: pairs };
+    const w = makeWorker(checkWorkerSource());
+    const end = (problems) => {
+      w.terminate();
+      if (snapshot() !== now) { toast("The scenario changed while the editor looked for routes. Press the button again."); return; }
+      const none = new Set();
+      for (const p of problems) { const m = /^flows\[(\d+)\]$/.exec(p.path); if (m && p.severity === "error") none.add(+m[1]); }
+      addDemand(pairs.filter((_, i) => !none.has(i)), cls, perEntry, none.size);
+    };
+    w.onmessage = (ev) => end(ev.data.report ? ev.data.report.problems : []);
+    w.onerror = (e) => { e.preventDefault(); end([]); };
+    w.postMessage({ seq: 0, module: wasm.module, text: JSON.stringify(probe), network: false });
+  }
+  function addDemand(flows, cls, perEntry, left = 0) {
+    const n = new Map(); // flows of each entry
+    for (const f of flows) n.set(refKey(f.from), (n.get(refKey(f.from)) || 0) + 1);
+    for (const f of flows) f.per_hour = Math.round((perEntry / n.get(refKey(f.from))) * 10) / 10;
+    if (flows.length) edit(() => S.flows.push(...flows));
+    toast(flows.length ? `Added ${flows.length} ${cls} flows (${perEntry}/h from each entry).` + (left ? ` ${left} pairs have no route for a ${cls}.` : "")
+      : "No entry and exit pair found. Entries are road ends at nodes with one road.");
   }
 
   // ------------------------------------------------------------ tools: pointer
@@ -907,7 +992,9 @@
       // A click near a road end gives that end node: it can be the start.
       if (n.id === a.id) { toast("A road must end at a different point from where it starts."); return; }
       const r = makeRoad(a, n, shape);
-      if (r) sel = { type: "road", i: S.roads.indexOf(r) };
+      // Refused: take back what this click did (a split); the street goes on.
+      if (!r) { S = JSON.parse(before); renderSide(); draw(); return; }
+      sel = { type: "road", i: S.roads.indexOf(r) };
       // The street is done: drag to move the camera, then click a node for the next one.
       draft = null;
     } else {
@@ -936,7 +1023,10 @@
   }
   function makeRoad(a, n, shape) {
     const r = addRoad(a, n, shape.length > 0);
-    if (r && shape.length) r.shape = shape.map((q) => [round(q[0]), round(q[1])]);
+    if (!r) return null;
+    if (shape.length) r.shape = shape.map((q) => [round(q[0]), round(q[1])]);
+    const made = joinCrossings(r);
+    if (made) toast(`Made ${made} junction${made > 1 ? "s" : ""} where the street crosses other streets.`);
     return r;
   }
   // Ramer-Douglas-Peucker simplification (tolerance in m).
@@ -973,7 +1063,8 @@
     }
     const mid = pts.slice(1, -1).filter((q) => dist(q, V(a.x, a.y)) > 2 && dist(q, V(b.x, b.y)) > 2);
     const r = makeRoad(a, b, mid.map((q) => [q.x, q.y]));
-    if (r) sel = { type: "road", i: S.roads.indexOf(r) };
+    if (!r) { S = JSON.parse(before); draw(); return; }
+    sel = { type: "road", i: S.roads.indexOf(r) };
     draft = null;
     commit(before);
   }
@@ -1290,13 +1381,13 @@
     ctx.save();
     ctx.globalAlpha = selected || bad ? 1 : 0.6;
     for (const ref of l.route) {
-      const r = roadById(ref.road);
-      if (!r) continue;
+      const r = roadById(ref.road), g = r && geo(r);
+      if (!g) continue;
       const lanes = lanesOf(ref);
       const k = Math.max(0, lanes.findIndex((x) => allows(x, l.class)));
-      const band = laneBands(r).find((b) => b.dir === dirOf(ref) && b.k === k);
-      if (!band) continue;
-      path(offsetPts(roadPts(r), -band.off));
+      const band = g.bands.findIndex((b) => b.dir === dirOf(ref) && b.k === k);
+      if (band < 0) continue;
+      path(lanePts(g)[band]);
       ctx.lineWidth = selected ? 4 : 2.5;
       ctx.strokeStyle = col;
       ctx.setLineDash([10, 5]);
@@ -1761,7 +1852,7 @@
         selectEl(l.type || "road", Object.entries(LANE_TYPES).map(([t, v]) => [t, v.label]), (v) => edit(() => { l.type = v; })),
         h("input", { type: "number", value: l.speed_kmh || "", placeholder: laneType(l).v, title: "speed km/h", onchange: (e) => edit(() => { const v = +e.target.value; if (v > 0) l.speed_kmh = v; else delete l.speed_kmh; }) }),
         h("input", { type: "number", value: l.width || "", placeholder: laneType(l).w, title: "width m", step: "0.05", onchange: (e) => edit(() => { const v = +e.target.value; if (v > 0) l.width = v; else delete l.width; }) }),
-        h("button", { title: "Remove lane", onclick: () => edit(() => lanes.splice(k, 1)), disabled: side === "forward" && lanes.length === 1 }, "×")));
+        h("button", { title: "Remove lane", onclick: () => edit(() => removeLane(r, side, k)), disabled: side === "forward" && lanes.length === 1 }, "×")));
     });
     out.push(h("button", { onclick: () => edit(() => lanes.push({ type: "road" })) }, "+ lane"));
     return out;
@@ -1919,7 +2010,7 @@
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   }
-  const fileName = () => (S.name || "scenario").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "scenario";
+  const fileName = () => String(S.name || "scenario").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "scenario";
   function openText(t, name) {
     let s;
     try { s = JSON.parse(t); } catch (e) { toast(`Cannot read ${name}: ${e.message}`, 5000); return; }
@@ -2050,6 +2141,8 @@
     // change event comes first.
     if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); if (e.target.blur) e.target.blur(); $("saveBtn").click(); return; }
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    // An object is in the hand: Undo or Delete now would take it away.
+    if (ptr && ptr.kind !== "pan" && ptr.kind !== "click") { e.preventDefault(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2104,6 +2197,6 @@
     setDrawMode: (v) => setDrawMode(v),
     get draft() { return draft; },
     // Internals for editor/test/editor.test.js.
-    internals: { LANE_TYPES, CLASSES, normalise, splitRoad, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
+    internals: { LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();

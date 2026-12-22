@@ -629,3 +629,65 @@ fn huge_coordinates_are_errors_not_panics() {
     s.rail_lines.push(rail(vec![[0.0, -50.0], [1e300, -50.0]]));
     assert_error(&s, "rail_lines[0].points", "within 10 000 km");
 }
+
+#[test]
+fn roads_that_meet_without_a_junction_are_warnings() {
+    let road = |id: &str, from: &str, to: &str| Road {
+        id: id.into(),
+        from: from.into(),
+        to: to.into(),
+        ..base().roads[0].clone()
+    };
+    let with = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        let mut s = base();
+        s.nodes.push(node("c", x0, y0));
+        s.nodes.push(node("d", x1, y1));
+        s.roads.push(road("q", "c", "d"));
+        s
+    };
+    // The street crosses "r" (y = 0, two lanes of 3.25 m on each side).
+    assert_warning(
+        &with(100.0, -80.0, 100.0, 80.0),
+        "roads[1]",
+        "meets road \"r\" at (100, 0)",
+    );
+    // It ends on the near lane of "r".
+    assert_warning(
+        &with(100.0, -80.0, 100.0, -2.0),
+        "roads[1]",
+        "without a junction",
+    );
+    // It ends beside "r", or passes its end.
+    for s in [
+        with(100.0, -80.0, 100.0, -9.0),
+        with(230.0, -80.0, 230.0, 80.0),
+    ] {
+        assert_eq!(warnings(&s), vec![], "no road is crossed");
+    }
+    // A junction at the crossing.
+    let mut s = with(100.0, -80.0, 100.0, 80.0);
+    s.nodes.push(node("m", 100.0, 0.0));
+    s.roads = vec![
+        road("r", "a", "m"),
+        road("r2", "m", "b"),
+        road("q", "c", "m"),
+        road("q2", "m", "d"),
+    ];
+    assert_eq!(warnings(&s), vec![]);
+    // Two streets of the same grid: one message with the number of roads.
+    let mut s = with(100.0, -80.0, 100.0, 80.0);
+    s.nodes.push(node("e", 0.0, 40.0));
+    s.nodes.push(node("f", 200.0, 40.0));
+    s.roads.insert(0, road("t", "e", "f"));
+    assert_warning(&s, "roads[2]", "(and 1 more road)");
+    // A road that goes round and crosses itself.
+    let mut s = base();
+    s.roads[0].shape = vec![
+        [120.0, 0.0],
+        [120.0, 60.0],
+        [60.0, 60.0],
+        [60.0, -60.0],
+        [200.0, -60.0],
+    ];
+    assert_warning(&s, "roads[0]", "meets itself at (60, 0)");
+}

@@ -22,7 +22,7 @@ use crate::car_following::time_to_cover;
 use crate::network::{ConflictKind, CrossingControl, LaneId, NodeControl, PathRef, Sign, Turn};
 use crate::rng::{keyed_u01, stream};
 use crate::signals::Aspect;
-use crate::sim::Simulation;
+use crate::sim::{Occ, Simulation};
 use crate::vehicle::VehicleId;
 
 /// Distance (m) up to which a stopped priority vehicle before a merge
@@ -31,6 +31,9 @@ const QUEUED_FOE_RANGE: f64 = 15.0;
 
 /// Request distance floor (m) of a movement that gives way.
 const YIELD_REQUEST_FLOOR: f64 = 3.0;
+
+/// Distance (m) to its connector of a vehicle that stands at the lane end.
+const AT_LINE: f64 = 1e-6;
 
 /// Time window during which a road user occupies a conflict area (s from now).
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +55,10 @@ const SNEAKER_WAIT: f64 = 5.0;
 /// Wait at the line (s) after which a vehicle that yields at a merge gets
 /// the next turn from the priority stream (zipper courtesy).
 const MERGE_COURTESY_WAIT: f64 = 12.0;
+
+/// A rider within this lateral distance (m) of its kerb position may turn to
+/// the near side without waiting for the kerb side to clear [D].
+const NEAR_TURN_KERB_TOLERANCE: f64 = 0.3;
 
 impl Simulation {
     /// Distance from the vehicle front to the start of connector `c`
@@ -82,7 +89,10 @@ impl Simulation {
         }
         let from = self.net.lanes[c].from_lane?;
         if v.lane == from && v.plan_next == Some(c) {
-            return Some(self.net.lanes[from].length - v.s);
+            // More than 0 also with the front exactly at the lane end (a car
+            // put down there): 0 or less means on the connector, and nobody
+            // would ever go past a car that is taken to be on it and waits.
+            return Some((self.net.lanes[from].length - v.s).max(AT_LINE));
         }
         None
     }
@@ -174,9 +184,9 @@ impl Simulation {
                     continue;
                 }
             }
-            // A vehicle whose exit is full cannot use the token (it would
-            // hold it while the vehicles that could move wait for it).
-            if best[node].is_none_or(|(w, _)| v.wait_time > w) && self.exit_room(id, c).is_some() {
+            // A vehicle that cannot go cannot use the token (it would hold
+            // it while the vehicles that could move wait for it).
+            if best[node].is_none_or(|(w, _)| v.wait_time > w) && !self.cannot_go(id, c) {
                 best[node] = Some((v.wait_time, id));
             }
         }
@@ -220,6 +230,17 @@ impl Simulation {
                     continue;
                 }
             }
+            // A bus or a tram before its stop on this link, or a truck before
+            // its delivery, stops first: a commit now would hold it in its
+            // lane (it could pass a stop in the next lane) and would block
+            // the others for the whole stop.
+            if d > 0.0 && self.stops_before_line(id) {
+                if v.committed.is_some() {
+                    self.vehicles[id].committed = None;
+                    self.release_reservation(id);
+                }
+                continue;
+            }
             let mut request = self.request_distance(id);
             // A movement that gives way decides at the line (gap acceptance):
             // a slow vehicle further back in the queue does not commit, or its
@@ -250,6 +271,22 @@ impl Simulation {
             if v.class.is_micro() && d > 0.0 && self.micro_must_let_pass(id, c) {
                 let need = v.v * v.v / (2.0 * d.max(0.05));
                 if !(v.v > 0.5 && need > v.driver.max_decel) {
+                    if v.committed.is_some() {
+                        self.vehicles[id].committed = None;
+                        self.release_reservation(id);
+                    }
+                    continue;
+                }
+            }
+            if v.class.is_micro() && d > 0.0 && self.near_turn_must_wait(id, c) {
+                // One that has committed and can no longer stop comfortably
+                // goes on.
+                let can_stop = if v.committed == Some(c) {
+                    d > 0.5 && v.v * v.v / (2.0 * (d - 0.5)) <= v.driver.idm_b
+                } else {
+                    v.v <= 0.5 || v.v * v.v / (2.0 * d.max(0.05)) <= v.driver.max_decel
+                };
+                if can_stop {
                     if v.committed.is_some() {
                         self.vehicles[id].committed = None;
                         self.release_reservation(id);
@@ -297,6 +334,16 @@ impl Simulation {
         }
     }
 
+    /// The vehicle is at a transit stop or a delivery, or has one ahead on its
+    /// link.
+    fn stops_before_line(&self, id: VehicleId) -> bool {
+        let v = &self.vehicles[id];
+        let link = self.net.lanes[v.lane].link;
+        v.transit.as_ref().is_some_and(|t| t.dwell.is_some())
+            || self.next_stop_on_link(id).is_some_and(|st| v.s <= st.pos + 0.5)
+            || v.delivery.as_ref().is_some_and(|d| d.until.is_some() || (Some(d.link) == link && v.s < d.s))
+    }
+
     /// Room on the exit lane of connector `c` for vehicle `id` (do not block
     /// the box): the exit lane must have room for me after all vehicles
     /// already on it or committed to it (jam storage), and a slow vehicle at
@@ -332,11 +379,11 @@ impl Simulation {
             .sum();
         // Reservations of vehicles that are still moving count the same way:
         // they flow through. Slow or stopped holders keep their full space.
-        let reserved_slow: f64 = self
-            .vehicles
+        let reserved_slow: f64 = self.reserved_by[exit]
             .iter()
-            .filter(|w| w.alive && w.id != id && w.v < jp.stop_speed.max(1.0))
-            .filter_map(|w| w.reservation.filter(|r| r.0 == exit).map(|r| r.1))
+            .map(|&u| &self.vehicles[u])
+            .filter(|w| w.id != id && w.v < jp.stop_speed.max(1.0))
+            .filter_map(|w| w.reservation.map(|r| r.1))
             .sum();
         // Vehicles in the meso model on the exit link use room too.
         let meso = self.net.lanes[exit].link.map_or(0.0, |l| self.meso_used_per_lane(l));
@@ -351,6 +398,17 @@ impl Simulation {
             }
         }
         Some(free)
+    }
+
+    /// Vehicle `id` cannot enter connector `c` now, whatever the vehicles that
+    /// wait at the other lines do: there is no room after it, or someone is in
+    /// the area that a truck or a bus sweeps there, or a rider has to let the
+    /// one beside it go first.
+    pub(crate) fn cannot_go(&self, id: VehicleId, c: LaneId) -> bool {
+        let v = &self.vehicles[id];
+        self.exit_room(id, c).is_none()
+            || (v.driver.heavy && !self.swept_clear(id, c))
+            || (v.class.is_micro() && (self.micro_must_let_pass(id, c) || self.near_turn_must_wait(id, c)))
     }
 
     /// Two riders side by side in one lane whose paths through the junction
@@ -383,6 +441,27 @@ impl Simulation {
             let they_cross = theirs != mine && crosses(theirs, o.lat, v.lat);
             i_cross && (!they_cross || o.veh < id)
         })
+    }
+
+    /// A rider who turns to the near side from a place away from the kerb
+    /// (after a late lane change) waits at the stop line while someone beside
+    /// it on the kerb side could ride on: turning now would cut across them.
+    /// It must not commit: the vehicles and persons that wait for a committed
+    /// rider can be the ones that the other rider waits for. Someone who stands
+    /// there and has to let this one pass (`micro_must_let_pass`) does not
+    /// count.
+    fn near_turn_must_wait(&self, id: VehicleId, c: LaneId) -> bool {
+        let v = &self.vehicles[id];
+        if self.net.lanes[c].turn != Turn::Near {
+            return false;
+        }
+        let kerb = self.kerb_lat(v.lane, v.driver.width);
+        let lets_me_pass = |o: &Occ| {
+            let w = &self.vehicles[o.veh];
+            let standing = o.main && o.micro && o.v < 0.5 && w.lane == v.lane && w.committed.is_none();
+            standing && w.plan_next.is_some_and(|wc| self.micro_must_let_pass(o.veh, wc))
+        };
+        (v.lat - kerb).abs() > NEAR_TURN_KERB_TOLERANCE && !self.lat_free_but(id, kerb, lets_me_pass)
     }
 
     /// Speed at which a vehicle counts as having "stopped" at its stop line:
@@ -515,6 +594,8 @@ impl Simulation {
                         && self.dist_to_connector(u, other).is_some_and(|d| d > 0.0)
                         && w.stopped_at_line
                         && (w.stop_time < my_t || (w.stop_time == my_t && u < id))
+                        // One that cannot go now does not hold up the others.
+                        && !self.cannot_go(u, other)
                     {
                         return false;
                     }

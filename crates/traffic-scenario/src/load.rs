@@ -17,6 +17,7 @@ use traffic_sim::view::ViewBridge;
 use traffic_sim::{NetworkBuilder, Params, Simulation};
 use traffic_view_api::find_overlaps;
 
+use crate::crossings::without_junction;
 use crate::format::*;
 
 /// Distance within which a pedestrian end point snaps to a sidewalk end (m).
@@ -164,6 +165,10 @@ fn lane_spec(l: &Lane) -> LaneSpec {
         spec = spec.with_width(w);
     }
     spec
+}
+
+pub(crate) fn lane_width(l: &Lane) -> f64 {
+    lane_spec(l).width
 }
 
 fn sign(s: Sign) -> traffic_sim::network::Sign {
@@ -845,6 +850,35 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
     }
     if pr.has_errors() {
         return Err(pr.0);
+    }
+    let node_at = |id: &str| {
+        let n = &s.nodes[node_idx[id]];
+        [n.x, n.y]
+    };
+    let road_pts = s.roads.iter().map(|r| {
+        let mut pts = vec![node_at(&r.from)];
+        pts.extend(r.shape.iter().copied());
+        pts.push(node_at(&r.to));
+        distinct(&pts)
+    });
+    for c in without_junction(&s.roads, road_pts.collect()) {
+        let more = match c.count - 1 {
+            0 => String::new(),
+            1 => " (and 1 more road)".into(),
+            n => format!(" (and {n} more roads)"),
+        };
+        let what = if c.other == c.road {
+            "itself".into()
+        } else {
+            format!("road \"{}\"", s.roads[c.other].id)
+        };
+        pr.warn(
+            format!("roads[{}]", c.road),
+            format!(
+                "meets {what} at ({:.0}, {:.0}){more} without a junction: road users drive through each other there. Use one node for both roads at that point",
+                c.at.x, c.at.y
+            ),
+        );
     }
 
     // ------------------------------------------------------------ network

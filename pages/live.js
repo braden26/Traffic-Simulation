@@ -24,8 +24,11 @@
     const text = () => new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.tl_out_ptr(), x.tl_out_len()));
     const panic = () => { try { return new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.tl_panic_ptr(), x.tl_panic_len())); } catch (e) { return ""; } };
     function frame() { x.tl_frame(); const f = text(); x.tl_stats(); return { type: "frame", frame: f, stats: text() }; }
-    onmessage = async (e) => {
-      const m = e.data;
+    // One message after the other: a control used while the module loads
+    // must wait for it.
+    let last = Promise.resolve();
+    onmessage = (e) => { last = last.then(() => handle(e.data)); };
+    async function handle(m) {
       try {
         if (m.cmd === "init") {
           const { instance } = await WebAssembly.instantiate(m.bytes, {});
@@ -53,7 +56,7 @@
           x.tl_set_demand(m.scale);
         } else if (m.cmd === "incident") {
           const n = x.tl_add_incident(m.x, m.y, m.whole ? 1 : 0);
-          postMessage({ type: "incident", n, error: n ? "" : JSON.parse(text()) });
+          postMessage({ type: "incident", n, whole: m.whole, error: n ? "" : JSON.parse(text()) });
         } else if (m.cmd === "clearIncidents") {
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
@@ -97,7 +100,7 @@
       } catch (err) {
         postMessage({ type: "error", message: String(err && err.message || err), panic: x ? panic() : "" });
       }
-    };`;
+    }`;
   let wasmBytes = null;
   function bytes() {
     if (!wasmBytes) {
@@ -204,7 +207,7 @@
       tripPending = false;
       if (m.id === tripId) { trip = m.trip ? JSON.parse(m.trip) : null; showTrip(); }
     } else if (m.type === "incident") {
-      $("incHint").textContent = m.n ? (m.n > 1 ? `Street closed: ${m.n} lanes blocked. Drivers choose other routes.` : "One lane blocked.")
+      $("incHint").textContent = m.n ? (m.whole ? `Street closed: ${m.n} lane${m.n > 1 ? "s" : ""} blocked. Drivers choose other routes.` : "One lane blocked.")
         : `Not placed: ${m.error}.`;
     } else if (m.type === "error") {
       $("drop").classList.remove("hidden");
@@ -304,7 +307,11 @@
   $("pickBtn").onclick = () => setTool(tool === "pick" ? null : "pick");
   $("addBtn").onclick = () => setTool(tool === "add" ? null : "add");
   $("addKind").onchange = () => setTool("add");
-  window.addEventListener("keydown", (e) => { if (e.key === "Escape" && tool) setTool(null); });
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (tool) setTool(null);
+    else if (incMode) setIncMode(incMode);
+  });
   // The road user under a world point in the frame on the screen.
   function agentAt(wx, wy) {
     const f = shownFrame();
@@ -688,7 +695,7 @@
   // Rain and snow change the drivers in the core (tl_weather). The page
   // draws the sky on the overlay: falling rain or snow, and at night a dark
   // tint with headlight beams and tail lights cut into it (own drawing).
-  $("weather").onchange = () => { if (worker && started) worker.postMessage({ cmd: "weather", kind: +$("weather").value }); };
+  $("weather").onchange = () => { if (worker) worker.postMessage({ cmd: "weather", kind: +$("weather").value }); };
   let drops = [], skyTs = null;
   // Darkness 0 (day) to 1 (night). By the clock: dark from 20:00 to 5:00,
   // with an hour of dusk and of dawn; day when the time of day is off.
@@ -817,7 +824,7 @@
     worker.postMessage(Object.assign({ cmd: "view" }, v));
   }
   $("fastModel").onchange = () => {
-    if (worker && started) worker.postMessage({ cmd: "fast", on: $("fastModel").checked ? 1 : 0 });
+    if (worker) worker.postMessage({ cmd: "fast", on: $("fastModel").checked ? 1 : 0 });
   };
 
   // ------------------------------------------------------------ statistics
@@ -825,7 +832,7 @@
     const last = hist[hist.length - 1];
     if (last && s.t - last.t < HIST_DT - 1e-6) return;
     const veh = s.cars + s.buses + s.trams + s.bikes + s.scooters + s.trucks;
-    hist.push({ t: s.t, veh, peds: s.pedestrians, speed: s.car_mean_speed * 3.6, stopped: s.cars_stopped_share,
+    hist.push({ t: s.t, veh, peds: s.pedestrians, speed: C.units === "mph" ? s.car_mean_speed / MPH : s.car_mean_speed * 3.6, stopped: s.cars_stopped_share,
       arrived: s.vehicles_arrived, factor: s.demand_factor });
     if (hist.length > HIST_KEEP) hist.shift();
     drawCharts();
@@ -913,7 +920,7 @@
   }
   function drawCharts() {
     drawChart("chartVeh", "veh", "#5aa9ff", "");
-    drawChart("chartSpeed", "speed", "#5fd38d", " km/h");
+    drawChart("chartSpeed", "speed", "#5fd38d", C.units === "mph" ? " mph" : " km/h");
     drawDay();
   }
 
@@ -1066,7 +1073,7 @@
   function setTod(keepClock) {
     const t = todSetting(keepClock);
     todStart.disabled = !t.on;
-    if (worker && started) worker.postMessage(Object.assign({ cmd: "tod" }, t));
+    if (worker) worker.postMessage(Object.assign({ cmd: "tod" }, t));
     showDemand();
   }
   todSel.onchange = () => setTod(true);

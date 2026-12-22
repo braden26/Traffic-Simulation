@@ -3,6 +3,7 @@
 
 use crate::car_following::acc as acc_model;
 use crate::sim::Simulation;
+use crate::transit::Stop;
 use crate::vehicle::VehicleId;
 
 impl Simulation {
@@ -127,6 +128,16 @@ impl Simulation {
                 t.next_stop += 1;
             }
         }
+    }
+
+    /// The next stop of a transit vehicle, if it is on the link where the
+    /// vehicle is.
+    pub(crate) fn next_stop_on_link(&self, id: VehicleId) -> Option<&Stop> {
+        let v = &self.vehicles[id];
+        let t = v.transit.as_ref()?;
+        let st = &self.stops[*self.lines[t.line].stops.get(t.next_stop)?];
+        let link = self.net.lanes[v.lane].link?;
+        (self.net.lanes[st.lane].link == Some(link)).then_some(st)
     }
 
     /// Skip the stops that vehicle `id` can no longer serve: the stop link is
