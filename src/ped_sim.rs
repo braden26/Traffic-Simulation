@@ -14,6 +14,84 @@ use crate::vehicle::DwellPhase;
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
 
+/// A pedestrian in the grid.
+#[derive(Clone, Copy)]
+struct Near {
+    id: usize,
+    pos: Vec2,
+    vel: Vec2,
+    radius: f64,
+}
+
+/// Pedestrians sorted by square cells, for the search of neighbours. The
+/// cells of a column (same x) follow each other, so the 3 x 3 cells around a
+/// point are 3 runs of `list`.
+struct PedGrid {
+    cell: f64,
+    x0: f64,
+    y0: f64,
+    nx: usize,
+    ny: usize,
+    /// First entry in `list` of each cell, and the end of the last.
+    start: Vec<u32>,
+    list: Vec<Near>,
+}
+
+impl PedGrid {
+    /// Most cells of a grid; a larger area gets larger cells.
+    const MAX_CELLS: f64 = 2e6;
+
+    fn new(peds: &[Ped], cell: f64) -> Self {
+        let live = || peds.iter().filter(|p| p.alive);
+        let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+        for p in live() {
+            lo = Vec2::new(lo.x.min(p.pos.x), lo.y.min(p.pos.y));
+            hi = Vec2::new(hi.x.max(p.pos.x), hi.y.max(p.pos.y));
+        }
+        if lo.x > hi.x {
+            (lo, hi) = (Vec2::ZERO, Vec2::ZERO);
+        }
+        let cells = ((hi.x - lo.x) / cell + 2.0) * ((hi.y - lo.y) / cell + 2.0);
+        let cell = cell * (cells / Self::MAX_CELLS).sqrt().max(1.0);
+        let (x0, y0) = ((lo.x / cell).floor(), (lo.y / cell).floor());
+        let nx = ((hi.x / cell).floor() - x0) as usize + 1;
+        let ny = ((hi.y / cell).floor() - y0) as usize + 1;
+        let mut g = PedGrid { cell, x0, y0, nx, ny, start: vec![0; nx * ny + 1], list: Vec::new() };
+        let at: Vec<usize> = live().map(|p| g.column(p.pos) as usize * ny + g.row(p.pos) as usize).collect();
+        for &c in &at {
+            g.start[c + 1] += 1;
+        }
+        for c in 0..nx * ny {
+            g.start[c + 1] += g.start[c];
+        }
+        let mut next = g.start.clone();
+        g.list = vec![Near { id: 0, pos: Vec2::ZERO, vel: Vec2::ZERO, radius: 0.0 }; at.len()];
+        for (p, &c) in live().zip(&at) {
+            g.list[next[c] as usize] = Near { id: p.id, pos: p.pos, vel: p.vel, radius: p.radius };
+            next[c] += 1;
+        }
+        g
+    }
+
+    fn column(&self, p: Vec2) -> i64 {
+        ((p.x / self.cell).floor() - self.x0) as i64
+    }
+
+    fn row(&self, p: Vec2) -> i64 {
+        ((p.y / self.cell).floor() - self.y0) as i64
+    }
+
+    /// The pedestrians in the 3 x 3 cells around `p` (a point in the grid).
+    fn around(&self, p: Vec2) -> impl Iterator<Item = &Near> {
+        let (c, r) = (self.column(p), self.row(p));
+        let (from, to) = ((r - 1).max(0) as usize, (r + 1).min(self.ny as i64 - 1) as usize);
+        ((c - 1).max(0) as usize..=(c + 1).min(self.nx as i64 - 1) as usize).flat_map(move |x| {
+            let (a, b) = (self.start[x * self.ny + from], self.start[x * self.ny + to + 1]);
+            &self.list[a as usize..b as usize]
+        })
+    }
+}
+
 impl Simulation {
     /// Poisson pedestrian flow (persons/h) between two walk nodes.
     pub fn add_ped_flow(&mut self, from: WalkNodeId, to: WalkNodeId, per_hour: f64, start: f64, end: f64) {
@@ -279,15 +357,6 @@ impl Simulation {
         if n == 0 {
             return;
         }
-        // Spatial hash grid.
-        let cell = pp.neighbour_radius.max(1.0);
-        let mut grid: crate::rng::FastMap<(i64, i64), Vec<usize>> = crate::rng::FastMap::default();
-        for p in &self.peds {
-            if p.alive {
-                let key = ((p.pos.x / cell).floor() as i64, (p.pos.y / cell).floor() as i64);
-                grid.entry(key).or_default().push(p.id);
-            }
-        }
         // Crossing permissions (sequential, deterministic).
         for pid in 0..n {
             if !self.peds[pid].alive {
@@ -330,14 +399,19 @@ impl Simulation {
                 self.peds[pid].committed = Some(x);
                 self.peds[pid].commit_time = self.time;
                 self.peds[pid].state = PedState::Walking;
-                // Make the commit visible to vehicles deciding later this step.
-                self.build_crossing_occ();
+                // Make the commit visible to the people who decide after
+                // this one (nobody has moved since `crossing_occ` was built).
+                if let Some(o) = self.crossing_occ[x].iter_mut().find(|o| o.ped == pid && !o.on) {
+                    o.committed = true;
+                    o.waiting = false;
+                }
             }
         }
         // Elevation of each pedestrian (on more than one level, people on
         // different levels do not interact).
         let ped_z: Vec<f64> = if self.net.has_levels { (0..n).map(|i| self.ped_z(i)).collect() } else { Vec::new() };
         // Forces.
+        let near = PedGrid::new(&self.peds, pp.neighbour_radius.max(1.0));
         let mut acc = vec![Vec2::ZERO; n];
         let mut hold: Vec<Option<f64>> = vec![None; n];
         for pid in 0..n {
@@ -350,33 +424,23 @@ impl Simulation {
             let len = edge.geom.length();
             // Local density in a 1.5 m radius.
             let mut count = 0usize;
-            let key = ((p.pos.x / cell).floor() as i64, (p.pos.y / cell).floor() as i64);
             let mut force = Vec2::ZERO;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    if let Some(list) = grid.get(&(key.0 + dx, key.1 + dy)) {
-                        for &j in list {
-                            if j == pid {
-                                continue;
-                            }
-                            let q = &self.peds[j];
-                            if !ped_z.is_empty() && (ped_z[j] - ped_z[pid]).abs() >= crate::network::LEVEL_SEPARATION {
-                                continue;
-                            }
-                            let dist = q.pos.distance(p.pos);
-                            if dist < 1.5 {
-                                count += 1;
-                            }
-                            if dist < 1e-9 {
-                                // Same point: push the two apart in opposite
-                                // directions (by id), so they can separate.
-                                let sgn = if pid < j { 1.0 } else { -1.0 };
-                                force = force + Vec2::new(sgn * 50.0 * (p.radius + q.radius), 0.0);
-                            } else if dist < pp.neighbour_radius {
-                                force = force + ttc_force(p.pos, p.vel, p.radius, q.pos, q.vel, q.radius, &pp);
-                            }
-                        }
-                    }
+            for q in near.around(p.pos) {
+                let j = q.id;
+                if j == pid || !ped_z.is_empty() && (ped_z[j] - ped_z[pid]).abs() >= crate::network::LEVEL_SEPARATION {
+                    continue;
+                }
+                let dist = q.pos.distance(p.pos);
+                if dist < 1.5 {
+                    count += 1;
+                }
+                if dist < 1e-9 {
+                    // Same point: push the two apart in opposite
+                    // directions (by id), so they can separate.
+                    let sgn = if pid < j { 1.0 } else { -1.0 };
+                    force = force + Vec2::new(sgn * 50.0 * (p.radius + q.radius), 0.0);
+                } else if dist < pp.neighbour_radius {
+                    force = force + ttc_force(p.pos, p.vel, p.radius, q.pos, q.vel, q.radius, &pp);
                 }
             }
             let fl = force.length();
@@ -545,9 +609,9 @@ impl Simulation {
                     // Only beside the crossing start: further back on a
                     // slanted sidewalk the offset along `t` is not a step
                     // onto the carriageway (it pushed people sideways).
-                    let near = (p.pos - start).dot(t.perp_left()).abs() <= ne.width / 2.0 + p.radius
+                    let beside = (p.pos - start).dot(t.perp_left()).abs() <= ne.width / 2.0 + p.radius
                         && p.pos.distance(start) <= strip + ne.width + edge.width;
-                    if strip.is_finite() && near {
+                    if strip.is_finite() && beside {
                         let excess = (p.pos - start).dot(t) - (strip - p.radius - 0.05).max(0.0);
                         if excess > 0.0 {
                             // At most walking speed per step: a corner edge
