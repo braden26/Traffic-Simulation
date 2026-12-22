@@ -68,7 +68,7 @@ fn run(people: f64, out_lanes: usize) -> (f64, f64, f64) {
 fn main() {
     let only = std::env::args().nth(1).and_then(|a| a.parse::<f64>().ok());
     for out in [1, 2] {
-        for people in [0.0, 250.0, 500.0, 1000.0, 1500.0, 2500.0] {
+        for people in [0.0, 250.0, 500.0, 1000.0, 1500.0, 2500.0, 4000.0] {
             if only.is_some_and(|o| o != people) {
                 continue;
             }

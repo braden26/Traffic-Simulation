@@ -632,6 +632,10 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         main_share: HashMap::new(),
     };
 
+    // Crosswalks of about 15 ft, usual on busy streets (3 m is too narrow for
+    // 1,000-2,000 people per hour) [D].
+    m.b.crossing_width = 4.5;
+
     // 1. Grid nodes: where an avenue and a street both reach the point.
     let ave_at = |i: usize, j: usize| (j > 0 && ave_blocks[i][j - 1].is_some()) || (j < nj - 1 && ave_blocks[i][j].is_some());
     let east_stub = |j: usize| EAST_STUBS.iter().find(|e| e.0 == STREETS[j].0).map(|e| e.1);

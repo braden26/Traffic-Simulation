@@ -15,6 +15,8 @@ use crate::vehicle::DwellPhase;
 /// down to this share [D].
 const SQUEEZE_AFTER: f64 = 2.0;
 const SQUEEZE_LEAST: f64 = 0.1;
+/// Speed of one who squeezes through, as a share of the free speed [D].
+const SQUEEZE_SPEED: f64 = 0.4;
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
 
@@ -459,9 +461,10 @@ impl Simulation {
             }
             // Somebody who gets no further in a crowd turns sideways and
             // squeezes through (else two crowds hold each other for ever).
-            force = force * (1.0 - (p.slow_time - SQUEEZE_AFTER) / SQUEEZE_AFTER).clamp(SQUEEZE_LEAST, 1.0);
+            let squeeze = ((p.slow_time - SQUEEZE_AFTER) / SQUEEZE_AFTER).clamp(0.0, 1.0);
+            force = force * (1.0 - squeeze * (1.0 - SQUEEZE_LEAST));
             let density = (count as f64 + 1.0) / (std::f64::consts::PI * 1.5 * 1.5);
-            let v_des_mag = p.v_pref * weidmann_factor(density, &pp);
+            let v_des_mag = p.v_pref * weidmann_factor(density, &pp).max(SQUEEZE_SPEED * squeeze);
             // Target point: lookahead along the path; stop at the kerb if the
             // next edge is an uncommitted crossing.
             let at_kerb_stop =

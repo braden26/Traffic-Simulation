@@ -851,3 +851,88 @@ pub(crate) fn ped_window(po: &crate::sim::PedOcc, b: f64, e: f64, len: f64) -> O
     let t_out = (ze - (s - po.radius)) / v;
     Some(Window { t_in, t_out: t_out.max(t_in) })
 }
+
+impl Simulation {
+    /// TEMP diagnostics.
+    pub fn why_waits(&self, id: VehicleId) -> String {
+        let v = &self.vehicles[id];
+        let mut s = String::new();
+        let c = if self.net.lanes[v.lane].is_connector() {
+            v.lane
+        } else if let Some(c) = v.plan_next {
+            c
+        } else {
+            return "no plan".into();
+        };
+        let conn = &self.net.lanes[c];
+        if let Some(g) = conn.signal_group {
+            s += &format!("{:?} ", self.signals.aspect(g));
+        }
+        if self.exit_room(id, c).is_none() {
+            let e = conn.to_lane.unwrap();
+            s += &format!(
+                "NOROOM(exit {e} len {:.0} reserved {:.1} by {:?} occ {:?}) ",
+                self.net.lanes[e].length,
+                self.reserved[e],
+                self.reserved_by[e],
+                self.occ[e].iter().map(|o| (o.veh, (o.pos * 10.0).round() / 10.0, (o.v * 10.0).round() / 10.0)).collect::<Vec<_>>()
+            );
+        }
+        if !self.swept_clear(id, c) {
+            s += "SWEPT ";
+        }
+        for k in &conn.conflicts {
+            let Some(mine) = self.vehicle_window(id, c, k.my_begin, k.my_end, true) else { continue };
+            match k.other {
+                PathRef::Lane(o) => {
+                    for u in self.users_of_connector(o) {
+                        if u != id {
+                            let w = &self.vehicles[u];
+                            let com = w.committed == Some(o) || self.dist_to_connector(u, o).is_some_and(|d| d <= 0.0);
+                            if let Some(win) = self.vehicle_window(u, o, k.other_begin, k.other_end, true) {
+                                if com && win.overlaps(&mine, 1.0) || k.i_yield && !com {
+                                    s += &format!(
+                                        "[{:?} veh{u} com{com} v{:.1} d{:.1} on{} {:?} t{:.1}] ",
+                                        w.class,
+                                        w.v,
+                                        self.dist_to_connector(u, o).unwrap_or(99.0),
+                                        w.lane == o,
+                                        k.kind,
+                                        win.t_in
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                PathRef::Crossing(x) => {
+                    let l = self.net.crossings[x].length;
+                    let (mut on, mut com, mut wait, mut slow) = (0, 0, 0, 0);
+                    for p in &self.crossing_occ[x] {
+                        if p.on || p.committed {
+                            if ped_window(p, k.other_begin, k.other_end, l).is_some_and(|w| w.overlaps(&mine, 1.0)) {
+                                if p.on {
+                                    on += 1;
+                                    if self.peds[p.ped].slow_time > 1.0 {
+                                        slow += 1;
+                                    }
+                                } else {
+                                    com += 1
+                                }
+                            }
+                        } else if p.waiting {
+                            wait += 1;
+                        }
+                    }
+                    if on + com + wait > 0 {
+                        s += &format!(
+                            "(x{x} on{on} slow{slow} com{com} wait{wait} g{:?}) ",
+                            self.net.crossings[x].signal_group.map(|g| self.signals.aspect(g))
+                        );
+                    }
+                }
+            }
+        }
+        s
+    }
+}
