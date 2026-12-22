@@ -14,6 +14,7 @@
 //! truck.
 use super::blockers::ENTRY_ROOM;
 use super::Simulation;
+use crate::network::LinkId;
 use crate::rng::SplitMix64;
 use crate::vehicle::{Delivery, VehicleClass, VehicleId};
 
@@ -31,6 +32,11 @@ const ROOM_AFTER: f64 = 20.0;
 const PICK_UP: (f64, f64, f64) = (48.0, 0.95, 300.0);
 const DROP_OFF: (f64, f64, f64) = (11.0, 1.47, 180.0);
 const DELIVERY_STREAM: u64 = 0x4B45_5242;
+const ADDRESS_STREAM: u64 = 0x4144_4452;
+/// Share of the passenger stops at an address that are in a travel lane: no
+/// count for Midtown (Seattle 7-26 %, but the Midtown kerb is full: 104 % in
+/// Midtown East) [D].
+const STOPS_IN_LANE: f64 = 0.6;
 
 impl Simulation {
     /// Share (0-1) of trucks that double-park once for a delivery.
@@ -46,6 +52,34 @@ impl Simulation {
     /// let passengers in or out (taxis and for-hire cars).
     pub fn set_passenger_stops(&mut self, share: f64) {
         self.passenger_share = share.clamp(0.0, 1.0);
+    }
+
+    /// The addresses of the passengers, as links with weights. The cars of
+    /// `set_passenger_stops` then drive to an address on their way (a trip
+    /// with two parts), and 60 % of them stop there in the lane; the others
+    /// find free kerb space, which the model does not hold. With no address
+    /// (the default) all of them stop somewhere on their direct way.
+    pub fn set_addresses(&mut self, weights: &[(LinkId, f64)]) {
+        let mut sum = 0.0;
+        self.addresses = weights
+            .iter()
+            .filter(|w| w.1 > 0.0)
+            .map(|&(l, w)| {
+                sum += w;
+                (l, sum)
+            })
+            .collect();
+    }
+
+    /// Address that the new trip `key` goes to on its way, if any.
+    pub(crate) fn address_for(&self, class: VehicleClass, key: u64) -> Option<LinkId> {
+        let &(_, sum) = self.addresses.last()?;
+        let mut rng = SplitMix64::keyed(&[self.seed, ADDRESS_STREAM, key]);
+        if class != VehicleClass::Car || rng.unit() >= self.passenger_share {
+            return None;
+        }
+        let at = rng.unit() * sum;
+        self.addresses.get(self.addresses.partition_point(|a| a.1 <= at)).map(|a| a.0)
     }
 
     pub fn passenger_stops(&self) -> f64 {
@@ -68,7 +102,7 @@ impl Simulation {
     }
 
     /// Plan a delivery for a new vehicle `id` (trucks only, by share).
-    pub(crate) fn plan_delivery(&mut self, id: VehicleId) {
+    pub(crate) fn plan_delivery(&mut self, id: VehicleId, via: Option<LinkId>) {
         let v = &self.vehicles[id];
         let (share, min_lanes) = match v.class {
             VehicleClass::Truck => (self.kerb_share, 2),
@@ -80,7 +114,10 @@ impl Simulation {
         }
         let mask = v.class.mask();
         let mut rng = SplitMix64::keyed(&[self.seed, DELIVERY_STREAM, v.agent_key]);
-        if rng.unit() >= share {
+        // With addresses, the trip has its stop already (`address_for`), and
+        // a part of the cars finds free kerb space there.
+        let by_address = v.class == VehicleClass::Car && !self.addresses.is_empty();
+        if rng.unit() >= if by_address { STOPS_IN_LANE } else { share } || (by_address && via.is_none()) {
             return;
         }
         // Where on a lane of length `len` the front stops: a bus or truck
@@ -95,6 +132,7 @@ impl Simulation {
         let cands: Vec<usize> = inner
             .iter()
             .copied()
+            .filter(|&l| !by_address || via == Some(l))
             .filter(|&l| {
                 let lanes = &self.net.links[l].lanes;
                 lanes.iter().filter(|&&q| self.net.lanes[q].allows(mask)).count() >= min_lanes && self.net.lanes[lanes[0]].allows(mask) && {

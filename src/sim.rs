@@ -125,6 +125,8 @@ struct SpawnReq {
     class: VehicleClass,
     route: Vec<LinkId>,
     line: Option<LineId>,
+    /// Link of the address where a passenger gets in or out on the way.
+    via: Option<LinkId>,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +204,8 @@ pub struct Simulation {
     kerb_share: f64,
     /// Share of cars that stop in the kerb lane for passengers.
     passenger_share: f64,
+    /// Addresses of passengers: links with the sum of the weights up to each.
+    addresses: Vec<(LinkId, f64)>,
     /// Incidents and trucks on their delivery stop (with `occ`).
     blockers: Vec<blockers::Blocker>,
     /// Lanes with an incident close to their start.
@@ -264,6 +268,7 @@ impl Simulation {
             zone_limits: Vec::new(),
             kerb_share: 0.0,
             passenger_share: 0.0,
+            addresses: Vec::new(),
             blockers: Vec::new(),
             entry_blocked: Vec::new(),
             reach,
@@ -418,7 +423,7 @@ impl Simulation {
     pub fn dispatch(&mut self, line: LineId) {
         let l = &self.lines[line];
         let origin = l.route[0];
-        self.spawn_queue[origin].push_back(SpawnReq { class: l.class, route: l.route.clone(), line: Some(line) });
+        self.spawn_queue[origin].push_back(SpawnReq { class: l.class, route: l.route.clone(), line: Some(line), via: None });
     }
 
     // ------------------------------------------------------------------
@@ -562,8 +567,17 @@ impl Simulation {
 
     fn queue_trip(&mut self, class: VehicleClass, origin: LinkId, dest: LinkId) {
         let key = self.next_key;
-        match route(&self.net, &self.travel_times, &self.params.routing, class.mask(), origin, dest, self.seed, key) {
-            Some(r) => self.spawn_queue[origin].push_back(SpawnReq { class, route: r, line: None }),
+        let find = |a: LinkId, b: LinkId| route(&self.net, &self.travel_times, &self.params.routing, class.mask(), a, b, self.seed, key);
+        // Some cars go to an address on the way (see `kerb`).
+        let via = self.address_for(class, key).filter(|&a| a != origin && a != dest);
+        let by_address = via.and_then(|a| {
+            let (mut r, on) = (find(origin, a)?, find(a, dest)?);
+            r.extend(&on[1..]);
+            Some(r)
+        });
+        let via = via.filter(|_| by_address.is_some());
+        match by_address.or_else(|| find(origin, dest)) {
+            Some(r) => self.spawn_queue[origin].push_back(SpawnReq { class, route: r, line: None, via }),
             None => self.stats.unroutable += 1,
         }
         self.next_key += 1;
@@ -661,7 +675,7 @@ impl Simulation {
         self.stats.spawned += 1;
         let pn = self.next_on_route(id, lane, 0);
         self.vehicles[id].plan_next = pn;
-        self.plan_delivery(id);
+        self.plan_delivery(id, req.via);
         self.push_occ(id);
     }
 
@@ -1769,7 +1783,7 @@ impl Simulation {
         self.next_key += 1;
         let mut rng = SplitMix64::keyed(&[self.seed, stream::SPAWN_PARAMS, key]);
         let driver = Driver::sample(class, &self.params, &mut rng);
-        self.insert_vehicle(SpawnReq { class, route, line: None }, driver, lane, v, key);
+        self.insert_vehicle(SpawnReq { class, route, line: None, via: None }, driver, lane, v, key);
         let id = self.vehicles.iter().rposition(|x| x.alive && x.agent_key == key).unwrap();
         self.vehicles[id].s = s.max(self.vehicles[id].driver.length);
         self.rebuild_occupancy();

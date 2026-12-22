@@ -597,6 +597,8 @@ fn street_walkers(num: u32, i: usize) -> f64 {
     block * if matches!(num, 34 | 42 | 57) { 1.25 } else { 1.0 }
 }
 
+/// Passenger stops per car trip (see step 10).
+const PASSENGER_STOP_SHARE: f64 = 0.7;
 /// Share of trucks that double-park once for a delivery (doc 06 Section
 /// 2.6: about 40 % of commercial vehicles park where they may not).
 pub const DOUBLE_PARK_SHARE: f64 = 0.4;
@@ -1175,6 +1177,15 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
             flows.push((if r == 2 { VehicleClass::EScooter } else { VehicleClass::Bicycle }, e, x, if r == 2 { 10.0 } else { 25.0 } * k));
         }
     }
+    // Taxis and for-hire cars: about 9,000 pick-ups and drop-offs per hour
+    // (TLC, May 2026, 12-14 h) for about 12,500 cars at scale 1.0. The
+    // addresses are on all streets and avenues inside the area, by length.
+    let inside = |l: &crate::network::Link| {
+        !entries.contains(&l.id) && !exits.contains(&l.id) && l.sidewalk > 0.0 && sim.net.lanes[l.lanes[0]].length >= 45.0
+    };
+    let addresses: Vec<(LinkId, f64)> = sim.net.links.iter().filter(|l| inside(l)).map(|l| (l.id, sim.net.lanes[l.lanes[0]].length)).collect();
+    sim.set_addresses(&addresses);
+    sim.set_passenger_stops(PASSENGER_STOP_SHARE);
     for (class, e, x, rate) in flows {
         if rate > 0.0 {
             sim.add_flow(class, e, x, rate, 0.0, until);
