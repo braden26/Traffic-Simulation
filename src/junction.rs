@@ -52,6 +52,9 @@ impl Window {
 /// may still go on amber (a "sneaker", HCM).
 const SNEAKER_WAIT: f64 = 5.0;
 
+/// Waiting time (s) at a signal after which a driver gets the last free
+/// place in the lane after the junction: about two cycles [D].
+const STARVED_WAIT: f64 = 180.0;
 /// Wait at the line (s) after which a vehicle that yields at a merge gets
 /// the next turn from the priority stream (zipper courtesy).
 const MERGE_COURTESY_WAIT: f64 = 12.0;
@@ -653,6 +656,21 @@ impl Simulation {
                         {
                             return false;
                         }
+                        // A foe that several green lights did not let into the
+                        // lane we both merge into, because it was full each
+                        // time (the queue of the main road, which fills it
+                        // again at its own green): the last free place in
+                        // it is for the foe, also when its light is red now.
+                        if k.kind == ConflictKind::Merge
+                            && control == NodeControl::Signal
+                            && w.committed.is_none()
+                            && w.v < 0.5
+                            && w.wait_time > STARVED_WAIT.max(v.wait_time)
+                            && free < need_space + w.driver.length + w.driver.idm_s0
+                            && self.dist_to_connector(u, o).is_some_and(|d| d > 0.0 && d < 3.0 + self.net.lanes[w.lane].stop_back)
+                        {
+                            return false;
+                        }
                         // Merge courtesy (zipper) at a signal: a yielding foe
                         // that has waited at its line for long goes next.
                         // Without it a steady stream (cars that turn into a
@@ -824,7 +842,8 @@ pub fn driver_yield_probability(
 pub(crate) fn ped_window(po: &crate::sim::PedOcc, b: f64, e: f64, len: f64) -> Option<Window> {
     // Progress along the walking direction.
     let (s, zb, ze) = if po.dir > 0.0 { (po.s, b, e) } else { (len - po.s, len - e, len - b) };
-    let v = po.speed.max(0.5);
+    // Speed 0: held between two lanes, stays there for now.
+    let v = if po.speed > 0.0 { po.speed.max(0.5) } else { 0.01 };
     if s - po.radius >= ze {
         return None; // past the zone
     }

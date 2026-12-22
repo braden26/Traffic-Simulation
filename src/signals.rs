@@ -118,15 +118,19 @@ impl Controller {
         self.ending_groups().iter().map(|&g| self.ped_clear_of(g)).fold(0.0, f64::max)
     }
 
+    /// Pedestrian clearance (s) at the end of phase `i` in the fixed-time
+    /// cycle. The vehicles of the phase stay green in it.
+    pub fn phase_clearance(&self, i: usize) -> f64 {
+        let next = &self.phases[(i + 1) % self.phases.len()].groups;
+        self.phases[i].groups.iter().filter(|g| !next.contains(g)).map(|&g| self.ped_clear_of(g)).fold(0.0, f64::max)
+    }
+
     pub fn cycle_time(&self) -> f64 {
         // Fixed-time cycle: green + transitions of each phase (approximate:
         // uses the clearance of ending pedestrian groups for each step).
         let mut t = 0.0;
         for i in 0..self.phases.len() {
-            let j = (i + 1) % self.phases.len();
-            let nxt = &self.phases[j].groups;
-            let ped = self.phases[i].groups.iter().filter(|g| !nxt.contains(g)).map(|&g| self.ped_clear_of(g)).fold(0.0, f64::max);
-            t += self.phases[i].green + ped + self.yellow + self.all_red.max(self.red_amber);
+            t += self.phases[i].green + self.phase_clearance(i) + self.yellow + self.all_red.max(self.red_amber);
         }
         t
     }

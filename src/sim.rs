@@ -19,6 +19,7 @@
 //! `transit_sim.rs` (dwell) and `safety.rs` (counters).
 
 use crate::car_following::{acc as acc_model, acc_with_free, ballistic, iidm_free, Idm};
+use crate::geom::Vec2;
 use crate::network::{modes, CrossingId, LaneId, LaneKind, LinkId, ModeMask, Network, PathRef, Structure};
 use crate::params::Params;
 use crate::pedestrian::{Ped, PedId};
@@ -29,7 +30,7 @@ use crate::signals::{Aspect, Controller, GroupDemand, Signals};
 use crate::transit::{Line, LineId, Stop, StopId};
 use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 mod blockers;
 mod kerb;
@@ -458,6 +459,16 @@ impl Simulation {
         }
     }
 
+    /// Vehicles that wait outside the network for room on their entry link.
+    pub fn waiting_to_enter(&self) -> usize {
+        self.spawn_queue.iter().map(VecDeque::len).sum()
+    }
+
+    /// Vehicles that wait outside for room on entry link `link`.
+    pub fn waiting_at(&self, link: LinkId) -> usize {
+        self.spawn_queue[link].len()
+    }
+
     /// Vehicles on their trip: in the micro model, in meso queues and in
     /// the player's hand.
     pub fn active_vehicles(&self) -> usize {
@@ -717,19 +728,8 @@ impl Simulation {
             if v.s - v.driver.length < z {
                 let (front, _) = self.net.lane_pose(v.lane, v.s, v.lat);
                 let (rear, _) = self.net.lane_pose(v.lane, (v.s - v.driver.length).max(0.0), v.lat);
-                let g = &self.net.lanes[other].geom;
-                let ((sf, lf), (sr, lr)) = (g.project(front), g.project(rear));
-                let (lo, hi) = (sf.min(sr), sf.max(sr));
-                let k = -self.net.kerb_sign();
-                self.occ[other].push(Occ {
-                    pos: hi,
-                    len: (hi - lo).max(0.5),
-                    lat: k * (lf + lr) / 2.0,
-                    width: v.driver.width + (lf - lr).abs(),
-                    main: false,
-                    diverge: true,
-                    ..base
-                });
+                let e = self.sibling_occ(base, other, front, rear, v.driver.width);
+                self.occ[other].push(e);
             }
         }
         // Tails: the body may extend back over up to two previous lanes.
@@ -744,17 +744,34 @@ impl Simulation {
             let e = Occ { pos: v.s + offset, main: false, ..base };
             self.occ[*t].push(e);
             // A rear end still in the start zone of a diverging connector also
-            // occupies the sibling connector (measured from that lane's end).
+            // occupies the sibling connector: the part of the body from the
+            // rear to the end of this lane, in the frame of the sibling.
             for &(other, z) in &self.net.lanes[*t].diverge {
                 if back + tl < z {
                     let (end, _) = self.net.lane_pose(*t, tl, v.lat);
-                    let (s_o, left) = self.net.lanes[other].geom.project(end);
-                    let lat_o = -self.net.kerb_sign() * left;
-                    let pos = s_o + (v.s + offset - tl);
-                    self.occ[other].push(Occ { pos, lat: lat_o, main: false, diverge: true, ..base });
+                    let (rear, _) = self.net.lane_pose(*t, (back + tl).max(0.0), v.lat);
+                    let e = self.sibling_occ(base, other, end, rear, v.driver.width);
+                    self.occ[other].push(e);
                 }
             }
             back += tl;
+        }
+    }
+
+    /// Entry of a body (from `rear` to `front`) in the start zone of the
+    /// sibling connector `other`. It covers the projections of both ends.
+    fn sibling_occ(&self, base: Occ, other: LaneId, front: Vec2, rear: Vec2, width: f64) -> Occ {
+        let g = &self.net.lanes[other].geom;
+        let ((sf, lf), (sr, lr)) = (g.project(front), g.project(rear));
+        let (lo, hi) = (sf.min(sr), sf.max(sr));
+        Occ {
+            pos: hi,
+            len: (hi - lo).max(0.5),
+            lat: -self.net.kerb_sign() * (lf + lr) / 2.0,
+            width: width + (lf - lr).abs(),
+            main: false,
+            diverge: true,
+            ..base
         }
     }
 
@@ -1566,16 +1583,25 @@ impl Simulation {
     /// A vehicle stopped near the end of a lane that has no connector to the
     /// next link of its route (the mandatory lane change failed, for example
     /// in a jam where two drivers need to swap lanes). [D] after
-    /// `stranded_wait` seconds it gives up the lane change.
+    /// `stranded_wait` seconds it gives up the lane change. The first
+    /// vehicle at a green light holds up the lane behind it, so it goes
+    /// on after `STRANDED_AT_GREEN` seconds.
     fn is_stranded(&self, id: VehicleId) -> bool {
+        const STRANDED_AT_GREEN: f64 = 4.0;
         let v = &self.vehicles[id];
         let l = &self.net.lanes[v.lane];
-        !l.is_connector()
-            && v.transit.is_none()
-            && !v.is_last_link()
-            && v.lc_from.is_none()
-            && l.length - v.s < 30.0
-            && v.stuck_time > self.params.mobil.stranded_wait
+        if l.is_connector() || v.transit.is_some() || v.is_last_link() || v.lc_from.is_some() || l.length - v.s > 30.0 {
+            return false;
+        }
+        let holds_up_green = || {
+            let m = v.class.mask();
+            l.length - v.s < l.stop_back + 6.0
+                && l.next.iter().any(|&c| {
+                    let c = &self.net.lanes[c];
+                    c.allows(m) && c.signal_group.is_some_and(|g| self.signals.aspect(g) == Aspect::Green)
+                })
+        };
+        v.stuck_time > self.params.mobil.stranded_wait || v.stuck_time > STRANDED_AT_GREEN && holds_up_green()
     }
 
     /// New route that starts with a connector from the current lane.
@@ -1583,15 +1609,46 @@ impl Simulation {
     /// route by current travel times wins.
     fn reroute_from_lane(&mut self, id: VehicleId) -> bool {
         let m = self.vehicles[id].class.mask();
-        let cands = self.links_after_lane(id, |_| true);
+        // Not over a turn that an incident closes.
+        let cands = self.links_after_lane(id, |c| {
+            self.net.lanes[c]
+                .to_lane
+                .is_some_and(|t| !self.entry_blocked.contains(&t) && self.net.lanes[t].link.is_some_and(|l| !self.link_closed(l)))
+        });
         if self.reroute_over(id, &cands) {
             return true;
         }
-        // No route to the destination from any reachable link (for example
-        // all of them leave the network): take an exit link and leave there.
-        let Some(&exit) = cands.iter().find(|&&l| self.net.successor_links(l, m).is_empty()) else { return false };
-        self.go_on_with(id, vec![exit]);
+        // No route to the destination from any reachable link (turn bans, or
+        // all of the links leave the network): take the way to the exit with
+        // the fewest links and leave there. A driver who stood here for ever
+        // would block the lane.
+        let Some(way) = self.way_out(m, &cands) else { return false };
+        self.go_on_with(id, way);
         true
+    }
+
+    /// The links from one of `starts` to the first link with no link after it.
+    fn way_out(&self, m: ModeMask, starts: &[LinkId]) -> Option<Vec<LinkId>> {
+        let mut came: HashMap<LinkId, Option<LinkId>> = starts.iter().map(|&l| (l, None)).collect();
+        let mut queue: VecDeque<LinkId> = starts.iter().copied().collect();
+        while let Some(l) = queue.pop_front() {
+            let next = self.net.successor_links(l, m);
+            if next.is_empty() {
+                let mut way = vec![l];
+                while let Some(before) = came[way.last().unwrap()] {
+                    way.push(before);
+                }
+                way.reverse();
+                return Some(way);
+            }
+            for n in next {
+                came.entry(n).or_insert_with(|| {
+                    queue.push_back(n);
+                    Some(l)
+                });
+            }
+        }
+        None
     }
 
     /// A driver who has stood at the stop line for a long time because the

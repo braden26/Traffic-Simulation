@@ -685,3 +685,13 @@ fn committed_near_turn_rider_does_not_hold_when_it_cannot_stop() {
     let v = &sim.vehicles[rider];
     assert!(v.a >= -v.driver.idm_b - 1e-9, "a {:.2} (comfortable {:.2})", v.a, v.driver.idm_b);
 }
+
+/// Every trip of the demonstration city has a route: riders on the arterial
+/// keep to the kerb lane and got destinations that need a left turn.
+#[test]
+fn demo_city_trips_all_have_a_route() {
+    let mut city = scenarios::demo_city(Params::default(), 3, 1e6);
+    city.sim.run_for(1200.0);
+    assert_eq!(city.sim.stats.unroutable, 0);
+    assert_safe(&city.sim, "demo city");
+}

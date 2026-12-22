@@ -35,6 +35,8 @@ fn pick_up_and_put_down_a_car_and_a_person() {
     assert!(g.sim.pick_up(car).is_err(), "twice");
     assert_eq!((g.sim.active_vehicles(), g.sim.active_peds()), (veh0, ped0), "held road users still count");
     g.sim.step();
+    // (A car can come or go in this step.)
+    let (veh0, ped0) = (g.sim.active_vehicles(), g.sim.active_peds());
     let f = frame_snapshot(&g.sim);
     assert!(!f.agents.iter().any(|a| a.id == car || a.id == person), "held road users are not on the map");
     // Far from every street: refused, still in the hand.

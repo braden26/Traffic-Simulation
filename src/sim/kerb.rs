@@ -10,7 +10,9 @@
 //! on their route (the others are taken to find legal kerb space, which the
 //! model does not hold). Only on links with two or more lanes for trucks
 //! (on a one-lane street a double-parked truck would block every vehicle
-//! for its whole stop) and 60 m or longer.
+//! for its whole stop) that have room for others behind and ahead of the
+//! truck.
+use super::blockers::ENTRY_ROOM;
 use super::Simulation;
 use crate::network::modes;
 use crate::rng::SplitMix64;
@@ -21,6 +23,8 @@ use crate::vehicle::{Delivery, VehicleClass, VehicleId};
 const DWELL_MEDIAN: f64 = 600.0;
 const DWELL_SIGMA: f64 = 1.3054;
 const DWELL_MAX: f64 = 3600.0;
+/// Free lane (m) between the truck and the stop line.
+const ROOM_AFTER: f64 = 20.0;
 const DELIVERY_STREAM: u64 = 0x4B45_5242;
 
 impl Simulation {
@@ -56,6 +60,12 @@ impl Simulation {
         if rng.unit() >= self.kerb_share {
             return;
         }
+        // Where on a lane of length `len` the front stops: a bus or truck
+        // that comes behind has room on the link (else it stands in the
+        // junction and cannot change lanes), and a driver who turns at the
+        // end of the street has room to come back into the kerb lane. [D]
+        let truck = v.driver.length;
+        let spots = |len: f64| ((0.3 * len).max(truck + ENTRY_ROOM), (0.7 * len).min(len - ROOM_AFTER));
         // Links of the route, not the first or the last, with room (none
         // for a route of one or two links).
         let inner = v.route.get(1..v.route.len().saturating_sub(1)).unwrap_or(&[]);
@@ -66,7 +76,10 @@ impl Simulation {
                 let lanes = &self.net.links[l].lanes;
                 lanes.iter().filter(|&&q| self.net.lanes[q].allows(modes::TRUCK)).count() >= 2
                     && self.net.lanes[lanes[0]].allows(modes::TRUCK)
-                    && self.net.lanes[lanes[0]].length >= 60.0
+                    && {
+                        let (from, to) = spots(self.net.lanes[lanes[0]].length);
+                        from <= to
+                    }
             })
             .collect();
         if cands.is_empty() {
@@ -74,7 +87,8 @@ impl Simulation {
         }
         let link = cands[(rng.unit() * cands.len() as f64) as usize % cands.len()];
         let len = self.net.lanes[self.net.links[link].lanes[0]].length;
-        let s = len * rng.uniform(0.3, 0.7);
+        let (from, to) = spots(len);
+        let s = rng.uniform(from, to);
         let z = rng.normal();
         let dwell = (DWELL_MEDIAN * (DWELL_SIGMA * z).exp()).min(DWELL_MAX);
         self.vehicles[id].delivery = Some(Delivery { link, s, dwell, until: None });

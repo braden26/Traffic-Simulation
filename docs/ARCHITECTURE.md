@@ -67,7 +67,7 @@ part treats s0 as free space and would overshoot with a large s0).
 
 Calibration (pass 7 registry asks to calibrate T and a): city car T mean 1.0 s,
 a mean 1.6 m/s^2. Results with the pass 7 changes: saturation flow
-1,837 veh/h/ln (1.96 s headway, `signal_saturation_flow`; 1,849 veh/h/ln
+1,837 veh/h/ln (1.96 s headway, `signal_saturation_flow`; 1,862 veh/h/ln
 with the speed spread below, `examples/calibrate.rs`), first-vehicle mean
 acceleration 0-40 km/h 1.47 m/s^2 (field data 1.44-1.53,
 `queue_start_acceleration_matches_field_data`).
@@ -77,14 +77,17 @@ the "Agents" (2008) sets. Time-gap drift: OU process around the driver's mean
 T, tau 30 s, SD 0.15 s, range 0.5-1.9 s (Jiang et al. 2014; tau and SD [D]).
 
 Desired speed (cars): v0 = min(limit x v0_factor, v_max). v0_factor is drawn
-per driver from N(1.04, 0.19) truncated to 0.6-1.6 (resampled, not clamped),
-times the type factor (timid 0.9, aggressive 1.1). Fitted to free-flow speed
-surveys on US arterials: NHTSA NTSS 2009 (DOT HS 811 638) and NTSS III 2015
-give 56-60 % of drivers above the limit, 31-37 % more than 5 mph above and
-13-19 % more than 10 mph above; NHTSA HS 810 849 gives an SD of 6.5-8.9 mph
-on 35 mph streets. The fit gives 58 % / 33 % / 14 % and an SD of 7.7 mph at
-a 40 mph limit [V, fitted]. A driver's factor also drifts slowly about its
-own mean (`Params.speed_drift`: OU, tau 60 s, SD 0.03, within 3 SD) [D].
+per driver from N(1.04, 0.135) truncated to 0.75-1.4 (resampled, not
+clamped), times the type factor (timid 0.9, aggressive 1.1). With the drift
+below the SD is 14 % of the mean: 3.6 mph at a 25 mph limit, 5.0 mph at
+35 mph. MnDOT 2023-22 ("Impact of Speed Limit Changes on Urban Streets")
+measured an SD of 3.2-6.4 mph at a site, typically 4.7 mph, at means of
+20-35 mph [V, fitted]. The mean, 1.04, agrees with the NHTSA surveys (NTSS
+2009, DOT HS 811 638; NTSS III 2015: 56-60 % of drivers above the limit; the
+model gives 61 %). Before, the SD was 0.19, fitted to the tails of these
+national surveys. They pool many streets, so that SD also held the
+differences between streets, and the cars of one street differed too much.
+A driver's factor also drifts slowly about its own mean (`Params.speed_drift`: OU, tau 60 s, SD 0.03, within 3 SD) [D].
 
 Demand: `Simulation::set_demand_scale(k)` multiplies all flow rates
 (`add_flow`, `add_ped_flow`) from the next step, also while the run goes on
@@ -165,12 +168,13 @@ Check: `tests/zones.rs` (20 mph on a 30 mph street: mean 12.0 -> 8.0 ->
 
 Kerb deliveries (`src/sim/kerb.rs`, doc 06 Section 2.6): with
 `set_kerb_deliveries(share)` that share of trucks double-parks once in the
-kerb lane of a link on its route (links with 2+ truck lanes, 60 m+), for a
+kerb lane of a link on its route (links with 2+ truck lanes and room for
+20 m behind the truck, so that a long vehicle behind it does not stand in
+the junction, and 20 m ahead of it), for a
 log-normal dwell (median 10 min, 80th percentile 30 min, cut at 60 min,
 Seattle curb study). The truck takes the kerb lane before the point and
 stops only if it can do so comfortably. Drivers behind it in that lane go
-around it when its front is 30 m or more before the lane end, and come back
-after it. The street is not closed for routes. Midtown: trucks are 5 % of
+around it and come back after it. The street is not closed for routes. Midtown: trucks are 5 % of
 the motor vehicle demand (MTA CRZ entries, January 2025: cars 57 %, taxis
 and FHVs 36 %), 6.5-10 m box trucks, and 40 % of them double-park
 (`manhattan::TRUCK_SHARE`, `DOUBLE_PARK_SHARE`). Car parking search is not
@@ -202,7 +206,9 @@ politeness U(0.2, 0.6). With `mobil.keep_side_law` the asymmetric form applies
 attractive. Mandatory changes get high urgency near the lane end; blocked
 mandatory changers ask the target-lane follower for courtesy. A vehicle that
 stays stopped at the end of a wrong lane for `mobil.stranded_wait` (20 s)
-re-routes from its lane (or leaves by an exit link if no route exists).
+re-routes from its lane; the first vehicle at a green light holds up the lane
+behind it, so it does this after 4 s. If no route exists from the lane, it
+takes the shortest way out of the network.
 
 During a change the vehicle is in the target lane with a lateral offset that
 decays to 0; a shadow entry stays in the old lane. Two motor vehicles in one
@@ -382,7 +388,7 @@ a subway loop, cars, bicycles, e-scooters, pedestrians).
 `examples/manhattan.rs` records the Midtown scenario
 (`manhattan::midtown_scaled`, arguments: seconds, warm-up, frame interval,
 demand scale) and checks every frame with `find_overlaps`. Demand levels
-for the demo page: 0.4 light, 0.7 moderate, 1.0 normal, 1.2 rush hour.
+for the demo page: 0.4 light, 0.7 moderate, 1.0 normal, 1.15 rush hour.
 `crates/traffic-live` runs the demo city and Midtown in the browser
 (WebAssembly, plain C ABI `tl_*`) for the live demo pages;
 `scripts/build_pages.py` builds both pages from `pages/` and the repository
@@ -479,8 +485,17 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   gateways at their portal roads); no car parking or bus lanes; four
   subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
-  At 1.0 and 1.2 the network runs steady for one hour; at 1.4 queues grow
-  (over capacity, about 4,000 vehicles), the expected gridlock limit is
-  about 1.3 times normal demand.
+  Demand 1.0 is a weekday midday of today (research doc 12): the measured
+  volumes of the avenues, the tunnels and the cross streets x 0.77. At 1.0
+  the network holds about 3,900 vehicles after 30 minutes (15 motor
+  vehicles per lane-km, mean speed 8 mph) and grows to about 5,000 after 90 minutes; at 0.9 it is
+  steady for 2 hours; from 1.2 the queues grow from the start. Cross
+  streets carry only half of their counts: trips start and end at the edges
+  of the area, there are no taxi stops and no parking.
+  `examples/midtown_check.rs` compares a run with
+  `data/midtown_targets.json`. Turn signs (`NetworkBuilder::ban_turn`): the
+  THRU Streets of NYC DOT, and no left turn across oncoming traffic except
+  from 12th Avenue southbound at 34th, 42nd and 57th St, which has a turn
+  lane (`far_turn_lane`) and an own signal phase there.
 - TCQSM 4th edition rail values and HCM 7th edition exhibits were not readable
   (research pass 7 open items).

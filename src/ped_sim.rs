@@ -61,6 +61,7 @@ impl Simulation {
             depart_time: self.time,
             violator: false,
             dest_stop,
+            held: false,
         };
         if id == self.peds.len() {
             self.peds.push(ped);
@@ -129,7 +130,9 @@ impl Simulation {
                     ped: p.id,
                     s,
                     dir: if forward { 1.0 } else { -1.0 },
-                    speed: speed.max(p.v_pref * 0.8),
+                    // Somebody who a vehicle stops between two lanes does not
+                    // go on until it has gone (drivers must not plan with it).
+                    speed: if p.held { 0.0 } else { speed.max(p.v_pref * 0.8) },
                     radius: p.radius,
                     on: true,
                     committed: true,
@@ -499,23 +502,22 @@ impl Simulation {
                     }
                 }
             }
-            // Over the last lane strip of a crossing: crowd forces must not
-            // push the pedestrian back onto it (drivers take it as clear;
-            // two crossings can meet at a corner, and one waits there for
-            // the next at the end of the first).
+            // Over a lane strip of a crossing: crowd forces must not push the
+            // pedestrian back onto it (drivers take it as clear; two
+            // crossings can meet at a corner, and one waits there for the
+            // next at the end of the first).
             if let Some(x) = edge.crossing {
                 let len = edge.geom.length();
+                let (s_now, lat_now) = edge.geom.project(p.pos);
+                let s_dir_now = if forward { s_now } else { len - s_now };
                 let clear = self.net.crossings[x]
                     .conflicts
                     .iter()
                     .filter(|k| matches!(k.other, PathRef::Lane(_)))
-                    .map(|k| if forward { k.my_end } else { len - k.my_begin })
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    + p.radius;
-                let clear = clear.min(len - 0.25);
-                let (s_now, lat_now) = edge.geom.project(p.pos);
-                let s_dir_now = if forward { s_now } else { len - s_now };
-                if s_dir_old > clear - 1e-6 && s_dir_now < clear {
+                    .map(|k| (if forward { k.my_end } else { len - k.my_begin } + p.radius).min(len - 0.25))
+                    .filter(|&clear| s_dir_old > clear - 1e-6)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if s_dir_now < clear {
                     let s_geom = if forward { clear } else { len - clear };
                     let t = edge.geom.tangent_at(s_geom);
                     p.pos = edge.geom.point_at(s_geom) + t.perp_left() * lat_now.clamp(-half, half);
@@ -562,6 +564,7 @@ impl Simulation {
                     }
                 }
             }
+            p.held = hold[pid].is_some();
             // Hard stop at a held strip edge.
             if let Some(st) = hold[pid] {
                 let (s_now, _) = edge.geom.project(p.pos);
