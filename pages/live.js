@@ -56,7 +56,7 @@
           x.tl_set_demand(m.scale);
         } else if (m.cmd === "incident") {
           const n = x.tl_add_incident(m.x, m.y, m.whole ? 1 : 0);
-          postMessage({ type: "incident", n, error: n ? "" : JSON.parse(text()) });
+          postMessage({ type: "incident", n, whole: m.whole, error: n ? "" : JSON.parse(text()) });
         } else if (m.cmd === "clearIncidents") {
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
@@ -207,7 +207,7 @@
       tripPending = false;
       if (m.id === tripId) { trip = m.trip ? JSON.parse(m.trip) : null; showTrip(); }
     } else if (m.type === "incident") {
-      $("incHint").textContent = m.n ? (m.n > 1 ? `Street closed: ${m.n} lanes blocked. Drivers choose other routes.` : "One lane blocked.")
+      $("incHint").textContent = m.n ? (m.whole ? `Street closed: ${m.n} lane${m.n > 1 ? "s" : ""} blocked. Drivers choose other routes.` : "One lane blocked.")
         : `Not placed: ${m.error}.`;
     } else if (m.type === "error") {
       $("drop").classList.remove("hidden");

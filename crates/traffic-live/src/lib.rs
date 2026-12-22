@@ -87,9 +87,12 @@ pub const VIEW_MARGIN: f64 = 60.0;
 /// A click up to this distance (m) beside a street lane is on that lane.
 const CLICK_REACH: f64 = 4.0;
 
-/// An incident goes up to this far (m) along the lane from the click when
-/// another road user is there.
-const INCIDENT_SHIFTS: [f64; 5] = [3.0, 6.0, 9.0, 12.0, 16.0];
+/// When another road user is at the click, an incident goes this far (m) up or
+/// down the lane: the first of these with room.
+const INCIDENT_SHIFTS: [f64; 10] = [3.0, 6.0, 9.0, 12.0, 16.0, 22.0, 30.0, 40.0, 50.0, 60.0];
+/// The number of these for one lane. (A closed street is closed wherever on
+/// it the cars stand, so there the shift can be longer.)
+const ONE_LANE_SHIFTS: usize = 5;
 
 /// The scenarios a page can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +261,11 @@ impl LiveRun {
         } else {
             vec![lane]
         };
+        let shifts = if whole_street {
+            &INCIDENT_SHIFTS[..]
+        } else {
+            &INCIDENT_SHIFTS[..ONE_LANE_SHIFTS]
+        };
         let mut ids = Vec::new();
         for q in lanes {
             let sq = if q == lane {
@@ -269,7 +277,7 @@ impl LiveRun {
             // the lane. (The reason to give is the one for the click.)
             let first = sim.add_incident(q, sq);
             let placed = first.or_else(|e| {
-                let mut near = INCIDENT_SHIFTS.iter().flat_map(|&d| [sq + d, sq - d]);
+                let mut near = shifts.iter().flat_map(|&d| [sq + d, sq - d]);
                 near.find_map(|s| sim.add_incident(q, s).ok()).ok_or(e)
             });
             match placed {
