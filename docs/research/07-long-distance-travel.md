@@ -115,7 +115,9 @@ f_HV = 1 / (1 + P_T × (E_T - 1)); E_T = 2.0 level, 3.0 rolling
 ```
 
 - Lane width: 12 ft → 0; 11 ft → -1.9 mi/h; 10 ft → -6.6 mi/h.
-- TRD = ramps per mile (both directions, 3 mi each side).
+- TRD = on-ramps + off-ramps from 3 mi upstream to 3 mi downstream, divided
+  by 6 mi. Count one direction of travel only [K: the texts that we can read
+  do not state the direction; pass 11 removed "both directions"].
 - LOS by density (pc/mi/ln): A ≤ 11, B ≤ 18, C ≤ 26, D ≤ 35, E ≤ 45, F > 45.
 
 Use: these are **calibration targets** for the micro model on motorways,
@@ -135,7 +137,7 @@ s) must give ≈ 2,200-2,400 pc/h/ln and a flat speed-flow curve to ≈ 1,000-
 
 | Region | Rule |
 |---|---|
-| USA (FMCSA) | max 11 h driving, then 10 h off duty |
+| USA (FMCSA), trucks | max 11 h driving after 10 h off duty; no driving after the 14th hour on duty; 30 min break after 8 h of driving; max 60 h in 7 days or 70 h in 8 days (reset: 34 h off) [V, pass 11] |
 | EU (Reg. 561/2006) | max 9 h/day (10 h twice a week); 56 h/week; 90 h/2 weeks; 45 min break after 4.5 h (may split 15 + 30); daily rest 11 h (9 h up to 3 times/week); weekly rest 45 h (24 h every second week) |
 
 Truck parking (USA) [V]:
@@ -164,6 +166,9 @@ charger counts sized for ≈ 40 min occupancy (queue if full). Price changes
 dwell (free charging nearly doubles it).
 
 ### 3.5 Tolls [K / D]
+
+**Superseded:** measured toll values are in `08-traffic-devices-enforcement-construction.md`
+Section 8.
 
 No toll-lane capacity values were readable in this pass (FHWA pages had no
 numbers). Common planning values (not verified): manual cash ≈ 350-400
@@ -213,7 +218,8 @@ this is the main reason to build passing loops or separate lines.
 | Diesel locomotive-hauled (MBTA) | ≈ 0.3 m/s² (assumed by author) |
 
 - Stop penalty to 160 km/h (accelerate + brake, excluding dwell): FLIRT ≈
-  45 s; M-8 ≈ 75 s; Sprinter ≈ 70-150 s; MBTA diesel ≈ 185 s
+  45 s; M-8 ≈ 75 s; Sprinter ≈ 120-150 s (≈ 70 s of this is acceleration);
+  MBTA diesel ≈ 185 s
   (Pedestrian Observations, from a train performance calculator).
 - Dwell: 30 s at most stations, 60 s at main terminals (TransitMatters,
   observed in Paris and Zurich). Schedule padding: Switzerland 7%; US
@@ -284,8 +290,12 @@ line capacity).
 | 1 runway, arrivals only | 30/h (≈ 2 min) | ≈ 40/h |
 | 1 runway, departures only | ≈ 60/h | ≈ 60/h |
 | 1 runway, mixed | 30 arr + 30 dep | 34 + 34 (max 40 + 40) |
-| 2 independent parallel runways | 30 arr + 60 dep | 40 + 60 |
-| 2 dependent or intersecting | 30 + 30 | 34-40 + 34-40 |
+| 2 non-intersecting runways in a "V", operations independent | 30 arr + 60 dep | 40 + 60 |
+| 2 non-intersecting runways in a "V", operations dependent | 30 + 30 | 40 + 40 |
+| 2 intersecting runways | 30 + 30 | 34 + 34 |
+
+Pass 11 fix: the first version said "parallel runways". The source shows "V"
+layouts and has no values for parallel runways.
 
 ### 6.2 Aircraft turnaround (EUROCONTROL CODA) [V]
 
@@ -313,7 +323,8 @@ fraction that starts or ends in this city, not connecting).
   international flights shift ≈ 1 h earlier [D].
 - Security lane: example rate 120 passengers/h/lane (30 s each, PolyU
   model, illustrative); staff lanes every 15 min to hold average wait ≤ 3
-  min [D]. Common planning value ≈ 150 pax/h/lane [K].
+  min [D]. Planning values of one US airport
+  study (Springfield, 2022): 100 pax/h/lane standard, 150 pax/h/lane PreCheck [V, pass 11].
 - Arriving passengers leave the terminal in a wave ≈ 15-45 min after
   landing (bags take longer) [D].
 
@@ -394,8 +405,8 @@ parking demand. Treat as a scheduled event.
   (UK > 90%); airport links grew from 15.2% to 27.3% of coach traffic;
   intercity share fell from 81.7% to 69.9% (TRASPOL 2025, 2019-2024).
 - US NHTS: bus ≈ 2% of long trips [V].
-- Coach speed: EU coaches are speed-limited to 100 km/h, trucks to 90 km/h
-  [K, Directive 92/6/EEC, not re-read].
+- Speed limiters in the EU: buses and coaches (M2, M3) 100 km/h; trucks (N2,
+  N3) 90 km/h [V, pass 11: EUR-Lex summary of Directives 92/6/EEC and 2002/85/EC].
 
 Game use [D]: coach = bus vehicle type on motorways with v0 ≤ 100 km/h
 (EU) and a coach station or kerbside stop (curb dwell ≈ 10-20 min for
@@ -407,7 +418,7 @@ loading bags [D]).
 
 | Gateway | Arrival before departure | Dwell / processing | Access modes |
 |---|---|---|---|
-| Airport | domestic 0.45-1.9 h triangular; international +1 h | security ≈ 120-150 pax/h/lane | car drop-off, park, rental, taxi, ride-hail, rail, bus |
+| Airport | domestic 0.45-1.9 h triangular; international +1 h | security ≈ 100-150 pax/h/lane | car drop-off, park, rental, taxi, ride-hail, rail, bus |
 | HSR / intercity rail | ≈ 15 min (EC 2023 method) | train dwell 1-2 min (HSR), 30-60 s (regional) | transit, walk, car, taxi |
 | Coach station | ≈ 10-15 min | bus dwell 10-20 min | transit, walk, car |
 | Vehicle ferry | 30-60 min (holding lanes) | 10.7 veh/min/lane | car, truck, foot passengers |
@@ -420,11 +431,11 @@ loading bags [D]).
 
 1. Verified airport show-up curves (ACRP Report 25 / IATA ADRM are not
    free).
-2. Toll lane capacities from a primary source.
+2. (Closed in pass 9.) Toll lane capacities.
 3. Air-rail share on the US Northeast Corridor (Amtrak data).
 4. Airport rail access shares outside the US (Oslo, Zurich, Hong Kong).
 5. Cruise turnaround timelines with numbers.
-6. EU coach and truck speed limiter directive text.
+6. (Closed in pass 11.) EU speed limiter rule.
 
 ## 11. Sources (read in this pass)
 

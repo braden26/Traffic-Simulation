@@ -87,7 +87,9 @@ themselves. Calibration target: 1,350-1,750 veh/h/lane and 5-12% drop.
 - Lincoln south tube: 3.5% downgrade ≈ 2,700 ft; slowest at the foot
   (85th % 18 mph, median 14 mph). Drivers do not add power on the level
   after the downgrade → stops. Same mechanism as §2.3.
-- Truck holding time in the tunnel ≈ 14-15.5 s vs cars 8-9 s (≈ 2 × ).
+- **Toll booth** holding time (vehicle move-up + payment): tractor-trailer
+  14-15.5 s, truck 11-12.5 s, car 8-9 s. Pass 11 correction: the first version
+  said that this was a time in the tunnel.
 
 These are old values; use them only as a shape check (tunnel capacity
 per lane far below the 2,400 pc/h/ln freeway value).
@@ -122,7 +124,7 @@ gates like a level crossing.
 | US historic standard ruling grade | 2.2% | Wikipedia "Ruling grade" |
 | Example heavy freight ruling grades | 0.43-1.4% (SP Overland Route) | same |
 | Curve compensation | grade − ≈ 0.04% per degree of curve | same |
-| Light rail / tram | steeper grades possible [K: ≈ 6-9%]; values not in the text read | TCRP |
+| Light rail / tram, main track | any length ≤ 4%; ≤ 750 m long: ≤ 6%; ≤ 150 m long: ≤ 7%; absolute maximum 9% unless the vehicle allows less [V, pass 11] | TCRP |
 
 ### 4.2 Curves
 
@@ -159,13 +161,23 @@ and so line capacity in passengers.
 
 ---
 
-## 5. Height, weight and vehicle restrictions [K / D]
+## 5. Height, weight and vehicle restrictions [V, pass 11 / D]
 
-No primary source read in this pass. Proposal: each link has optional
+| Structure | Limit | Source |
+|---|---|---|
+| New York City streets, trucks | height 13 ft 6 in (4.11 m); 80,000 lb (36.3 t); tractor-trailer length 55 ft | NYC DOT |
+| Brooklyn Bridge | **11 ft 0 in**; posted 3 tons; no trucks, no buses, no commercial traffic | NYC DOT bridge report 2024 |
+| Williamsburg Bridge | trucks on the outer roadways only | same |
+| Queensboro Bridge | trucks on the lower inner roadways only; upper level: buses but no trucks | same |
+| Lincoln Tunnel | 13 ft 0 in | Port Authority, April 2026 |
+| Holland Tunnel | **12 ft 6 in** | same |
+| George Washington, Goethals, Bayonne, Outerbridge | 13 ft 6 in | same |
+
+Proposal: each link has optional
 max height, max weight, max length, vehicle class bans (trucks, hazmat,
 commercial vehicles on parkways). Route choice for trucks must respect
 them; a truck that ignores a height limit causes a "bridge strike"
-incident (a common real event at low bridges) [K]. To research later.
+incident (a common real event at low bridges) [K].
 
 ## 6. Sources (read in this pass)
 

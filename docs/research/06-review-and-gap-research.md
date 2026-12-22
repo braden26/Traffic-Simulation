@@ -188,7 +188,7 @@ were not read.
 
 | Source | Region | Value |
 |---|---|---|
-| Long (2000), TRR | USA | mean **1.44 m/s²** from 0 to 40 km/h, starting vehicles in a queue |
+| Long (2000), TRR | not stated in the table (pass 11: "USA" removed) | mean **1.44 m/s²** from 0 to 40 km/h, starting vehicles in a queue |
 | Akcelik & Besley (2001) | Australia | mean **1.53 m/s²**, max **2.69 m/s²** |
 | Bogdanovic et al. (2013) | Serbia | max 1.8-2.0 m/s² (first vehicle), 1.7-1.9 m/s² (following) |
 | Bokare & Maurya (2017) | India, mixed traffic | max 2.2-2.9, mean ≈ 0.5 m/s² |
@@ -218,7 +218,7 @@ Result for the model:
 |---|---|---|---|
 | Car (city) | T / a | T mean 1.0 s (SD 0.25); a mean 1.5-1.8 m/s² (calibrated to 1,850-1,900 veh/h/ln) | [V-sec] §2.9 + simulation calibration |
 | Car (motorway) | IDM/IIDM driver types | normal T 1.5, s0 2, a 1.4, b 2.0; timid T 1.8, s0 4, a 1.0, b 1.0; aggressive T 1.0, s0 1, a 2.0, b 3.0; mix 70/15/15 | [V] Agents 2008; mix [D] |
-| Car | v0 | speed limit × N(1.0, 0.1), clamp 0.8-1.2 (timid ×0.9, aggressive ×1.1) | [D] |
+| Car | v0 | first proposal: speed limit × N(1.0, 0.1). The code now uses N(1.04, 0.19), clamp 0.6-1.6, which the simulation thread fitted to the NHTSA speed survey. Use the code value | [D] / code |
 | Car | time-gap drift | Ornstein-Uhlenbeck around driver T, range 0.5-1.9 s | [D] from [V] Jiang 2014 |
 | Car | ACC coolness c | 0.99 | [V] |
 | Car | MOBIL | p ~ U(0.2, 0.6); Δa_th 0.1; Δa_bias 0.3 (keep-side law); b_safe 3 (aggressive 4) | [V] MOBIL 2007 / [D] |
@@ -234,7 +234,7 @@ Result for the model:
 | Pedestrian | crossing gap | t_c = L / v_ped + 3.0 s; groups +2 s per extra row | [V] HCM |
 | Pedestrian | interaction | power law E = k τ^-2 e^(-τ/3 s) + short-range contact | [V] |
 | Driver | yield to pedestrian | logit by design and speed; zebra UK ≈ 0.88-0.96; US marked ≈ 0.40; courtesy 0.05-0.40 | [V] / [D] |
-| Cyclist | v0 | 15-20 km/h (e-bike 20-25) | [K] |
+| Cyclist | v0 (free-flow) | bicycle N(16.1, 3.6) km/h; pedelec N(19.0, 5.5); 45 km/h e-bike N(24.9, 4.2) | [V] pass 11 §3.1 |
 | E-scooter | v0 | N(15.4, 3.9) km/h, clamp to legal max (20 or 25 km/h) | [V] |
 | Bus | boarding smart card / cash / no fare | 2.75 / 4.2-4.6 / 1.75 s per passenger | [V] |
 | Bus | alighting rear door | 0.5-1.6 s per passenger | [V] |
@@ -253,7 +253,7 @@ Result for the model:
 2. HCM 7th edition exhibits (not online); core vehicle equations believed unchanged.
 3. Recent mode-share data for Asian cities (2015+).
 4. Calibrated lane-free (India, Vietnam) model parameters.
-5. Bicycle cruising speeds from large naturalistic data (Europe, China).
+5. Bicycle cruising speeds: Germany is done (pass 11). China is open.
 
 ## 5. Sources (read in this pass)
 
