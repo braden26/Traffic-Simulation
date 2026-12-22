@@ -195,8 +195,10 @@ pub fn t_junction(sign: Sign, params: Params, seed: u64) -> TJunction {
 /// - A subway loop under the arterial (moving block, two stations).
 /// - Cars, bicycles, e-scooters and pedestrians on every street.
 ///
-/// Trucks are left out on purpose: long rigid bodies sweep outside their lane
-/// on tight turns (see docs/ARCHITECTURE.md, known limits).
+/// The demand has no trucks. A truck that the player adds
+/// (`Simulation::place_new`) is a delivery truck of 6.5-10 m, as in Midtown:
+/// a longer one has no room between the entries of the small roundabout, so
+/// it waits there for good (the "do not block the box" rule).
 pub struct DemoCity {
     pub sim: Simulation,
     pub entries: Vec<LinkId>,
@@ -236,12 +238,13 @@ pub fn demo_city(params: Params, seed: u64, until: f64) -> DemoCity {
 /// (deceleration lane) and an on-ramp (acceleration lane) each way. The
 /// ramps meet a street that crosses the freeway on a bridge (the freeway
 /// dips into a cut under it).
-pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
+pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
     use crate::rail::{RailLine, Signalling, Station};
     use crate::transit::{Fare, Line};
     use crate::vehicle::VehicleClass;
     use std::f64::consts::FRAC_PI_2;
     assert!(demand_scale >= 0.0, "demand_scale must not be negative");
+    params.truck.length = crate::params::Normal::new(8.0, 1.0, 6.5, 10.0);
     let k = demand_scale;
 
     let block = 160.0;

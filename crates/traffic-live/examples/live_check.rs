@@ -9,6 +9,8 @@
 
 use traffic_live::{LiveRun, Scenario};
 use traffic_sim::geom::Vec2;
+use traffic_sim::sim::NewUser;
+use traffic_sim::vehicle::VehicleClass;
 use traffic_view_api::find_overlaps;
 
 fn main() {
@@ -46,6 +48,7 @@ fn main() {
     let mut minute = 0usize;
     let mut max_fast = 0usize;
     let mut faults = 0usize;
+    let (mut tick, mut added, mut refused) = (0u64, 0u32, 0u32);
     for (n, &k) in levels.iter().enumerate() {
         run.city.sim.set_demand_scale(k);
         // Weather changes on the road: rain, then snow, then clear again.
@@ -94,6 +97,35 @@ fn main() {
                 run.set_view(Some((at(f[0], f[1]), at(f[2], f[3]))), true);
                 minute += 1;
             }
+            // The player adds road users: every 2 s one, at a random place.
+            tick += 1;
+            if tick % 2 == 0 {
+                let u = |k: u64| traffic_sim::rng::hash_words(&[7, tick, k]);
+                let net = &run.city.sim.net;
+                let (kind, at) = match tick / 2 % 5 {
+                    4 => {
+                        let e = &net.walk_edges[(u(1) % net.walk_edges.len() as u64) as usize];
+                        let s = e.geom.length() * (u(2) % 1000) as f64 / 1000.0;
+                        (NewUser::Person, e.geom.point_at(s))
+                    }
+                    k => {
+                        let c = [
+                            VehicleClass::Car,
+                            VehicleClass::Truck,
+                            VehicleClass::Bicycle,
+                            VehicleClass::EScooter,
+                        ][k as usize];
+                        let l = run.city.sim.put_down_lanes(c);
+                        let q = l[(u(1) % l.len() as u64) as usize];
+                        let s = net.lanes[q].length * (u(2) % 1000) as f64 / 1000.0;
+                        (NewUser::Vehicle(c), net.lane_pose(q, s, 0.0).0)
+                    }
+                };
+                match run.city.sim.place_new(kind, at) {
+                    Ok(_) => added += 1,
+                    Err(_) => refused += 1,
+                }
+            }
             run.advance(1.0);
             max_fast = max_fast.max(run.city.sim.meso_vehicles());
             let ov = find_overlaps(&run.frame());
@@ -123,6 +155,7 @@ fn main() {
             s.vehicles_arrived
         );
     }
+    eprintln!("added by the player: {added}, refused {refused}");
     let st = &run.city.sim.stats;
     eprintln!("footprint overlaps {faults}; up to {max_fast} vehicles in the fast model; {st:?}");
     assert_eq!(faults, 0);

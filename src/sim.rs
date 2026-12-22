@@ -39,7 +39,7 @@ mod trip;
 mod weather;
 mod zones;
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
-pub use pickup::{Held, HeldBody, PED_ID_BASE};
+pub use pickup::{Held, HeldBody, NewUser, PutSpot, PED_ID_BASE};
 pub use trip::TripInfo;
 
 /// One entry of the per-lane occupancy index.
@@ -624,38 +624,7 @@ impl Simulation {
             TransitState { line: l, next_stop: 0, load: 0, capacity: line.capacity, seats: line.seats, dwell: None, in_bay: false }
         });
         let lat = if req.class.is_micro() { self.kerb_lat(lane, driver.width) } else { 0.0 };
-        let veh = Vehicle {
-            id,
-            alive: true,
-            class: req.class,
-            lane,
-            s: driver.length,
-            v,
-            a: 0.0,
-            lat,
-            lc_from: None,
-            last_lc_time: f64::NEG_INFINITY,
-            route: req.route,
-            route_idx: 0,
-            plan_next: None,
-            committed: None,
-            amber_go: None,
-            stopped_at_line: false,
-            stop_time: 0.0,
-            wait_time: 0.0,
-            tail: [None, None],
-            depart_time: self.time,
-            enter_link_time: self.time,
-            stuck_time: 0.0,
-            transit,
-            reservation: None,
-            lc_side: 0.0,
-            lc_aborted: false,
-            agent_key: key,
-            disabled: false,
-            delivery: None,
-            driver,
-        };
+        let veh = Vehicle { id, lane, v, lat, route: req.route, transit, ..Vehicle::at_rest(req.class, driver, key, self.time) };
         if id == self.vehicles.len() {
             self.vehicles.push(veh);
         } else {

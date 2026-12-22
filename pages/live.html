@@ -31,6 +31,10 @@
   #stage.placing canvas#view { cursor: crosshair; }
   #stage.hand canvas#view { cursor: grab; }
   #incHint { color: #ffb000; }
+  #pickBtn, #addBtn { min-height: 40px; }
+  #pickBtn[aria-pressed=true], #addBtn[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
+  #addBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
+  #addBox select { min-height: 40px; }
   #zoneBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
   #zoneBox select { min-height: 40px; }
   #tripCard { position: absolute; top: 8px; left: 8px; max-width: 270px; padding: 8px 10px; border-radius: 8px; background: rgba(11,18,32,0.88); border: 1px solid #2f6fbf; font-size: 13px; line-height: 1.45; pointer-events: none; }
@@ -114,6 +118,15 @@
         <option value="night">night</option>
       </select></span>
     <button id="pickBtn" aria-pressed="false" title="Tap a car, bicycle or person to pick it up, then tap where to put it down">✋ Pick up</button>
+    <span id="addBox">
+      <button id="addBtn" aria-pressed="false" title="Then tap a street or a sidewalk: each tap adds one. Esc stops.">➕ Add</button>
+      <select id="addKind" aria-label="What to add">
+        <option value="0" selected>car</option>
+        <option value="1">truck</option>
+        <option value="2">bicycle</option>
+        <option value="3">e-scooter</option>
+        <option value="4">person</option>
+      </select></span>
     <span id="todBox">Time of day
       <select id="tod" aria-label="Time of day">
         <option value="off" selected>off: constant demand</option>
