@@ -606,11 +606,19 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
                 continue; // no U-turn trips
             }
             sim.add_flow(VehicleClass::Car, e, x, car_rate / 3.0, 0.0, until);
-            if j == 0 {
-                sim.add_flow(VehicleClass::Bicycle, e, x, k * 24.0, 0.0, until);
-            }
-            if j == 1 {
-                sim.add_flow(VehicleClass::EScooter, e, x, k * 10.0, 0.0, until);
+            let (class, rate) = match j {
+                0 => (VehicleClass::Bicycle, 24.0),
+                1 => (VehicleClass::EScooter, 10.0),
+                _ => continue,
+            };
+            // Riders keep to the kerb lane, so from the arterial's west end
+            // they cannot turn left: they go to the next exit in reach.
+            let reach = (0..n).map(|q| exits[(i + off + 4 * q) % n]).find(|&x| {
+                Some(x) != sim.net.links[e].reverse
+                    && crate::routing::route(&sim.net, &sim.travel_times, &sim.params.routing, class.mask(), e, x, seed, 0).is_some()
+            });
+            if let Some(x) = reach {
+                sim.add_flow(class, e, x, k * rate, 0.0, until);
             }
         }
     }
