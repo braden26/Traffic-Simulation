@@ -108,6 +108,13 @@ all car lanes of a link are blocked, the link is closed
 uses it choose a new route at once. `clear_incident`, `clear_incidents`,
 `incidents`, `link_closed`.
 
+Way around stopped vehicles (`src/sim/blockers.rs`): incidents and
+double-parked trucks cut the lanes of a link into free stretches. A driver
+goes from stretch to stretch; the cost of a lane is the least number of lane
+changes from it to a stretch that leads to the next link (or to the next
+stop or delivery point). A change between two blockers needs 30 m, or, where
+there is no such way, the driver's own length plus 3 m [D].
+
 Fast model for distant areas (`src/sim/meso.rs`, baseline Section 8.2):
 `set_meso_links` or `set_meso_view(view, margin)` puts links in a queue
 model of the link-transmission type. A vehicle that comes onto a meso link
@@ -256,6 +263,14 @@ vehicle of a queue may commit. `may_commit` checks, in order:
 A deadlock token goes to the longest-waiting vehicle at a node (at a signal,
 only one with a green aspect, and only one with room on its exit); with the
 token, foes that are stopped or can still stop comfortably are ignored.
+A movement that cannot go whatever the others do (`cannot_go`: no room on the
+exit, a truck or bus whose swept area is not clear, a rider who must let the
+one beside it go first) gets no token and does not hold the order of an
+all-way stop. A vehicle that must first serve a stop or a delivery on its
+link does not commit. A driver who has stood at the line for 120 s because
+of such a reason (300 s for any reason) looks for another turn whose street
+has room (`reroute_to_free_exit`): without this, full streets around a block
+that wait for each other never clear (`tests/jams.rs`).
 Do-not-block-the-box room counts a moving vehicle on the exit lane as gone
 only if it holds a commit for a connector with no signal, or can no longer
 stop before its line (a vehicle that may stop at a red signal stays in the

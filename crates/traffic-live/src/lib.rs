@@ -87,6 +87,10 @@ pub const VIEW_MARGIN: f64 = 60.0;
 /// A click up to this distance (m) beside a street lane is on that lane.
 const CLICK_REACH: f64 = 4.0;
 
+/// An incident goes up to this far (m) along the lane from the click when
+/// another road user is there.
+const INCIDENT_SHIFTS: [f64; 5] = [3.0, 6.0, 9.0, 12.0, 16.0];
+
 /// The scenarios a page can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
@@ -261,7 +265,14 @@ impl LiveRun {
             } else {
                 sim.net.map_pos(lane, front, q)
             };
-            match sim.add_incident(q, sq) {
+            // Traffic can stand at the click: then the nearest free place in
+            // the lane. (The reason to give is the one for the click.)
+            let first = sim.add_incident(q, sq);
+            let placed = first.or_else(|e| {
+                let mut near = INCIDENT_SHIFTS.iter().flat_map(|&d| [sq + d, sq - d]);
+                near.find_map(|s| sim.add_incident(q, s).ok()).ok_or(e)
+            });
+            match placed {
                 Ok(id) => ids.push(id),
                 Err(e) => {
                     for id in ids {
@@ -928,9 +939,19 @@ mod tests {
         assert!(ids.len() >= 2);
         assert!(run.city.sim.link_closed(link));
         assert!(run.stats().incidents.iter().all(|i| i.closed));
-        // A second whole-street incident at the same place fails and adds none.
+        // A second one at the same place stands beside the first one, as near
+        // as there is room, until the street is full there.
+        let n = ids.len();
+        assert_eq!(run.add_incident_at(p.x, p.y, true).unwrap().len(), n);
+        for i in run.stats().incidents {
+            assert!((i.x - p.x).hypot(i.y - p.y) < 20.0);
+        }
+        while run.add_incident_at(p.x, p.y, true).is_ok() {}
+        // A refused whole street adds nothing.
+        let full = run.city.sim.incidents().len();
+        assert_eq!(full % n, 0);
         assert!(run.add_incident_at(p.x, p.y, true).is_err());
-        assert_eq!(run.city.sim.incidents().len(), ids.len());
+        assert_eq!(run.city.sim.incidents().len(), full);
     }
 
     /// Where a bridge crosses a street, a click is for the bridge (it is

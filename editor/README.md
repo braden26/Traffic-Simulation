@@ -23,9 +23,9 @@ save, but the editor cannot check or run. Rebuild after a change to the core.
 | Tool | Key | Use |
 |---|---|---|
 | Select | V | Select an object to edit it in the side panel. Drag nodes, bend points, vehicles and walking end points. Drag empty space to pan. Del deletes. |
-| Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. After each street the tool stops building: drag to move the camera, then click a node (or empty ground) to start the next street. In free form, a drag that starts on a node or road draws a curved street; a drag on empty ground moves the camera. Esc cancels a street. A street that has only its first click has nothing to finish: Enter, a double-click or another tool also takes that click back (with its node or split). |
+| Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. A street that goes across other streets gets a junction at each of them (where there are 12 m or more to the road ends). After each street the tool stops building: drag to move the camera, then click a node (or empty ground) to start the next street. In free form, a drag that starts on a node or road draws a curved street; a drag on empty ground moves the camera. Esc cancels a street. A street that has only its first click has nothing to finish: Enter, a double-click or another tool also takes that click back (with its node or split). |
 | Vehicle | C | Click a lane to place a vehicle at time 0 (front at the click point). Set its destination in the side panel. |
-| Flow | D | Click the lanes where vehicles enter, then the lanes where they leave. **Add flows between all road ends** makes demand for the whole network in one click. |
+| Flow | D | Click the lanes where vehicles enter, then the lanes where they leave. **Add flows between all road ends** makes demand for the whole network in one click; the core leaves out the pairs that have no route. |
 | Walk | P | Click a start and an end point near sidewalks. Points snap to the nearest sidewalk end within 40 m. |
 | Stop | S | Click a lane that buses or trams use. |
 | Line | L | Click the road sides of the route in order; gaps fill with the shortest path. Enter (or Esc) finishes. Stops on the route are added in order; a route that goes round a loop more than once serves its stops on each pass. The last stop is the terminus (passengers only get off, and no passengers wait there). |
@@ -41,14 +41,15 @@ lanes, junction paths and sidewalks exactly as the core builds them.
 
 After each change the core checks the scenario in a background worker, so
 you can keep drawing while a check runs (a check of a 30 x 30 block grid
-takes about 8 s; nearly all of it is the core network build). A check that
+takes about 2 s; nearly all of it is the core network build). A check that
 is out of date when it ends is dropped. Problems show in the side
 panel with the field they refer to (for example `flows[2].class`); click one
 to select the object. Errors (red) stop a run; warnings (yellow) do not. The
 checks include unknown references, lanes that do not allow a class, routes
 that do not exist, stops off a line route, pedestrians with no sidewalk
 nearby, placed vehicles that overlap, roads too short for their junctions,
-two nodes at one place, rail lines that turn back on themselves or cross
+two nodes at one place, roads that cross or end on another road without a
+junction (their traffic would drive through each other), rail lines that turn back on themselves or cross
 (all rail lines are on one level), and flows or trips that start after the
 end of the run. While a new check runs, the old problems show dimmed.
 Objects with errors show red on the map (bus and tram lines too). A vehicle
