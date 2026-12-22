@@ -43,6 +43,19 @@ fn level_of(z: f64) -> f64 {
     (z / LEVEL_SEPARATION).round()
 }
 
+/// Sort key of a lane or walk edge for a put-down (the least wins).
+///
+/// At a tap: the distance outside it, then the top level (drawn over the
+/// others where roads cross), then the offset from its centre line. Back to
+/// the old place (`old`: this is the old street or edge; only the old level
+/// comes here): the old one before the others, after the distance.
+fn place_key(out: f64, z: f64, lat: f64, old: Option<bool>) -> [f64; 3] {
+    match old {
+        None => [out, -level_of(z), lat.abs()],
+        Some(same) => [out, if same { 0.0 } else { 1.0 }, lat.abs()],
+    }
+}
+
 /// The order in which to try destinations: a few at random (one per flow, so
 /// a busy destination comes more often), then every one. (From an exit street
 /// only one can be reached.)
@@ -298,18 +311,33 @@ impl Simulation {
     }
 
     /// Put held road user `id` back where it was picked up (or as near as
-    /// there is room).
+    /// there is room, on the same level). Refused when there is no room now:
+    /// try again later.
     pub fn put_back(&mut self, id: u64) -> Result<PutSpot, String> {
-        let from = self.held.iter().find(|h| h.id == id).ok_or("that road user is not in the hand")?.from;
-        let mut last = String::new();
-        // Try the place itself, then places around it.
-        for r in [0.0, 6.0, 12.0, 20.0, 30.0] {
-            for k in 0..if r == 0.0 { 1 } else { 8 } {
-                let a = k as f64 * std::f64::consts::FRAC_PI_4;
-                match self.put_down_at(id, from + Vec2::new(a.cos(), a.sin()) * r, true) {
-                    Ok(spot) => return Ok(spot),
-                    Err(e) => last = e,
+        let h = self.held.iter().find(|h| h.id == id).ok_or("that road user is not in the hand")?;
+        // Try the place itself, then places along the old street (a
+        // vehicle), then places around it.
+        let mut places = vec![h.from];
+        if let HeldBody::Vehicle(v) = &h.body {
+            let mid = v.s - v.driver.length / 2.0;
+            let l = &self.net.lanes[v.lane];
+            for d in [-3.0, 3.0, -6.0, 6.0, -10.0, 10.0, -15.0, 15.0, -20.0, 20.0, -30.0, 30.0] {
+                if l.link.is_some() && mid + d > 0.0 && mid + d < l.length {
+                    places.push(l.geom.point_at(mid + d));
                 }
+            }
+        }
+        for r in [6.0, 12.0, 20.0, 30.0] {
+            for k in 0..8 {
+                let a = k as f64 * std::f64::consts::FRAC_PI_4;
+                places.push(h.from + Vec2::new(a.cos(), a.sin()) * r);
+            }
+        }
+        let mut last = String::new();
+        for at in places {
+            match self.put_down_at(id, at, true) {
+                Ok(spot) => return Ok(spot),
+                Err(e) => last = e,
             }
         }
         Err(last)
@@ -318,11 +346,10 @@ impl Simulation {
     /// The lane, position and route of `v` put down at `at`.
     fn plan_vehicle(&self, v: &Vehicle, at: Vec2, back: bool) -> Result<VehiclePlan, String> {
         let m = v.class.mask();
-        // Nearest link lane for this class: (distance outside the lane,
-        // minus the level, |offset|, lane, s of the body middle). Where
-        // roads cross at different levels, the top one (drawn over the
-        // others) wins.
-        let mut best: Option<(f64, f64, f64, LaneId, f64)> = None;
+        // Nearest link lane for this class: (sort key, lane, s of the body
+        // middle); see `place_key`.
+        let was = back.then(|| (level_of(self.net.lanes[v.lane].z_at(v.s)), v.route[v.route_idx]));
+        let mut best: Option<([f64; 3], LaneId, f64)> = None;
         for (i, l) in self.net.lanes.iter().enumerate() {
             if l.link.is_none() || !l.allows(m) {
                 continue;
@@ -334,12 +361,15 @@ impl Simulation {
             if s <= 0.0 || s >= l.length || out > DROP_LANE_REACH {
                 continue;
             }
-            let level = -level_of(l.z_at(s));
-            if best.is_none_or(|b| (out, level, lat.abs()) < (b.0, b.1, b.2)) {
-                best = Some((out, level, lat.abs(), i, s));
+            if was.is_some_and(|(level, _)| level_of(l.z_at(s)) != level) {
+                continue; // never back onto the bridge above
+            }
+            let key = place_key(out, l.z_at(s), lat, was.map(|(_, link)| l.link == Some(link)));
+            if best.is_none_or(|b| key < b.0) {
+                best = Some((key, i, s));
             }
         }
-        let Some((_, _, _, lane, mid)) = best else {
+        let Some((_, lane, mid)) = best else {
             return Err(if v.class.is_micro() { "put it on a street or a cycle lane" } else { "put it on a street" }.into());
         };
         let len = self.net.lanes[lane].length;
@@ -397,10 +427,15 @@ impl Simulation {
 
     /// The place and path of `p` put down at `at`.
     fn plan_ped(&self, p: &Ped, at: Vec2, back: bool) -> Result<PedPlan, String> {
-        // Nearest sidewalk edge (not a crossing): least distance outside
-        // the edge, then the top level, then the least offset from the
-        // centre line (at corners several edges contain the point).
-        let mut best: Option<(f64, f64, f64, usize, f64, f64)> = None;
+        // Nearest sidewalk edge (not a crossing): (sort key, edge, s,
+        // offset); see `place_key` (at corners several edges contain the
+        // point).
+        let was = back.then(|| {
+            let e = p.path[p.edge_idx];
+            let edge = &self.net.walk_edges[e];
+            (level_of(edge.z_at(edge.geom.project(p.pos).0)), e)
+        });
+        let mut best: Option<([f64; 3], usize, f64, f64)> = None;
         for (i, e) in self.net.walk_edges.iter().enumerate() {
             if e.crossing.is_some() {
                 continue;
@@ -414,12 +449,15 @@ impl Simulation {
             if out > DROP_WALK_REACH {
                 continue;
             }
-            let level = -level_of(e.z_at(s));
-            if best.is_none_or(|b| (out, level, lat.abs()) < (b.0, b.1, b.2)) {
-                best = Some((out, level, lat.abs(), i, s, lat));
+            if was.is_some_and(|(level, _)| level_of(e.z_at(s)) != level) {
+                continue;
+            }
+            let key = place_key(out, e.z_at(s), lat, was.map(|(_, edge)| i == edge));
+            if best.is_none_or(|b| key < b.0) {
+                best = Some((key, i, s, lat));
             }
         }
-        let Some((_, _, _, e, s, lat)) = best else { return Err("put people on a sidewalk".into()) };
+        let Some((_, e, s, lat)) = best else { return Err("put people on a sidewalk".into()) };
         let edge = &self.net.walk_edges[e];
         // Walk on to whichever end gives the shorter way to the destination.
         let mut way: Option<(f64, WalkNodeId, Vec<usize>)> = None;
