@@ -500,10 +500,16 @@
 
   function drawAgents(agents, bad) {
     const px = 1 / cam.scale;
+    // Only what is on the screen (with room for rings and lights).
+    const hw = canvas.width / dpr / 2 / cam.scale + 12 * px, hh = canvas.height / dpr / 2 / cam.scale + 12 * px;
+    agents = agents.filter((a) => {
+      const r = Math.max(a.length, a.width) + 3;
+      return !(Math.abs(a.x - cam.x) > hw + r || Math.abs(a.y - cam.y) > hh + r);
+    });
     const byKind = $("colourMode").value === "kind";
     const showUnder = $("optUnder").checked;
     // Draw order: underground first, then people, cycles, cars, large vehicles.
-    const sorted = agents.slice().sort((a, b) => drawRank(a) - drawRank(b));
+    const sorted = agents.sort((a, b) => drawRank(a) - drawRank(b));
     const detailed = useDetailed() && cam.scale >= 1.2;
     const dopt = {
       leftHand: !!(rec.network.left_hand_traffic), t: cur, now: performance.now(), decor: $("optDecor").checked,
@@ -585,12 +591,14 @@
 
   function drawScreenOverlays(frame, agents) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const vw = canvas.width / dpr, vh = canvas.height / dpr;
     // Stops.
     ctx.font = "bold 10px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     for (const s of rec.network.stops) {
       const [x, y] = toScreen(s.position[0], s.position[1]);
+      if (x < -400 || x > vw + 10 || y < -10 || y > vh + 10) continue; // a name is right of its stop
       ctx.fillStyle = "#0b3d91";
       ctx.strokeStyle = "#fff";
       ctx.lineWidth = 1.5;
@@ -613,6 +621,7 @@
       for (const a of agents) {
         if (((a.flags | 0) & FLAG.UNDERGROUND) && !showUnder) continue;
         const [x, y] = toScreen(a.x, a.y);
+        if (x < -60 || x > vw + 60 || y < -10 || y > vh + 20) continue;
         ctx.fillText(String(a.id), x, y - 8);
       }
     }
@@ -629,6 +638,45 @@
     // North arrow.
     ctx.textAlign = "center";
     ctx.fillText("N ↑", w - 24, 18);
+  }
+
+  // ---------------------------------------------------------- fixed layers
+  // The parts of the detailed scene that do not move, kept as pictures: 0 =
+  // ground level (opaque), 1 = bridges and ramps (over the ground agents).
+  // A picture has a margin around the view, so a small pan only moves it (by
+  // whole pixels). While the zoom changes, each view is used only once, so
+  // that picture has no margin.
+  const LAYER_MARGIN = 0.15;      // of the view size, on each side
+  const LAYER_MAX_PIXELS = 16e6;  // phones limit the canvas size
+  const layers = [];
+  function fixedLayer(n, options, paint) {
+    const w = canvas.width, h = canvas.height, s = dpr * cam.scale;
+    let L = layers[n];
+    if (!L) {
+      L = layers[n] = { cv: document.createElement("canvas"), scale: 0 };
+      // The browser can drop a canvas that is in the background.
+      L.cv.addEventListener("contextrestored", () => { L.rec = null; draw(); });
+    }
+    const same = L.rec === rec && L.options === options && L.w === w && L.h === h && L.dpr === dpr && L.scale === cam.scale;
+    let dx = Math.round((L.x - cam.x) * s), dy = Math.round((cam.y - L.y) * s);
+    if (!same || !(Math.abs(dx) <= L.mx && Math.abs(dy) <= L.my)) {
+      let mx = Math.ceil(w * LAYER_MARGIN), my = Math.ceil(h * LAYER_MARGIN);
+      if (L.scale !== cam.scale || (w + 2 * mx) * (h + 2 * my) > LAYER_MAX_PIXELS) mx = my = 0;
+      const W = w + 2 * mx, H = h + 2 * my;
+      if (L.cv.width !== W || L.cv.height !== H) { L.cv.width = W; L.cv.height = H; }
+      const c = L.cv.getContext("2d");
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      if (n === 0) { c.fillStyle = window.TrafficDetailed.PAL.ground; c.fillRect(0, 0, W, H); }
+      else c.clearRect(0, 0, W, H);
+      c.setTransform(s, 0, 0, -s, W / 2 - cam.x * s, H / 2 + cam.y * s);
+      L.rec = null; // not valid until it is complete
+      paint(c);
+      Object.assign(L, { rec, options, w, h, dpr, scale: cam.scale, x: cam.x, y: cam.y, mx, my });
+      dx = dy = 0;
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(L.cv, dx - L.mx, dy - L.my);
+    setWorldTransform();
   }
 
   function draw() {
@@ -661,16 +709,22 @@
         // "na" is the old name of the US option; anything but "intl" is US.
         region: $("markStyle").value === "intl" ? "intl" : "us",
       };
-      window.TrafficDetailed.drawNetwork(ctx, rec.network, rec.detail, o);
-      if ($("optConflicts").checked) {
-        ctx.fillStyle = "#ff00aa";
-        for (const c of rec.network.conflicts) { ctx.beginPath(); ctx.arc(c.position[0], c.position[1], 3 / cam.scale, 0, 7); ctx.fill(); }
-      }
-      window.TrafficDetailed.drawSignals(ctx, rec.network, frame.signalState, o);
-      if (window.TrafficDetailed.drawSigns) window.TrafficDetailed.drawSigns(ctx, rec.network, o, rec.detail);
-      // Levels: agents at ground level, crossing gates, then bridges and
-      // the agents on them.
+      // Levels: the fixed scene at ground level, signals, agents at ground
+      // level, crossing gates, then bridges and the agents on them. The two
+      // fixed parts come from layers that are drawn again only when the
+      // view or an option changes.
       const D = window.TrafficDetailed, prep = rec.detail;
+      const up = Object.assign({}, o, { level: "upper" });
+      const key = [o.showUnder, o.showGuides, o.decor, o.region].join();
+      fixedLayer(0, key, (c) => {
+        D.drawNetwork(c, rec.network, prep, o);
+        if (o.showGuides) {
+          c.fillStyle = "#ff00aa";
+          for (const q of rec.network.conflicts) { c.beginPath(); c.arc(q.position[0], q.position[1], 3 / cam.scale, 0, 7); c.fill(); }
+        }
+        D.drawSigns(c, rec.network, o, prep);
+      });
+      D.drawSignals(ctx, rec.network, frame.signalState, o);
       const lower = [], upper = [];
       for (const a of agents) {
         const z = a.z != null ? a.z : prep.zAt && a.lane != null ? prep.zAt(a.lane, a.s) : 0;
@@ -679,11 +733,15 @@
       }
       drawAgents(lower, bad);
       if (D.drawCrossingGates) D.drawCrossingGates(ctx, prep, agents, o);
-      if (D.drawUpper) D.drawUpper(ctx, rec.network, prep, o);
       // Signals and signs on a bridge or ramp go with the deck.
-      const up = Object.assign({}, o, { level: "upper" });
+      if (prep.hasUpper == null) prep.hasUpper = D.hasUpper(rec.network, prep);
+      if (prep.hasUpper) {
+        fixedLayer(1, key, (c) => {
+          D.drawUpper(c, rec.network, prep, o);
+          D.drawSigns(c, rec.network, up, prep);
+        });
+      }
       D.drawSignals(ctx, rec.network, frame.signalState, up);
-      if (D.drawSigns) D.drawSigns(ctx, rec.network, up, prep);
       if (upper.length) drawAgents(upper, bad);
       if (D.drawPlanCrossings) D.drawPlanCrossings(ctx, rec.network, o);
     } else {

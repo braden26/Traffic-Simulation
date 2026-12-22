@@ -37,6 +37,14 @@ agent to follow it. Hover an agent to see its speed, lane, position along the la
 
 **Detailed** (default) is a top-down city look. Below about 1.2 pixels per
 metre, agents use the simple debug shapes so a whole city stays readable.
+Below 2 pixels per metre, a signal is one dot in the colour of the lit lamp,
+and below 1.5 buildings are plain footprints.
+
+The parts that do not move (ground, roads, buildings, signs, bridges) are kept
+as pictures and drawn again only when the zoom or an option changes, or after
+a long pan. Anything new in `drawNetwork` or `drawUpper` must not depend on
+the time or the frame. `drawSignals`, `drawAgent` and `drawCrossingGates` run
+for each frame and skip what is off the screen.
 
 - Street: grass, sidewalks with kerbs, asphalt, red bus lanes, green bike
   lanes, embedded tram track, street trees, street lights, bus shelters.
@@ -83,7 +91,8 @@ heads and the network `signs` (see the top of `detailed.js`).
 `viewer/assets.html` shows every asset at true scale and in each state. It
 uses the synthetic street in `viewer/assets-scene.js`.
 `node viewer/test/detailed.test.js` checks what `detailed.js` derives from
-that street (no dependencies; CI runs it).
+that street (no dependencies; CI runs it). `node viewer/test/layers.test.js`
+checks when the fixed pictures are drawn again and the simple zoomed-out shapes.
 
 **Debug** is the plain style: flat colours by lane and agent kind.
 

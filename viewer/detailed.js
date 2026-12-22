@@ -490,6 +490,21 @@
     return [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
   }
   const inBox = (vb, p) => !vb || (p[0] >= vb[0] && p[0] <= vb[2] && p[1] >= vb[1] && p[1] <= vb[3]);
+  // True if the polyline `pts` of a prepared item can touch the box. The
+  // bounds are kept on the item.
+  function inView(vb, item, pts) {
+    if (!vb) return true;
+    let b = item.bounds;
+    if (!b) {
+      b = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const p of pts) {
+        b[0] = Math.min(b[0], p[0]); b[1] = Math.min(b[1], p[1]);
+        b[2] = Math.max(b[2], p[0]); b[3] = Math.max(b[3], p[1]);
+      }
+      item.bounds = b;
+    }
+    return b[0] <= vb[2] && b[2] >= vb[0] && b[1] <= vb[3] && b[3] >= vb[1];
+  }
   function drawBuildings(ctx, prep, o) {
     const vb = viewBox(ctx, 80);
     // Buildings placed as decoration go with the other decoration option.
@@ -1193,7 +1208,8 @@
   function drawSurface(ctx, net, prep, o, layer) {
     const px = o.px;
     const us = o.region !== "intl";
-    const pcs = prep.pieces.filter((p) => p.layer === layer && p.pts.length >= 2);
+    const vb = viewBox(ctx, 12); // wider than half of any lane or marking
+    const pcs = prep.pieces.filter((p) => p.layer === layer && p.pts.length >= 2 && inView(vb, p, p.pts));
     for (const p of pcs) {
       if (p.lane.kind !== "sidewalk" && p.lane.kind !== "shared") continue;
       stroke(ctx, p.pts, PAL.kerb, p.lane.width + 0.3, [], "round");
@@ -1220,7 +1236,7 @@
       if (c) stroke(ctx, p.pts, c, p.lane.width + 0.02, [], "butt");
     }
     for (const c of prep.crossings || []) {
-      if (c.layer !== layer) continue;
+      if (c.layer !== layer || !inView(vb, c, c.pts)) continue;
       const l = c.lane, pts = c.pts;
       stroke(ctx, pts, PAL.asphalt, l.width, [], "butt");
       if (l.crossing === "zebra" || l.crossing == null) {
@@ -1247,7 +1263,7 @@
     }
     if (o.scale > 1.2) {
       for (const m of prep.lines) {
-        if (m.layer !== layer) continue;
+        if (m.layer !== layer || !inView(vb, m, m.pts)) continue;
         switch (m.style) {
           case "lane": stroke(ctx, m.pts, PAL.white, LINE_W, us ? [10 * FT, 30 * FT] : [3, 6]); break;
           case "bikeLane": stroke(ctx, m.pts, PAL.white, LINE_W * 0.7, [3 * FT, 9 * FT]); break;
@@ -1262,7 +1278,7 @@
         }
       }
       for (const s of prep.stops) {
-        if ((s.layer || "ground") !== layer) continue;
+        if ((s.layer || "ground") !== layer || !inView(vb, s, [s.a, s.b])) continue;
         if (s.kind === "bar") stroke(ctx, [s.a, s.b], PAL.white, s.depth);
         else drawYieldLine(ctx, s);
       }
@@ -1270,14 +1286,14 @@
     if (o.scale > 2.5) {
       for (const a of prep.arrows) if ((a.layer || "ground") === layer) drawArrow(ctx, a, PAL.white);
       for (const w of prep.words) {
-        if ((w.layer || "ground") !== layer) continue;
+        if ((w.layer || "ground") !== layer || !inBox(vb, w.at.p)) continue;
         if (w.kind === "bus") drawBusWords(ctx, w, us);
         else drawBikeSymbol(ctx, w);
       }
       if (layer === "ground" && us) for (const x of prep.xings) for (const r of x.rxr) drawRxr(ctx, r);
     }
     for (const r of prep.rails) {
-      if (r.kind !== "tram" || (r.layer || "ground") !== layer) continue;
+      if (r.kind !== "tram" || (r.layer || "ground") !== layer || !inView(vb, r, r.centre)) continue;
       stroke(ctx, r.a, "rgba(0,0,0,0.35)", 0.25);
       stroke(ctx, r.b, "rgba(0,0,0,0.35)", 0.25);
       const w = Math.max(0.1, 0.8 * px);
@@ -1328,10 +1344,16 @@
   // Raised roads, ramps and bridges: their shadows on the ground, earth
   // slopes, the deck, markings and parapets. Draw after the agents at
   // ground level and before the agents on top.
+  function hasUpper(net, prep) {
+    return prep.pieces.some((p) => p.layer === "upper") || prep.railways.some((r) => r.layer === "upper") ||
+      prep.platforms.some((p) => p.layer === "upper") || (net.signs || []).some((s) => levelOfZ(s.z) === "upper");
+  }
   function drawUpper(ctx, net, prep, o) {
-    const up = prep.pieces.filter((p) => p.layer === "upper" && p.pts.length >= 2);
-    const rup = prep.railways.filter((r) => r.layer === "upper");
-    const pup = prep.platforms.filter((pf) => pf.layer === "upper");
+    const vb = viewBox(ctx, 40); // shadows and slopes reach past the edge
+    const up = prep.pieces.filter((p) => p.layer === "upper" && p.pts.length >= 2 && inView(vb, p, p.pts));
+    const rup = prep.railways.filter((r) => r.layer === "upper" && inView(vb, r, r.pts));
+    const pup = prep.platforms.filter((pf) => pf.layer === "upper" && inView(vb, pf, pf.poly));
+    const structures = prep.structures.filter((s) => inView(vb, s, s.pts));
     if (!up.length && !rup.length && !pup.length) return;
     ctx.save();
     ctx.lineJoin = "round";
@@ -1350,16 +1372,16 @@
     }
     ctx.fill("nonzero");
     // Embankment slopes (1.5 horizontal to 1 vertical) at raised edges.
-    for (const s of prep.structures) if (s.band === "raised") drawSlope(ctx, s, o);
+    for (const s of structures) if (s.band === "raised") drawSlope(ctx, s, o);
     // Deck edge: concrete fascia under the parapet.
-    for (const s of prep.structures) {
+    for (const s of structures) {
       if (s.band !== "bridge") continue;
       stroke(ctx, offsetPolyline(s.pts, s.side * 0.35), "#9c988e", 0.7);
     }
     drawSurface(ctx, net, prep, o, "upper");
     for (const pf of pup) drawPlatform(ctx, pf, o); // elevated station
     // Parapets: 0.35 m concrete walls on bridge edges, kerbs on ramps.
-    for (const s of prep.structures) {
+    for (const s of structures) {
       if (s.band === "bridge") {
         stroke(ctx, offsetPolyline(s.pts, s.side * 0.2), "#55534e", 0.45);
         stroke(ctx, offsetPolyline(s.pts, s.side * 0.2), "#dcd8ce", 0.31);
@@ -1367,7 +1389,7 @@
         stroke(ctx, offsetPolyline(s.pts, s.side * 0.1), PAL.kerb, 0.2);
       }
     }
-    if (o.scale > 4) for (const s of prep.structures) if (s.layer === "upper") drawGrade(ctx, s);
+    if (o.scale > 4) for (const s of structures) if (s.layer === "upper") drawGrade(ctx, s);
     ctx.restore();
   }
 
@@ -1796,7 +1818,33 @@
     // True size when zoomed in; up to 3x larger when zoomed out so the
     // state stays visible (a head is at least about 12 px long).
     const k = o.scale ? Math.min(3, Math.max(1, 12 / (1.1 * o.scale))) : 1;
-    for (const s of net.signals || []) if (onLevel(s, o)) drawSignalHead(ctx, s, states.get(s.id) || "off", blink, k);
+    const vb = viewBox(ctx, 4);
+    if (o.scale && o.scale < SIGNAL_DOT_SCALE) { drawSignalDots(ctx, net, states, o, vb, blink); return; }
+    for (const s of net.signals || []) if (onLevel(s, o) && inBox(vb, s.position)) drawSignalHead(ctx, s, states.get(s.id) || "off", blink, k);
+  }
+
+  // Zoomed out, a head is only a few pixels long: one dot in the colour of
+  // the lit lamp shows the same thing and is many times faster. Pedestrian
+  // heads are left out where they would be under two pixels.
+  const SIGNAL_DOT_SCALE = 2;
+  const PED_DOT_SCALE = 1.2;
+  const DOT = {
+    red: LAMP.red, red_amber: LAMP.red, amber: LAMP.amber, green: LAMP.green,
+    walk: "#f4f4f4", dont_walk: "#ff7a1a", flashing: "#ff7a1a",
+  };
+  function drawSignalDots(ctx, net, states, o, vb, blink) {
+    const rv = Math.max(0.9, 1.2 / o.scale), rp = 0.6;
+    for (const s of net.signals || []) {
+      const ped = s.controls === "pedestrian";
+      if (ped && o.scale < PED_DOT_SCALE) continue;
+      if (!onLevel(s, o) || !inBox(vb, s.position)) continue;
+      const st = states.get(s.id) || "off";
+      ctx.fillStyle = (st === "flashing" && blink ? null : DOT[st]) || "#121416";
+      const r = ped ? rp : rv;
+      // Under about 2 px across, a square looks the same as a circle.
+      if (r * o.scale < 1.5) ctx.fillRect(s.position[0] - r, s.position[1] - r, 2 * r, 2 * r);
+      else { circle(ctx, s.position[0], s.position[1], r); ctx.fill(); }
+    }
   }
 
   // Network errors: roads that cross in plan with no junction and on one
@@ -1958,8 +2006,9 @@
     // Derived crossbucks only where the recording has none of its own.
     const own = (net.signs || []).some((s) => s.kind === "railway_crossing");
     const all = (net.signs || []).concat(prep && !own ? prep.extraSigns || [] : []);
+    const vb = viewBox(ctx, 4 + 2 * minPx / o.scale); // the face stands above its post
     for (const s of all) {
-      if (!onLevel(s, o)) continue;
+      if (!onLevel(s, o) || !inBox(vb, s.position)) continue;
       const [w, h] = signSize(s.kind, us);
       const k = Math.max(1, minPx / (Math.max(w, h) * o.scale));
       ctx.fillStyle = "rgba(0,0,0,0.3)";
@@ -2264,7 +2313,7 @@
   }
 
   window.TrafficDetailed = {
-    prepare, drawNetwork, drawUpper, levelOfZ, drawPlanCrossings, drawCrossingGates, drawBuildings, drawBuilding, drawPlatform, drawEntrance, drawRxr,
+    prepare, drawNetwork, drawUpper, hasUpper, levelOfZ, drawPlanCrossings, drawCrossingGates, drawBuildings, drawBuilding, drawPlatform, drawEntrance, drawRxr,
     splitLane, bandOf, makeBuilding, polysOverlap, convexHull, drawSignals, drawSignalHead, drawSigns, drawSignFace, signSize, drawAgent,
     drawArrow, drawYieldLine, drawBikeSymbol, personKind, carType, geometricTurn, hash, pointAt, PAL,
   };
