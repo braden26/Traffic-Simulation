@@ -332,7 +332,11 @@ impl Simulation {
                     // A stopped vehicle that has not committed is yielding (or
                     // waiting itself): it cannot reach the crossing first,
                     // because it may only commit when my window is clear.
-                    if w.v < 0.5 {
+                    // At a red light nobody steps out before a vehicle that
+                    // has a green light and only waits for a moment (a chain
+                    // of people would hold it for its whole green).
+                    let has_green = violation && self.net.lanes[c].signal_group.is_some_and(|g| !self.signals.aspect(g).is_red());
+                    if w.v < 0.5 && !has_green {
                         continue;
                     }
                     if win.t_in < t_c {

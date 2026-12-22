@@ -1183,7 +1183,8 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     let inside = |l: &crate::network::Link| {
         !entries.contains(&l.id) && !exits.contains(&l.id) && l.sidewalk > 0.0 && sim.net.lanes[l.lanes[0]].length >= 45.0
     };
-    let addresses: Vec<(LinkId, f64)> = sim.net.links.iter().filter(|l| inside(l)).map(|l| (l.id, sim.net.lanes[l.lanes[0]].length)).collect();
+    let addresses: Vec<(LinkId, f64)> =
+        sim.net.links.iter().filter(|l| inside(l)).map(|l| (l.id, sim.net.lanes[l.lanes[0]].length)).collect();
     sim.set_addresses(&addresses);
     sim.set_passenger_stops(PASSENGER_STOP_SHARE);
     for (class, e, x, rate) in flows {

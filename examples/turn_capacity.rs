@@ -8,7 +8,7 @@ use traffic_sim::signals::{auto_plan, ControlMode};
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::{Params, Simulation};
 
-fn run(people: f64, out_lanes: usize) -> (f64, f64, f64) {
+fn run(people: f64, in_lanes: usize, out_lanes: usize, green: f64) -> (f64, f64, f64) {
     let params = Params::default();
     let mut b = NetworkBuilder::new();
     let v = 25.0 * 0.44704;
@@ -20,8 +20,8 @@ fn run(people: f64, out_lanes: usize) -> (f64, f64, f64) {
         b.add_node(Vec2::new(-300.0, 0.0), NodeControl::Uncontrolled),
     );
     let lanes = |n: usize| vec![LaneSpec::motor().with_speed(v); n];
-    let north_in = b.add_link(LinkSpec { sidewalk: 4.0, ..LinkSpec::new(s, o, lanes(2)) });
-    b.add_link(LinkSpec { sidewalk: 4.0, ..LinkSpec::new(o, n, lanes(2)) });
+    let north_in = b.add_link(LinkSpec { sidewalk: 4.0, ..LinkSpec::new(s, o, lanes(in_lanes)) });
+    b.add_link(LinkSpec { sidewalk: 4.0, ..LinkSpec::new(o, n, lanes(in_lanes)) });
     b.add_link(LinkSpec { sidewalk: 4.0, ..LinkSpec::new(w, o, lanes(out_lanes)) });
     let east_out = b.add_link(LinkSpec { sidewalk: 4.0, ..LinkSpec::new(o, e, lanes(out_lanes)) });
     b.add_crossings(o, CrossingControl::Signal);
@@ -41,7 +41,7 @@ fn run(people: f64, out_lanes: usize) -> (f64, f64, f64) {
         .unwrap();
     let clear: Vec<f64> = (0..c.phases.len()).map(|i| c.phase_clearance(i)).collect();
     for i in 0..c.phases.len() {
-        c.phases[i].green = if i == main { 47.0 } else { 33.0 } - clear[i];
+        c.phases[i].green = if i == main { green } else { 80.0 - green } - clear[i];
     }
     let g: Vec<(f64, f64)> = c.phases.iter().enumerate().map(|(i, p)| (p.green, c.phase_clearance(i))).collect();
     let cycle = c.cycle_time();
@@ -56,27 +56,29 @@ fn run(people: f64, out_lanes: usize) -> (f64, f64, f64) {
         sim.add_ped_flow(a, z, people / 2.0, 0.0, 1e6);
         sim.add_ped_flow(z, a, people / 2.0, 0.0, 1e6);
     }
-    sim.run_for(900.0);
+    sim.run_for(600.0);
     let (n0, p0) = (sim.stats.arrived, sim.stats.ped_arrived);
-    sim.run_for(3600.0);
+    sim.run_for(1800.0);
     if sim.stats.ped_conflicts > 0 {
         println!("  {} steps with a person and a vehicle at one place", sim.stats.ped_conflicts);
     }
     if people == 0.0 {
         println!("phases (green, clearance) {g:?}, cycle {cycle:.0} s");
     }
-    ((sim.stats.arrived - n0) as f64, (sim.stats.ped_arrived - p0) as f64, cycle)
+    (2.0 * (sim.stats.arrived - n0) as f64, 2.0 * (sim.stats.ped_arrived - p0) as f64, cycle)
 }
 
 fn main() {
     let only = std::env::args().nth(1).and_then(|a| a.parse::<f64>().ok());
-    for out in [1, 2] {
-        for people in [0.0, 250.0, 500.0, 1000.0, 1500.0, 2500.0, 4000.0] {
-            if only.is_some_and(|o| o != people) {
-                continue;
-            }
-            let (cars, peds, _) = run(people, out);
-            println!("{out} exit lane(s), {people:5.0} people/h ({peds:5.0} crossed): {cars:5.0} turning veh/h");
+    // (road, entry lanes, exit lanes, green with its clearance, HCM range)
+    let cases = [("avenue into street", 4, 1, 47.0), ("avenue into street", 4, 2, 47.0), ("street into avenue", 1, 4, 33.0)];
+    for people in [0.0, 500.0, 1000.0, 1500.0, 2500.0, 4000.0] {
+        if only.is_some_and(|o| o != people) {
+            continue;
+        }
+        for (name, a, b, g) in cases {
+            let (cars, peds, _) = run(people, a, b, g);
+            println!("{name}, {b} exit lane(s), {people:5.0} people/h ({peds:5.0} crossed): {cars:5.0} turning veh/h");
         }
     }
 }
