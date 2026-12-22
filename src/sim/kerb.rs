@@ -14,7 +14,6 @@
 //! truck.
 use super::blockers::ENTRY_ROOM;
 use super::Simulation;
-use crate::network::modes;
 use crate::rng::SplitMix64;
 use crate::vehicle::{Delivery, VehicleClass, VehicleId};
 
@@ -25,6 +24,12 @@ const DWELL_SIGMA: f64 = 1.3054;
 const DWELL_MAX: f64 = 3600.0;
 /// Free lane (m) between the truck and the stop line.
 const ROOM_AFTER: f64 = 20.0;
+/// Passenger stops: half are pick-ups, half are drop-offs (TLC trips of May
+/// 2026: 4,630 and 4,370 per hour in Midtown). Dwell (median, sigma, cut):
+/// pick-up 48 s, mean 78 s (TLC); drop-off 11 s, 90 % within 72 s (Seattle).
+/// Sources: docs/research/13-midtown-delay-causes.md.
+const PICK_UP: (f64, f64, f64) = (48.0, 0.95, 300.0);
+const DROP_OFF: (f64, f64, f64) = (11.0, 1.47, 180.0);
 const DELIVERY_STREAM: u64 = 0x4B45_5242;
 
 impl Simulation {
@@ -37,35 +42,53 @@ impl Simulation {
         self.kerb_share
     }
 
+    /// Share (0-1) of cars that stop once in the kerb lane of their route to
+    /// let passengers in or out (taxis and for-hire cars).
+    pub fn set_passenger_stops(&mut self, share: f64) {
+        self.passenger_share = share.clamp(0.0, 1.0);
+    }
+
+    pub fn passenger_stops(&self) -> f64 {
+        self.passenger_share
+    }
+
+    /// Cars that stand in the kerb lane for passengers now.
+    pub fn passenger_stops_now(&self) -> usize {
+        self.vehicles.iter().filter(|v| v.alive && v.class == VehicleClass::Car && v.delivering()).count()
+    }
+
     /// Trucks double-parked for a delivery now: (vehicle id, lane, front
     /// position, seconds left).
     pub fn deliveries_now(&self) -> Vec<(VehicleId, usize, f64, f64)> {
         self.vehicles
             .iter()
-            .filter(|v| v.alive)
+            .filter(|v| v.alive && v.class == VehicleClass::Truck)
             .filter_map(|v| v.delivery.as_ref().and_then(|d| d.until).map(|u| (v.id, v.lane, v.s, (u - self.time).max(0.0))))
             .collect()
     }
 
     /// Plan a delivery for a new vehicle `id` (trucks only, by share).
     pub(crate) fn plan_delivery(&mut self, id: VehicleId) {
-        if self.kerb_share <= 0.0 {
-            return;
-        }
         let v = &self.vehicles[id];
-        if v.class != VehicleClass::Truck || v.transit.is_some() {
+        let (share, min_lanes) = match v.class {
+            VehicleClass::Truck => (self.kerb_share, 2),
+            VehicleClass::Car => (self.passenger_share, 1),
+            _ => return,
+        };
+        if share <= 0.0 || v.transit.is_some() {
             return;
         }
+        let mask = v.class.mask();
         let mut rng = SplitMix64::keyed(&[self.seed, DELIVERY_STREAM, v.agent_key]);
-        if rng.unit() >= self.kerb_share {
+        if rng.unit() >= share {
             return;
         }
         // Where on a lane of length `len` the front stops: a bus or truck
         // that comes behind has room on the link (else it stands in the
         // junction and cannot change lanes), and a driver who turns at the
         // end of the street has room to come back into the kerb lane. [D]
-        let truck = v.driver.length;
-        let spots = |len: f64| ((0.3 * len).max(truck + ENTRY_ROOM), (0.7 * len).min(len - ROOM_AFTER));
+        let own = v.driver.length;
+        let spots = |len: f64| ((0.3 * len).max(own + ENTRY_ROOM), (0.7 * len).min(len - ROOM_AFTER));
         // Links of the route, not the first or the last, with room (none
         // for a route of one or two links).
         let inner = v.route.get(1..v.route.len().saturating_sub(1)).unwrap_or(&[]);
@@ -74,12 +97,10 @@ impl Simulation {
             .copied()
             .filter(|&l| {
                 let lanes = &self.net.links[l].lanes;
-                lanes.iter().filter(|&&q| self.net.lanes[q].allows(modes::TRUCK)).count() >= 2
-                    && self.net.lanes[lanes[0]].allows(modes::TRUCK)
-                    && {
-                        let (from, to) = spots(self.net.lanes[lanes[0]].length);
-                        from <= to
-                    }
+                lanes.iter().filter(|&&q| self.net.lanes[q].allows(mask)).count() >= min_lanes && self.net.lanes[lanes[0]].allows(mask) && {
+                    let (from, to) = spots(self.net.lanes[lanes[0]].length);
+                    from <= to
+                }
             })
             .collect();
         if cands.is_empty() {
@@ -90,7 +111,12 @@ impl Simulation {
         let (from, to) = spots(len);
         let s = rng.uniform(from, to);
         let z = rng.normal();
-        let dwell = (DWELL_MEDIAN * (DWELL_SIGMA * z).exp()).min(DWELL_MAX);
+        let (median, sigma, max) = match self.vehicles[id].class {
+            VehicleClass::Truck => (DWELL_MEDIAN, DWELL_SIGMA, DWELL_MAX),
+            _ if rng.unit() < 0.5 => PICK_UP,
+            _ => DROP_OFF,
+        };
+        let dwell = (median * (sigma * z).exp()).min(max);
         self.vehicles[id].delivery = Some(Delivery { link, s, dwell, until: None });
     }
 
@@ -139,7 +165,11 @@ impl Simulation {
                         let v = &mut self.vehicles[id];
                         v.delivery.as_mut().unwrap().until = Some(now + d.dwell);
                         v.v = 0.0;
-                        self.stats.deliveries += 1;
+                        if v.class == VehicleClass::Car {
+                            self.stats.passenger_stops += 1;
+                        } else {
+                            self.stats.deliveries += 1;
+                        }
                     }
                 }
             }

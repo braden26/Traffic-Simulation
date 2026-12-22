@@ -53,6 +53,9 @@ pub struct Ped {
     pub dest_stop: Option<usize>,
     /// On a crossing, and a vehicle on the next lane stops them now.
     pub held: bool,
+    /// Time (s) that this pedestrian makes almost no way in a crowd.
+    #[serde(default)]
+    pub slow_time: f64,
 }
 
 /// Speed factor from the Kladek form of the Weidmann fundamental diagram:

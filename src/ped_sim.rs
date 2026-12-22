@@ -11,6 +11,10 @@ use crate::signals::{Aspect, GroupDemand};
 use crate::sim::{PedOcc, Simulation};
 use crate::vehicle::DwellPhase;
 
+/// After this time (s) without progress the push of the others gets weaker,
+/// down to this share [D].
+const SQUEEZE_AFTER: f64 = 2.0;
+const SQUEEZE_LEAST: f64 = 0.1;
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
 
@@ -140,6 +144,7 @@ impl Simulation {
             violator: false,
             dest_stop,
             held: false,
+            slow_time: 0.0,
         };
         if id == self.peds.len() {
             self.peds.push(ped);
@@ -301,6 +306,11 @@ impl Simulation {
                 let Some(win) = self.vehicle_window(u, c, k.other_begin, k.other_end, true) else { continue };
                 let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
                 if committed {
+                    // Stands before the crossing: it waits for people on it.
+                    let d = self.dist_to_connector(u, c).unwrap_or(0.0) + k.other_begin;
+                    if !gap_rule && w.v < 0.1 && d > 0.3 {
+                        continue;
+                    }
                     if win.overlaps(&mine, h) {
                         return (false, false);
                     }
@@ -447,6 +457,9 @@ impl Simulation {
             if fl > pp.max_accel {
                 force = force * (pp.max_accel / fl);
             }
+            // Somebody who gets no further in a crowd turns sideways and
+            // squeezes through (else two crowds hold each other for ever).
+            force = force * (1.0 - (p.slow_time - SQUEEZE_AFTER) / SQUEEZE_AFTER).clamp(SQUEEZE_LEAST, 1.0);
             let density = (count as f64 + 1.0) / (std::f64::consts::PI * 1.5 * 1.5);
             let v_des_mag = p.v_pref * weidmann_factor(density, &pp);
             // Target point: lookahead along the path; stop at the kerb if the
@@ -454,15 +467,26 @@ impl Simulation {
             let at_kerb_stop =
                 p.edge_idx + 1 < p.path.len() && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some() && p.committed.is_none();
             let look = 1.5;
+            // People walk on the side of the walkway where they would drive,
+            // each at a distance of their own from its middle: so the two
+            // directions pass each other, also where a crowd waits at a kerb
+            // [D] (with all on the middle line, crowds in both directions
+            // held each other for ever from about 1,500 people/h).
+            let own_side = |we: &crate::network::WalkEdge, s_geom: f64, fwd: bool| {
+                let half = (we.width / 2.0 - p.radius).max(0.0);
+                let u = keyed_u01(self.seed, stream::PED_SIDE, p.key, 0);
+                let side = if fwd == self.net.left_hand_traffic { 1.0 } else { -1.0 };
+                we.geom.point_at(s_geom) + we.geom.tangent_at(s_geom).perp_left() * (side * half * (0.1 + 0.8 * u))
+            };
             let target = if s_dir + look <= len || at_kerb_stop || p.edge_idx + 1 >= p.path.len() {
                 let s_t = (s_dir + look).min(len);
                 let s_geom = if forward { s_t } else { len - s_t };
-                edge.geom.point_at(s_geom)
+                own_side(edge, s_geom, forward)
             } else {
                 let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
                 let nfwd = p.path_from[p.edge_idx + 1] == ne.a;
                 let s_t = (s_dir + look - len).min(ne.geom.length());
-                ne.geom.point_at(if nfwd { s_t } else { ne.geom.length() - s_t })
+                own_side(ne, if nfwd { s_t } else { ne.geom.length() - s_t }, nfwd)
             };
             let mut dir = (target - p.pos).normalized();
             let mut speed = v_des_mag;
@@ -629,6 +653,16 @@ impl Simulation {
                 }
             }
             p.held = hold[pid].is_some();
+            let waits = p.held || matches!(p.state, PedState::Waiting { .. });
+            let (s_new, _) = edge.geom.project(p.pos);
+            let progress = if forward { s_new - s_dir_old } else { edge.geom.length() - s_new - s_dir_old };
+            p.slow_time = if waits {
+                0.0
+            } else if progress > 0.2 * p.v_pref * dt {
+                (p.slow_time - dt).max(0.0)
+            } else {
+                (p.slow_time + dt).min(2.0 * SQUEEZE_AFTER)
+            };
             // Hard stop at a held strip edge.
             if let Some(st) = hold[pid] {
                 let (s_now, _) = edge.geom.project(p.pos);

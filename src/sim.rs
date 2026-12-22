@@ -115,6 +115,9 @@ pub struct Stats {
     /// Kerb deliveries started (double-parked trucks).
     #[serde(default)]
     pub deliveries: u64,
+    /// Passenger stops of cars in the kerb lane started.
+    #[serde(default)]
+    pub passenger_stops: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +200,8 @@ pub struct Simulation {
     zone_limits: Vec<(LinkId, f64)>,
     /// Share of trucks that double-park for a delivery.
     kerb_share: f64,
+    /// Share of cars that stop in the kerb lane for passengers.
+    passenger_share: f64,
     /// Incidents and trucks on their delivery stop (with `occ`).
     blockers: Vec<blockers::Blocker>,
     /// Lanes with an incident close to their start.
@@ -258,6 +263,7 @@ impl Simulation {
             base_link_limits: Vec::new(),
             zone_limits: Vec::new(),
             kerb_share: 0.0,
+            passenger_share: 0.0,
             blockers: Vec::new(),
             entry_blocked: Vec::new(),
             reach,

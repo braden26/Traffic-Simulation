@@ -33,7 +33,6 @@ use crate::geom::{Polyline, Vec2};
 use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId, Structure};
 use crate::params::Params;
 use crate::rail::{RailLine, Signalling, Station};
-use crate::rng::SplitMix64;
 use crate::scenarios::DemoCity;
 use crate::signals::{auto_plan, ControlMode, Controller, Phase};
 use crate::sim::Simulation;
@@ -574,6 +573,30 @@ const SAME_AVENUE_WEIGHT: f64 = 6.0;
 
 /// Share of trucks in the motor vehicle demand (see `midtown_scaled`).
 pub const TRUCK_SHARE: f64 = 0.05;
+/// People per hour on both sidewalks together of each avenue, 12th to 1st
+/// (order of `AVENUES`), weekday 12:30-13:30: means of the pedestrian model of
+/// Sevtsuk et al. (Nature Cities 2025, fitted to 1,011 counts), which agrees
+/// with the NYC DOT Bi-Annual Pedestrian Counts of 2026 within 4 % (sum of 14
+/// places). See docs/research/12. [V] 12th Avenue and Broadway: [D].
+const AVENUE_WALKERS: [f64; 14] =
+    [300.0, 580.0, 740.0, 1670.0, 2770.0, 3490.0, 3770.0, 3810.0, 3820.0, 2430.0, 3230.0, 2860.0, 1510.0, 615.0];
+const BROADWAY_WALKERS: f64 = 3500.0;
+/// Blocks of one walk along an avenue, and along a street.
+const WALK_BLOCKS_AVENUE: usize = 5;
+const WALK_BLOCKS_STREET: usize = 2;
+
+/// The same for the block of street `num` that starts at avenue `i` (index
+/// in `AVENUES`): 3,000-4,000 between 6th and Lexington Avenue, 300-1,000 at
+/// the rivers, 1,300-2,100 in the mean; 34th, 42nd and 57th Street more [V].
+fn street_walkers(num: u32, i: usize) -> f64 {
+    let block = match i {
+        6..=9 => 3300.0,
+        3..=11 => 1900.0,
+        _ => 600.0,
+    };
+    block * if matches!(num, 34 | 42 | 57) { 1.25 } else { 1.0 }
+}
+
 /// Share of trucks that double-park once for a delivery (doc 06 Section
 /// 2.6: about 40 % of commercial vehicles park where they may not).
 pub const DOUBLE_PARK_SHARE: f64 = 0.4;
@@ -1153,21 +1176,26 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
             sim.add_flow(class, e, x, rate, 0.0, until);
         }
     }
-    // Pedestrians: short walks (150-700 m) between sidewalk corners, about
-    // 9,000 per hour at scale 1.0, plus walks in and out at the edges.
-    let mut rng = SplitMix64::keyed(&[seed, 0x4D48_5454]);
-    let pos = |w: usize| sim.net.walk_nodes[w].pos;
-    let mut ped_pairs = Vec::new();
-    while ped_pairs.len() < 300 {
-        let a = corner_walk_nodes[(rng.unit() * corner_walk_nodes.len() as f64) as usize % corner_walk_nodes.len()];
-        let c = corner_walk_nodes[(rng.unit() * corner_walk_nodes.len() as f64) as usize % corner_walk_nodes.len()];
-        let d = pos(a).distance(pos(c));
-        if (150.0..700.0).contains(&d) {
-            ped_pairs.push((a, c));
-        }
+    // Pedestrians: straight walks of about 400-500 m on the sidewalks of the
+    // avenues and streets, both sides and both ways, so that each block has
+    // its measured number of people (`AVENUE_WALKERS`, `street_walkers`).
+    let corners = CornerIndex::new(&sim.net, &corner_walk_nodes);
+    let kp = k * std::env::var("XPED").map_or(1.0, |s| s.parse::<f64>().unwrap());
+    let mut walks: Vec<(usize, usize, f64)> = Vec::new();
+    for i in 0..ni {
+        let line: Vec<(Vec2, f64)> =
+            (0..nj).filter(|&j| grid[i][j].is_some()).map(|j| (Vec2::new(avenue_x(i, j), y(j)), AVENUE_WALKERS[i])).collect();
+        corners.straight_walks(&line, WALK_BLOCKS_AVENUE, &mut walks);
     }
-    for (a, c) in ped_pairs {
-        sim.add_ped_flow(a, c, k * 30.0, 0.0, until);
+    let broadway = |num: u32, x: f64| (Vec2::new(x, y(street_index(num))), BROADWAY_WALKERS);
+    corners.straight_walks(&BROADWAY_NORTH.map(|(s, x)| broadway(s, x)), WALK_BLOCKS_AVENUE, &mut walks);
+    for (j, st) in STREETS.iter().enumerate() {
+        let line: Vec<(Vec2, f64)> =
+            (0..ni).filter(|&i| grid[i][j].is_some()).map(|i| (Vec2::new(avenue_x(i, j), y(j)), street_walkers(st.0, i))).collect();
+        corners.straight_walks(&line, WALK_BLOCKS_STREET, &mut walks);
+    }
+    for (a, c, per_hour) in walks {
+        sim.add_ped_flow(a, c, kp * per_hour, 0.0, until);
     }
     let w = walk_nodes.len();
     for q in 0..w {
@@ -1178,6 +1206,53 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     let mut all_exits = exits;
     all_exits.sort_unstable();
     DemoCity { sim, entries: all_entries, exits: all_exits, walk_nodes, schedule }
+}
+
+/// Finds sidewalk corners by place.
+struct CornerIndex<'a> {
+    net: &'a crate::network::Network,
+    corners: &'a [usize],
+}
+
+impl<'a> CornerIndex<'a> {
+    fn new(net: &'a crate::network::Network, corners: &'a [usize]) -> Self {
+        Self { net, corners }
+    }
+
+    fn nearest(&self, p: Vec2) -> usize {
+        let d = |w: usize| self.net.walk_nodes[w].pos.distance(p);
+        *self.corners.iter().min_by(|&&a, &&b| d(a).total_cmp(&d(b))).unwrap()
+    }
+
+    /// Adds walks (from, to, per hour) along a line of junctions, each with
+    /// the people per hour of the block after it: both sidewalks, both ways,
+    /// `blocks` blocks long, one start at each junction. Walks that start or
+    /// end outside the line are cut at its ends.
+    fn straight_walks(&self, line: &[(Vec2, f64)], blocks: usize, out: &mut Vec<(usize, usize, f64)>) {
+        let n = line.len();
+        if n < 2 {
+            return;
+        }
+        for side in [1.0, -1.0] {
+            // The corner after junction q (towards q + 1) and the one before.
+            let corner = |q: usize, after: bool| {
+                let o = if q + 1 < n { q + 1 } else { q - 1 };
+                let u = (line[o].0 - line[q].0).normalized() * if o > q { 1.0 } else { -1.0 };
+                self.nearest(line[q].0 + u.perp_left() * (side * 9.0) + u * if after { 9.0 } else { -9.0 })
+            };
+            for first in 0..n + blocks - 1 {
+                let (a, b) = ((first + 1).saturating_sub(blocks), (first + 1).min(n - 1));
+                if a >= b {
+                    continue;
+                }
+                let mean = line[a..b].iter().map(|p| p.1).sum::<f64>() / (b - a) as f64;
+                let rate = mean / (4 * blocks) as f64;
+                let (from, to) = (corner(a, true), corner(b, false));
+                out.push((from, to, rate));
+                out.push((to, from, rate));
+            }
+        }
+    }
 }
 
 /// The phase that serves the main road: avenue (north-south), Broadway or a
