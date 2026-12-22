@@ -117,3 +117,94 @@ fn incident_placement_is_checked() {
     sim.clear_incidents();
     assert!(!sim.vehicles[a].alive);
 }
+
+/// Two-lane streets with an incident in the kerb lane of every entry link:
+/// the traffic that turns to the kerb side at the next junction goes around
+/// the incident and comes back into the lane after it, or (incident at the
+/// stop line, no room after it) takes another route. Nobody waits behind an
+/// incident for good: every trip finishes.
+#[test]
+fn traffic_does_not_wait_for_good_behind_an_incident_in_the_turn_lane() {
+    for at_stop_line in [false, true] {
+        let mut g = scenarios::grid(
+            3,
+            3,
+            250.0,
+            NodeControl::Signal,
+            vec![LaneSpec::road(), LaneSpec::road()],
+            ControlMode::FixedTime,
+            Params::default(),
+            3,
+        );
+        let entries = g.entries.clone();
+        let exits = g.exits.clone();
+        for (i, &e) in entries.iter().enumerate() {
+            for k in 1..4 {
+                g.sim.add_flow(VehicleClass::Car, e, exits[(i + k) % exits.len()], 120.0, 0.0, 1200.0);
+            }
+        }
+        g.sim.run_for(120.0);
+        let mut placed = 0;
+        for &e in &entries {
+            let lane = g.sim.net.links[e].lanes[0];
+            let len = g.sim.net.lanes[lane].length;
+            let mut s = if at_stop_line { len - 2.0 } else { len * 0.6 };
+            while s > 20.0 && g.sim.add_incident(lane, s).is_err() {
+                s -= 7.0;
+            }
+            placed += usize::from(s > 20.0);
+        }
+        assert_eq!(placed, entries.len(), "room for every incident");
+        g.sim.run_for(1600.0);
+        let what = if at_stop_line { "incidents at the stop line" } else { "incidents part-way" };
+        assert_safe(&g.sim, what);
+        let st = &g.sim.stats;
+        eprintln!("{what}: spawned {} arrived {} stranded reroutes {}", st.spawned, st.arrived, st.stranded_reroutes);
+        assert_eq!(st.teleported, 0);
+        assert_eq!(g.sim.active_vehicles(), entries.len(), "{what}: only the incidents are left");
+        assert_eq!(st.arrived, st.spawned, "{what}: every trip finished");
+    }
+}
+
+/// A vehicle that has committed to its next junction when a link further on
+/// its route closes keeps its next link, and chooses a new route on that
+/// link: it does not drive into the closed link.
+#[test]
+fn a_committed_vehicle_takes_a_new_route_after_its_next_junction() {
+    let mut g =
+        scenarios::grid(3, 3, 150.0, NodeControl::AllWayStop, vec![LaneSpec::motor()], ControlMode::FixedTime, Params::default(), 9);
+    let (o, d) = (g.entries[0], g.exits[1]);
+    g.sim.add_flow(VehicleClass::Car, o, d, 300.0, 0.0, 1200.0);
+    g.sim.run_for(120.0);
+    // The link that the most committed vehicles use two or more links ahead.
+    let mut count = vec![0usize; g.sim.net.links.len()];
+    for v in g.sim.vehicles.iter().filter(|v| v.alive && v.committed.is_some()) {
+        for &l in v.route.iter().skip(v.route_idx + 2) {
+            count[l] += 1;
+        }
+    }
+    count[d] = 0;
+    let busy = (0..count.len()).max_by_key(|&l| count[l]).unwrap();
+    assert!(count[busy] > 0, "a committed vehicle uses a link two links ahead");
+    let watch: Vec<(usize, u64)> = g
+        .sim
+        .vehicles
+        .iter()
+        .filter(|v| v.alive && v.committed.is_some() && v.route.iter().skip(v.route_idx + 2).any(|&l| l == busy))
+        .map(|v| (v.id, v.agent_key))
+        .collect();
+    let lane = g.sim.net.links[busy].lanes.iter().copied().find(|&q| g.sim.net.lanes[q].allows(modes::CAR)).unwrap();
+    let len = g.sim.net.lanes[lane].length;
+    let mut s = len - 2.0;
+    while s > 7.0 && g.sim.add_incident(lane, s).is_err() {
+        s -= 3.0;
+    }
+    assert!(g.sim.link_closed(busy), "the incident closes the link");
+    g.sim.run_for(600.0);
+    assert_safe(&g.sim, "committed vehicles");
+    // Slots of vehicles that finished are used again: compare the keys.
+    for (id, key) in watch {
+        let v = &g.sim.vehicles[id];
+        assert!(!(v.alive && v.agent_key == key && v.current_link() == busy), "vehicle {id} drove into the closed link");
+    }
+}

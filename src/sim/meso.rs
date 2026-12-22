@@ -384,12 +384,12 @@ impl Simulation {
         }
     }
 
-    /// A link of the rest of the route is closed: choose a new route from
-    /// this link.
+    /// A link or a turn of the rest of the route is closed: choose a new
+    /// route from this link.
     fn meso_check_route(&mut self, link: LinkId, i: usize) {
         let m = &self.meso.links[link].queue[i];
         let v = &m.veh;
-        if !v.route[v.route_idx + 1..].iter().any(|&l| self.travel_times.closed[l]) {
+        if !self.route_blocked(&v.route, v.route_idx) {
             return;
         }
         let dest = *v.route.last().unwrap();

@@ -56,8 +56,10 @@ impl Simulation {
         if rng.unit() >= self.kerb_share {
             return;
         }
-        // Links of the route, not the first or the last, with room.
-        let cands: Vec<usize> = v.route[1..v.route.len().saturating_sub(1)]
+        // Links of the route, not the first or the last, with room (none
+        // for a route of one or two links).
+        let inner = v.route.get(1..v.route.len().saturating_sub(1)).unwrap_or(&[]);
+        let cands: Vec<usize> = inner
             .iter()
             .copied()
             .filter(|&l| {

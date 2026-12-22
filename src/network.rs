@@ -2136,9 +2136,16 @@ fn near_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<(f64, f64)>
     let len = a.length();
     let n = (len / 0.25).ceil().max(1.0) as usize;
     let mut z = (f64::INFINITY, f64::NEG_INFINITY);
+    // No point further than `reach` from the box of `b` can be in the zone
+    // (cos <= 1): skip the projection for those (most samples at a node).
+    let reach = wb / 2.0 + wa / 2.0 - NEAR_MARGIN;
+    let (lo, hi) = b.bounds();
     for i in 0..=n {
         let s = len * i as f64 / n as f64;
         let p = a.point_at(s);
+        if p.x < lo.x - reach || p.x > hi.x + reach || p.y < lo.y - reach || p.y > hi.y + reach {
+            continue;
+        }
         let (sb, _) = b.project(p);
         let d = p.distance(b.point_at(sb));
         let cos = a.tangent_at(s).dot(b.tangent_at(sb)).abs();
@@ -2165,6 +2172,12 @@ fn merge_zone(a: &Polyline, b: &Polyline, d: f64) -> f64 {
 
 /// Conflict zone of two crossing paths. Returns ((a_begin, a_end), (b_begin, b_end)).
 fn crossing_zone(a: &Polyline, wa: f64, b: &Polyline, wb: f64) -> Option<((f64, f64), (f64, f64))> {
+    // Paths whose boxes are further apart than the two half widths can
+    // neither cross nor touch.
+    let (r, (alo, ahi), (blo, bhi)) = ((wa + wb) / 2.0, a.bounds(), b.bounds());
+    if alo.x > bhi.x + r || blo.x > ahi.x + r || alo.y > bhi.y + r || blo.y > ahi.y + r {
+        return None;
+    }
     let hits = intersect(a, b);
     if hits.is_empty() {
         // The centrelines do not cross, but the bodies can still touch (for
