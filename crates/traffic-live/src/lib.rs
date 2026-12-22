@@ -84,6 +84,9 @@ pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
 /// that vehicles near the edge of the screen do not come and go.
 pub const VIEW_MARGIN: f64 = 60.0;
 
+/// A click up to this distance (m) beside a street lane is on that lane.
+const CLICK_REACH: f64 = 4.0;
+
 /// The scenarios a page can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
@@ -234,24 +237,8 @@ impl LiveRun {
         whole_street: bool,
     ) -> Result<Vec<usize>, String> {
         let sim = &mut self.city.sim;
-        let p = traffic_sim::geom::Vec2::new(x, y);
         let car = traffic_sim::network::modes::CAR;
-        // (distance outside the lane, |offset from the centre|, lane, s)
-        let mut best: Option<(f64, f64, usize, f64)> = None;
-        for (i, l) in sim.net.lanes.iter().enumerate() {
-            if l.link.is_none() || !l.allows(car) {
-                continue;
-            }
-            let (s, lat) = l.geom.project(p);
-            let out = (l.geom.point_at(s).distance(p) - l.width / 2.0).max(0.0);
-            if s <= 0.0 || s >= l.length || out > 4.0 {
-                continue;
-            }
-            if best.is_none_or(|b| (out, lat.abs()) < (b.0, b.1)) {
-                best = Some((out, lat.abs(), i, s));
-            }
-        }
-        let Some((_, _, lane, s)) = best else {
+        let Some((lane, s)) = sim.net.lane_at(Vec2::new(x, y), CLICK_REACH, car) else {
             return Err("no street for cars here".into());
         };
         // The click marks the middle of the car (about 4.5 m long).
@@ -297,26 +284,11 @@ impl LiveRun {
         limit: Option<f64>,
     ) -> Result<Vec<usize>, String> {
         let sim = &mut self.city.sim;
-        let p = Vec2::new(x, y);
         let motor = traffic_sim::network::modes::MOTOR;
-        let mut best: Option<(f64, usize)> = None;
-        for l in sim.net.lanes.iter() {
-            let Some(link) = l.link else { continue };
-            if l.modes & motor == 0 {
-                continue;
-            }
-            let (s, _) = l.geom.project(p);
-            let out = (l.geom.point_at(s).distance(p) - l.width / 2.0).max(0.0);
-            if s <= 0.0 || s >= l.length || out > 4.0 {
-                continue;
-            }
-            if best.is_none_or(|b| out < b.0) {
-                best = Some((out, link));
-            }
-        }
-        let Some((_, link)) = best else {
+        let Some((lane, _)) = sim.net.lane_at(Vec2::new(x, y), CLICK_REACH, motor) else {
             return Err("no street here".into());
         };
+        let link = sim.net.lanes[lane].link.unwrap();
         let mut links = vec![link];
         if let Some(r) = sim.net.links[link].reverse {
             links.push(r);
@@ -959,6 +931,45 @@ mod tests {
         // A second whole-street incident at the same place fails and adds none.
         assert!(run.add_incident_at(p.x, p.y, true).is_err());
         assert_eq!(run.city.sim.incidents().len(), ids.len());
+    }
+
+    /// Where a bridge crosses a street, a click is for the bridge (it is
+    /// drawn over the street).
+    #[test]
+    fn a_click_on_a_bridge_is_not_for_the_street_below() {
+        let mut run = LiveRun::new(Scenario::Midtown, 3);
+        run.city.sim.set_demand_scale(0.0);
+        let car = traffic_sim::network::modes::CAR;
+        let lanes: Vec<_> = run.city.sim.net.lanes.clone();
+        let street = |l: &&traffic_sim::network::Lane| l.link.is_some() && l.allows(car);
+        let mut tried = 0;
+        for up in lanes.iter().filter(street) {
+            let mut s = 20.0;
+            while s < up.length - 20.0 && tried < 20 {
+                let above = up.geom.point_at(s);
+                // The click is nearer to the centre of the street below.
+                let below = lanes.iter().filter(street).find_map(|l| {
+                    let (q, _) = l.geom.project(above);
+                    let at = l.geom.point_at(q);
+                    let beside = (0.3..1.2).contains(&at.distance(above));
+                    let inside = q > 20.0 && q < l.length - 20.0;
+                    (up.z_at(s) - l.z_at(q) > 4.0 && beside && inside).then_some(at)
+                });
+                if let Some(p) = below {
+                    tried += 1;
+                    let ids = run.add_incident_at(p.x, p.y, false).unwrap();
+                    let lane = run.city.sim.vehicles[ids[0]].lane;
+                    assert!(
+                        (lanes[lane].z_at(lanes[lane].geom.project(p).0) - up.z_at(s)).abs() < 1.0
+                    );
+                    run.city.sim.clear_incidents();
+                    let links = run.set_speed_limit_at(p.x, p.y, Some(8.0)).unwrap();
+                    assert!(links.contains(&lanes[lane].link.unwrap()));
+                }
+                s += 1.0;
+            }
+        }
+        assert!(tried > 0, "no bridge over a street in Midtown");
     }
 
     #[test]
