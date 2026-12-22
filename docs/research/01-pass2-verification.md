@@ -43,6 +43,10 @@ Recommendation [D]: city streets use v0 = speed limit x driver factor
 a = 1.2 m/s², b = 2.0 m/s². Calibrate T so that the signal discharge
 headway is ≈ 1.9 s (Section 9 of the baseline).
 
+**Superseded for city cars (passes 7 and 11):** use T mean 1.0 s and a mean
+1.5-1.8 m/s². See `06-review-and-gap-research.md` Section 2.9. Any
+recommendation above with T 1.2 s and a 1.2 m/s² is out of date.
+
 ### 2.2 IIDM (use instead of the plain IDM) [V, pass 6]
 
 Source: Treiber & Kesting, *Traffic Flow Dynamics* (2013), Section 11.3.6.

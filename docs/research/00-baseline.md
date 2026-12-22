@@ -13,7 +13,8 @@ This document uses short sentences in the style of Simplified Technical English.
 > `06-review-and-gap-research.md` (full review; current parameter registry in Section 3) and
 > `07-long-distance-travel.md` (gateways, motorways, rail, HSR, air, ferries) and
 > `08-traffic-devices-enforcement-construction.md` (devices, speed limits, enforcement, work zones),
-> `09-bridges-tunnels-railways.md` and `10-manhattan-model.md` (Manhattan data and calibration targets).
+> `09-bridges-tunnels-railways.md`, `10-manhattan-model.md` (Manhattan data and calibration targets) and
+> `11-review-of-all-research.md` (pass 11: latest full review, correction log and open items).
 
 ## 0. How to read this document
 
@@ -36,7 +37,7 @@ validation targets in Section 9.
 | Car longitudinal motion | IDM, with IIDM correction and small stochastic noise | Collision-free in normal conditions, 6 intuitive parameters, 25 years of validation |
 | Car lane change | MOBIL, plus mandatory-change logic for turns | Uses the same IDM accelerations. Cheap. Politeness parameter gives driver variety |
 | Junctions | Lane-level conflict areas + gap acceptance + signal control | Matches HCM capacity data. Prevents gridlock bugs |
-| Signals | Fixed-time (Webster) baseline; actuated; max-pressure for "smart" upgrade | Max-pressure is decentralized and proven to stabilize queues |
+| Signals | Fixed-time (Webster) baseline; actuated; max-pressure for "smart" upgrade | Max-pressure is decentralized. It is proven to stabilize queues only if links have unlimited storage (pass 6) |
 | Pedestrians | Anticipatory (time-to-collision) steering, ORCA-type for scale | Modern data show interaction depends on time to collision, not distance |
 | Cyclists | Own vehicle class: IDM-type longitudinal with lateral position inside a lane | Bicycle flow is wide and two-dimensional, not single-file |
 | Bus / tram on street | IDM vehicle with stop-and-dwell logic; tram is track-bound, no lane change | Dwell time model from TCQSM 4th ed. research |
@@ -267,7 +268,8 @@ Use a per-agent speed distribution.
     deceleration 6 m/s².
 - Single-file bicycle flow jams above ≈ 0.37 bicycles/m [V].
 - Real urban cruising speeds are higher than in this experiment:
-  ≈ 15-20 km/h conventional, ≈ 20-25 km/h e-bike [K]. Use a speed
+  ≈ 15-20 km/h conventional, ≈ 20-25 km/h e-bike [K] (pass 11 has measured
+  values: 16.1 km/h and 19.0 km/h). Use a speed
   distribution with an e-bike share.
 
 ### 6.2 Recommended model [D]
@@ -413,6 +415,9 @@ Build a headless test harness from day one. Test these emergent results:
 ---
 
 ## 10. Open questions for pass 2
+
+**Out of date.** Later passes answered most of these questions. The current list
+is in `11-review-of-all-research.md`, Section 5.
 
 1. Read the **HCM 7th edition** directly. Confirm saturation flow, TWSC and
    roundabout values in Section 4.2.

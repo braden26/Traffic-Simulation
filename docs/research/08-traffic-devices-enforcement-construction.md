@@ -90,17 +90,28 @@ Source: FHWA Traffic Calming ePrimer, modules 3 and 4.
 
 ### 3.1 Stop sign behaviour (FHWA-HRT-17-016, SHRP2 naturalistic data, rural high-speed intersections) [V]
 
-| Minimum speed at stop | Share of crossings |
+| Minimum speed at stop | Share of **all** crossings (n = 396) |
 |---|---|
 | 0 mph (full stop) | **49.7%** |
 | ≤ 3 mph | 65.9% |
 | ≤ 6 mph | 82.3% |
 
-- With no other traffic, median minimum speed = 4 mph; with cross traffic
-  or a queue, median = 0 (full stop).
-- Model [D]: stop-sign arrival: if a conflicting vehicle or pedestrian is
-  visible → full stop; else full stop with p ≈ 0.5, roll at 3-6 mph with p
-  ≈ 0.35, roll faster with p ≈ 0.15. (Region and enforcement change this.)
+- **Pass 11 correction.** The first version used 49.7% as the share of full
+  stops with no other traffic. That is wrong. 49.7% is for all crossings, and
+  most of these (332 of 411) had cross traffic or a queue. With no other
+  traffic the **median minimum speed is 4 mph**, so fewer than half of the
+  drivers stop fully. The source gives no exact share for this case.
+- With both cross traffic and a queue the median is 0. With only one of the
+  two, the medians are 2.5 and 0 mph (the text does not say clearly which is
+  which). So some drivers roll also when other traffic is present.
+- Town streets (St. Cloud, Minnesota, 4 area types, n = 2,400, with and without
+  other traffic): **35% full stop, 52% rolling stop (≤ 5 mph), 13% no stop**
+  (> 5 mph) [V, pass 11]. Police near the sign raise full stops.
+- Model [D]: with no conflict in sight: full stop p = **0.25**, roll at
+  3-6 mph p = **0.55**, faster (6-10 mph) p = **0.20**. This mix gives a median
+  of ≈ 4.4 mph (source: 4 mph). With a conflict in sight: the driver gives
+  way, and a full stop is the safe default. (Region and enforcement change
+  these shares.)
 
 ### 3.2 Yield sign [V / K]
 
@@ -122,8 +133,13 @@ Source: FHWA Traffic Calming ePrimer, modules 3 and 4.
 - Move-up time 2.0 s (groups 1-4), 2.3 s (groups 5-6).
 - Model [D]: first-arrived first-served at the stop line, with a
   per-driver start-up time so that the headways above emerge. Test: a
-  4-leg single-lane all-way stop with equal demand → ≈ 6-7 s headway per
-  approach when all are busy (≈ 500-600 veh/h per approach).
+  4-leg single-lane all-way stop with a queue on all legs → 7-9.6 s headway
+  per approach, thus **≈ 375-525 veh/h per approach** (1,500-2,100 veh/h total).
+- Pass 11 correction: the first version said 6-7 s and 500-600 veh/h. This did
+  not agree with the HCM table above: 9.6 s gives 3,600 / 9.6 = 375 veh/h.
+  Field data: ≈ 525 veh/h per approach with queues on the other legs, ≈ 1,100
+  with no conflict (Kyte et al.); total up to ≈ 1,900 (Hebert); Bozeman 2017
+  measured lower totals, 400-1,400 (mean ≈ 780-890) [V-sec, Montana State].
 
 ---
 
@@ -152,11 +168,12 @@ Source: FHWA Traffic Calming ePrimer, modules 3 and 4.
   4% injury crashes vs 7% with paint only (Poland).
 - Entry radii 39-50 ft (12-15 m), smaller than US multilane (> 65 ft).
 
-### 4.3 Mini-roundabout [K]
+### 4.3 Mini-roundabout [V, pass 11]
 
-FHWA mini-roundabout page did not load. Common values [K]: inscribed
-diameter 45-90 ft (14-27 m), fully traversable central island, for speeds
-≤ 30 mph, up to ≈ 15,000 entering veh/day. Model as a roundabout with a
+FHWA roundabout technical summary: inscribed diameter 45-90 ft (13-27 m),
+fully traversable central island, entry design speed 15-20 mph (25-30 km/h),
+one entry lane, up to ≈ 15,000 veh/day without a detailed analysis (single-lane
+roundabout: ≈ 25,000; two-lane: ≈ 45,000). Model as a roundabout with a
 smaller critical gap and trucks driving over the island.
 
 ### 4.4 Model [D]
@@ -178,7 +195,7 @@ FHWA-HRT-15-043 summary (staged pedestrians unless noted):
 | Gateway signs + RRFB | 85% |
 | RRFB (many studies) | **35-98%**, typical ≈ 60-85% |
 | RRFB, FHWA open-road study | ≈ 59% day (circular beacon 63%); activation → 3.68 × odds of yielding |
-| Pedestrian hybrid beacon (PHB / HAWK) | higher than RRFB (no number in this source) [K: ≈ 90%+] |
+| Pedestrian hybrid beacon (PHB / HAWK) | **96%** mean, 87-100% by site (20 sites in Tucson and Austin, 1,149 activations; FHWA-HRT-16-040) [V, pass 11] |
 
 Model [D]: add `+device` terms to the yield logit from pass 7 §2.2:
 RRFB active ≈ +1.3 on the log-odds scale (≈ × 3.7 odds); PHB → treat as a
@@ -249,6 +266,21 @@ risk at 30 km/h.
 - Mobile police: a temporary area effect that fades over days to weeks
   after removal [K].
 - Budget cost for the player; fines as income (optional).
+
+---
+
+### 7.3 Red-light cameras (Campbell review, 2020) [V, pass 11]
+
+| Outcome | Change (95% interval) |
+|---|---|
+| Right-angle crashes | -24% (-45 to -10%) |
+| Right-angle injury crashes | -29% (-42 to -14%) |
+| Rear-end crashes | **+19%** (+9 to +31%) |
+| All crashes | -2% (-9 to +7%): not significant |
+| Red-light violations | one study: -61% (-70 to -50%) |
+
+Model [D]: a camera lowers the red-running share and raises the share of
+drivers who brake hard at yellow. The net effect on all crashes is about zero.
 
 ---
 
@@ -339,6 +371,9 @@ other side between them) → handedness-neutral geometry (pass 5) covers it.
 
 ### 10.3 Level crossings (MUTCD 2003, Part 8D) [V]
 
+Pass 11: the times below are the same in Indiana's edition of the 11th MUTCD
+(Part 8, current rules) [V-sec for the federal text].
+
 - Flashing lights at least **20 s** before the train arrives.
 - Gate descent starts ≥ 3 s after lights start; gate horizontal ≥ 5 s
   before the train; gate up in ≤ 12 s after the train clears.
@@ -393,19 +428,23 @@ signals need rail pre-emption (clear the tracks first).
   signs (raise diversion), public information (raise diversion to ≈ 10%+).
 - Utility works (water, power) and building sites also block curb lanes and
   sidewalks; same object.
-- Open items for later: crash rates in work zones, work zone duration data
+- Safety [V, pass 11]: a meta-analysis (Theofilatos et al.) finds that crashes
+  rise with work zone length (coefficient ≈ 0.85). The effect of duration is
+  not significant after a correction for publication bias. USA 2022: 891
+  deaths in work zones; 21% of the fatal crashes were rear-end collisions.
+- Open items for later: work zone duration data
   by project type, pedestrian detours, transit bridging buses, cost data.
 
 ---
 
 ## 12. Remaining open items
 
-1. Mini-roundabout capacity model (FHWA source not loaded).
-2. PHB yield rates (number not in source read).
-3. Ramp meter wait limits and ALINEA parameters.
-4. Red-light camera effect, kangaroo effect size, enforcement decay.
+1. Mini-roundabout capacity equation (sizes and daily volume closed in pass 11).
+2. (Closed in pass 11.) PHB yield rate.
+3. Ramp meter wait limits and ALINEA gain (update interval is usually 40 s).
+4. Kangaroo effect size, enforcement decay (red-light cameras closed in pass 11).
 5. DDI capacity and safety numbers.
-6. Work zone crash rates and duration statistics.
+6. Work zone duration statistics by project type.
 
 ## 13. Sources (read in this pass)
 

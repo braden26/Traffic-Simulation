@@ -364,6 +364,9 @@ years differ).
 | São Paulo | 2017 | 32% | 1% | 36% | 31% |
 
 Notes:
+- Tokyo, 23 wards, 2018: rail 33%, bus 3% of trips (ABeam) [V-sec, pass 11].
+  This is much lower than 51% in 2008; the areas and definitions probably
+  differ. Use ≈ 35-50% transit as the band.
 - Asian values are old (2005-2014). Chinese cycling shares in that period
   dropped and then rose again with e-bikes (Section 8.2) [K].
 - Review note: Mexico City walk 1% is almost certainly a survey definition
