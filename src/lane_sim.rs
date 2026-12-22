@@ -419,6 +419,11 @@ impl Simulation {
 
     /// True if no road user overlaps the swept area when moving to `lat`.
     pub(crate) fn lat_free(&self, id: VehicleId, lat: f64) -> bool {
+        self.lat_free_but(id, lat, |_| false)
+    }
+
+    /// The same without the road users that `skip` names.
+    pub(crate) fn lat_free_but(&self, id: VehicleId, lat: f64, skip: impl Fn(&Occ) -> bool) -> bool {
         let v = &self.vehicles[id];
         let lo = v.lat.min(lat);
         let hi = v.lat.max(lat);
@@ -463,7 +468,7 @@ impl Simulation {
                 // kept by car following, not by the lateral position.
                 let in_line =
                     (o_lat - v.lat).abs() < (o.width + v.driver.width) / 2.0 && !(o.pos > front - v.driver.length && o.pos - o.len < front);
-                touches && !away && !in_line
+                touches && !away && !in_line && !skip(o)
             });
             if blocked {
                 return false;

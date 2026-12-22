@@ -163,6 +163,8 @@ pub struct Simulation {
     next_key: u64,
     pub(crate) occ: Vec<Vec<Occ>>,
     pub(crate) reserved: Vec<f64>,
+    /// The vehicles that hold a reservation on each lane, by id.
+    pub(crate) reserved_by: Vec<Vec<VehicleId>>,
     pub(crate) conn_last_entry: Vec<f64>,
     pub peds: Vec<Ped>,
     pub(crate) crossing_occ: Vec<Vec<PedOcc>>,
@@ -213,12 +215,14 @@ const OVERHANG_TOLERANCE: f64 = 0.05;
 const SPAWN_MIN_GAP: f64 = 2.0;
 const SPAWN_TIME_GAP: f64 = 1.0;
 
+/// A bus that is not in the lane of its stop yet drives at this speed (m/s)
+/// over this distance (m) before the stop [D].
+const STOP_SEARCH_SPEED: f64 = 3.0;
+const STOP_SEARCH_ROOM: f64 = 20.0;
+
 /// Smallest gap behind a mandatory lane changer at which a follower holds
 /// back for it (m).
 const COURTESY_MIN_GAP: f64 = 1.0;
-/// A rider within this lateral distance (m) of its kerb position may turn to
-/// the near side without waiting for the kerb side to clear [D].
-const NEAR_TURN_KERB_TOLERANCE: f64 = 0.3;
 
 impl Simulation {
     pub fn new(net: Network, params: Params, seed: u64) -> Self {
@@ -270,6 +274,7 @@ impl Simulation {
             next_key: 0,
             occ: vec![Vec::new(); nl],
             reserved: vec![0.0; nl],
+            reserved_by: vec![Vec::new(); nl],
             conn_last_entry: vec![f64::NEG_INFINITY; nl],
             peds: Vec::new(),
             crossing_occ: vec![Vec::new(); ncross],
@@ -652,6 +657,7 @@ impl Simulation {
     pub(crate) fn release_reservation(&mut self, id: VehicleId) {
         if let Some((lane, m)) = self.vehicles[id].reservation.take() {
             self.reserved[lane] = (self.reserved[lane] - m).max(0.0);
+            self.reserved_by[lane].retain(|&w| w != id);
         }
     }
 
@@ -1013,7 +1019,11 @@ impl Simulation {
                 continue;
             }
             let mut pn = self.next_on_route(id, v.lane, v.route_idx);
-            if pn.is_none() && self.is_stranded(id) && self.reroute_from_lane(id) {
+            let new_way = match pn {
+                None => self.is_stranded(id) && self.reroute_from_lane(id),
+                Some(c) => self.is_boxed_in(id, c) && self.reroute_to_free_exit(id),
+            };
+            if new_way {
                 self.stats.stranded_reroutes += 1;
                 pn = self.next_on_route(id, self.vehicles[id].lane, self.vehicles[id].route_idx);
             }
@@ -1054,6 +1064,12 @@ impl Simulation {
                     v0 = v0.min(climb_speed(cp, d.climb_power, v0, grade));
                 }
             }
+        }
+        // The next stop is on this link but in another lane: slow down before
+        // it, so that the vehicle beside this one gets out of the way.
+        let stop_beside = self.next_stop_on_link(id).filter(|st| st.lane != lane0 && st.pos > pos0).map(|st| st.pos - pos0);
+        if stop_beside.is_some_and(|dist| dist < STOP_SEARCH_ROOM) {
+            v0 = v0.min(STOP_SEARCH_SPEED);
         }
         // Free-road term, the same for every constraint below.
         let mut a_free = iidm_free(&p, speed, v0);
@@ -1097,6 +1113,18 @@ impl Simulation {
                 *acc = a;
             }
         };
+        // Slow down to `vl` within `dist`.
+        let slow_to = |vl: f64, dist: f64, acc: &mut f64| {
+            if vl < speed && dist > 0.0 {
+                let need = (speed * speed - vl * vl) / (2.0 * dist);
+                if need > 0.6 * p.b {
+                    *acc = acc.min(-need);
+                }
+            }
+        };
+        if let Some(dist) = stop_beside {
+            slow_to(STOP_SEARCH_SPEED, dist - STOP_SEARCH_ROOM, &mut acc);
+        }
         let in_dwell = v.transit.as_ref().is_some_and(|t| t.dwell.is_some());
         if in_dwell {
             return (-p.b_max, f64::INFINITY);
@@ -1105,13 +1133,7 @@ impl Simulation {
             let l = &self.net.lanes[lane];
             // Lower speed limit ahead (e.g. a turn): brake in time with about 0.6 b.
             if !first {
-                let vl = d.desired_speed(l.speed_limit);
-                if vl < speed && base > 0.0 {
-                    let need = (speed * speed - vl * vl) / (2.0 * base);
-                    if need > 0.6 * p.b {
-                        acc = acc.min(-need);
-                    }
-                }
+                slow_to(d.desired_speed(l.speed_limit), base, &mut acc);
             }
             // Vehicle leader in this lane.
             if !found {
@@ -1191,7 +1213,10 @@ impl Simulation {
                         continue;
                     }
                     if self.path_occupied(c.other, c.other_begin, c.other_end, id) || self.conflict_first_user_other(id, lane, c) {
-                        emit_stop(base + c.my_begin, 0.5, &mut acc);
+                        // A rider beside the lane centre reaches the zone
+                        // earlier in a turn than the centre line does.
+                        let margin = 0.5 + if v.class.is_micro() { 0.5 * lat.abs() } else { 0.0 };
+                        emit_stop(base + c.my_begin, margin, &mut acc);
                     }
                 }
             }
@@ -1219,24 +1244,6 @@ impl Simulation {
                         break;
                     }
                     Some(c) => {
-                        // A rider who turns to the near side from a place away
-                        // from the kerb (after a late lane change) waits at the
-                        // stop line while someone beside it on the kerb side
-                        // could ride on: turning now would cut across them.
-                        // A rider that has committed and can no longer stop
-                        // comfortably goes on (holding would brake hard while
-                        // it holds its reservation in the junction).
-                        let d_line = base + l.length;
-                        let can_stop = d_line > 0.5 && v.v * v.v / (2.0 * (d_line - 0.5)) <= v.driver.idm_b;
-                        let hold_ok = v.committed != Some(c) || can_stop;
-                        if first && hold_ok && lane == v.lane && v.class.is_micro() && self.net.lanes[c].turn == crate::network::Turn::Near
-                        {
-                            let kerb = self.kerb_lat(lane, v.driver.width);
-                            if (lat - kerb).abs() > NEAR_TURN_KERB_TOLERANCE && !self.lat_free(id, kerb) {
-                                emit_stop(base + l.length, 0.5, &mut acc);
-                                break;
-                            }
-                        }
                         // Uncommitted: virtual stopped leader at the stop line, but
                         // only inside the request zone. The zone is longer than the
                         // comfortable stopping distance, so the vehicle can still
@@ -1244,7 +1251,7 @@ impl Simulation {
                         if v.committed != Some(c) && base + l.length <= self.request_distance(id) {
                             // At the stop line, set back for swept paths
                             // (`Lane::stop_back`) unless already past it.
-                            let line = if first && pos0 > l.length - l.stop_back - 0.5 { l.length } else { l.length - l.stop_back };
+                            let line = if first && pos0 > l.length - l.stop_back { l.length } else { l.length - l.stop_back };
                             emit_stop(base + line, 0.5, &mut acc);
                             break;
                         }
@@ -1575,41 +1582,89 @@ impl Simulation {
     /// Candidates are ordered by link id for determinism; the cheapest
     /// route by current travel times wins.
     fn reroute_from_lane(&mut self, id: VehicleId) -> bool {
+        let m = self.vehicles[id].class.mask();
+        let cands = self.links_after_lane(id, |_| true);
+        if self.reroute_over(id, &cands) {
+            return true;
+        }
+        // No route to the destination from any reachable link (for example
+        // all of them leave the network): take an exit link and leave there.
+        let Some(&exit) = cands.iter().find(|&&l| self.net.successor_links(l, m).is_empty()) else { return false };
+        self.go_on_with(id, vec![exit]);
+        true
+    }
+
+    /// A driver who has stood at the stop line for a long time because the
+    /// street after the turn is full, or (a truck) because somebody stands in
+    /// the area that the turn needs, or (after a longer time) for any reason.
+    /// [D] The driver then looks for another way from time to time: full
+    /// streets around a block that wait for each other never clear without
+    /// this.
+    fn is_boxed_in(&self, id: VehicleId, c: LaneId) -> bool {
+        const BOXED_IN_WAIT: f64 = 120.0;
+        const ANY_REASON_WAIT: f64 = 300.0;
+        const LOOK_EVERY: u64 = 40;
+        let v = &self.vehicles[id];
+        v.wait_time > BOXED_IN_WAIT
+            && (self.tick + id as u64).is_multiple_of(LOOK_EVERY)
+            && v.transit.is_none()
+            && !v.is_last_link()
+            && (v.wait_time > ANY_REASON_WAIT || self.cannot_go(id, c))
+    }
+
+    /// New route over another turn from this lane, with room after it now.
+    fn reroute_to_free_exit(&mut self, id: VehicleId) -> bool {
+        let now = self.vehicles[id].plan_next;
+        let cands = self.links_after_lane(id, |c| {
+            let to = self.net.lanes[c].to_lane.and_then(|l| self.net.lanes[l].link);
+            now != Some(c) && to.is_some_and(|l| !self.link_closed(l)) && !self.cannot_go(id, c)
+        });
+        self.reroute_over(id, &cands)
+    }
+
+    /// The links after the lane of the vehicle, over the connectors that it
+    /// may use and that `usable` accepts, by link id.
+    fn links_after_lane(&self, id: VehicleId, usable: impl Fn(LaneId) -> bool) -> Vec<LinkId> {
         let v = &self.vehicles[id];
         let m = v.class.mask();
-        let cur = v.current_link();
-        let dest = *v.route.last().unwrap();
-        let key = hash_words(&[v.agent_key, self.tick, 0x5752]);
-        let mut cands: Vec<LinkId> = self.net.lanes[v.lane]
+        let mut links: Vec<LinkId> = self.net.lanes[v.lane]
             .next
             .iter()
-            .filter(|&&c| self.net.lanes[c].allows(m))
+            .filter(|&&c| self.net.lanes[c].allows(m) && usable(c))
             .filter_map(|&c| self.net.lanes[self.net.lanes[c].to_lane?].link)
             .collect();
-        cands.sort_unstable();
-        cands.dedup();
+        links.sort_unstable();
+        links.dedup();
+        links
+    }
+
+    /// Take the cheapest route to the destination over one of `links`, which
+    /// follow the link of the vehicle. False if there is none.
+    fn reroute_over(&mut self, id: VehicleId, links: &[LinkId]) -> bool {
+        let v = &self.vehicles[id];
+        let m = v.class.mask();
+        let dest = *v.route.last().unwrap();
+        let key = hash_words(&[v.agent_key, self.tick, 0x5752]);
         let mut best: Option<(f64, Vec<LinkId>)> = None;
-        for &nl in &cands {
+        for &nl in links {
             let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, m, nl, dest, self.seed, key) else { continue };
             let cost: f64 = r.iter().map(|&l| self.travel_times.ema[l]).sum();
             if best.as_ref().is_none_or(|(c, _)| cost < *c) {
                 best = Some((cost, r));
             }
         }
-        // No route to the destination from any reachable link (for example
-        // all of them leave the network): take an exit link and leave there.
-        if best.is_none() {
-            if let Some(&exit) = cands.iter().find(|&&l| self.net.successor_links(l, m).is_empty()) {
-                best = Some((0.0, vec![exit]));
-            }
-        }
         let Some((_, r)) = best else { return false };
+        self.go_on_with(id, r);
+        true
+    }
+
+    /// The route of the vehicle is its current link and then `rest`.
+    fn go_on_with(&mut self, id: VehicleId, rest: Vec<LinkId>) {
         let v = &mut self.vehicles[id];
-        let mut nr = vec![cur];
-        nr.extend(r);
+        let mut nr = vec![v.current_link()];
+        nr.extend(rest);
         v.route = nr;
         v.route_idx = 0;
-        true
     }
 
     fn maybe_reroute(&mut self, id: VehicleId) {
@@ -1638,6 +1693,8 @@ impl Simulation {
         let v = &self.vehicles[id];
         let m = v.driver.length + v.driver.idm_s0;
         self.reserved[exit] += m;
+        let by = &mut self.reserved_by[exit];
+        by.insert(by.partition_point(|&w| w < id), id);
         self.vehicles[id].reservation = Some((exit, m));
     }
 

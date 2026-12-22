@@ -89,12 +89,24 @@ impl Simulation {
             return Err("another road user is there".into());
         }
         // A vehicle behind must be able to stop before it (a breakdown in
-        // front of a car that cannot stop in time is not placed).
-        let too_close = self.occ[lane].iter().any(|o| {
-            let gap = s - 5.5 - o.pos;
-            let b = self.vehicles[o.veh].driver.max_decel;
-            gap >= 0.0 && gap < o.v * o.v / (2.0 * b) + CLEAR
-        });
+        // front of a car that cannot stop in time is not placed): in the
+        // lane, on a connector into it, or on its way to that connector.
+        let rear = s - 5.5;
+        let cannot_stop = |gap: f64, id: VehicleId| {
+            let w = &self.vehicles[id];
+            gap >= 0.0 && gap < w.v * w.v / (2.0 * w.driver.max_decel) + CLEAR
+        };
+        let too_close = self.occ[lane].iter().any(|o| cannot_stop(rear - o.pos, o.veh))
+            || l.prev.iter().any(|&c| {
+                let cl = &self.net.lanes[c];
+                let before = rear + cl.length;
+                self.occ[c].iter().any(|o| o.main && cannot_stop(before - o.pos, o.veh))
+                    || cl.from_lane.is_some_and(|f| {
+                        let before = before + self.net.lanes[f].length;
+                        let comes = |o: &&super::Occ| o.main && self.vehicles[o.veh].plan_next == Some(c);
+                        self.occ[f].iter().filter(comes).any(|o| cannot_stop(before - o.pos, o.veh))
+                    })
+            });
         if too_close {
             return Err("a vehicle behind could not stop in time".into());
         }
