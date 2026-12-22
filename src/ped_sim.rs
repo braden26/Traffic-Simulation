@@ -522,6 +522,11 @@ impl Simulation {
                     if strip.is_finite() && near {
                         let excess = (p.pos - start).dot(t) - (strip - p.radius - 0.05).max(0.0);
                         if excess > 0.0 {
+                            // At most walking speed per step: a corner edge
+                            // that comes in from the side ends past the start
+                            // line, and the full excess (up to 3 m) in one
+                            // step was a jump (review thread).
+                            let excess = excess.min(p.v_pref * dt);
                             p.pos = p.pos - t * excess;
                             let vt = p.vel.dot(t);
                             if vt > 0.0 {
