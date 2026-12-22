@@ -59,6 +59,9 @@ fn run(people: f64, out_lanes: usize) -> (f64, f64, f64) {
     sim.run_for(900.0);
     let (n0, p0) = (sim.stats.arrived, sim.stats.ped_arrived);
     sim.run_for(3600.0);
+    if sim.stats.ped_conflicts > 0 {
+        println!("  {} steps with a person and a vehicle at one place", sim.stats.ped_conflicts);
+    }
     if people == 0.0 {
         println!("phases (green, clearance) {g:?}, cycle {cycle:.0} s");
     }

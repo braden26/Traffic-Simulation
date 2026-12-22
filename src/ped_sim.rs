@@ -20,6 +20,9 @@ const SQUEEZE_SPEED: f64 = 0.4;
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
 
+/// People step this far (m) onto a crossing in the step that leaves the kerb.
+const KERB_STEP: f64 = 0.4;
+
 /// A pedestrian in the grid.
 #[derive(Clone, Copy)]
 struct Near {
@@ -106,9 +109,16 @@ impl Simulation {
 
     /// Spawn one pedestrian now. Returns its id, or None if no path exists.
     pub fn spawn_ped(&mut self, from: WalkNodeId, to: WalkNodeId, dest_stop: Option<usize>) -> Option<usize> {
-        let path = walk_path(&self.net, from, to)?;
-        if path.is_empty() {
-            return None;
+        let mut path = walk_path(&self.net, from, to)?;
+        let mut from = from;
+        // Nobody starts on a crossing (without a look at its signal and at
+        // the traffic): they come to it over the shortest sidewalk piece.
+        if self.net.walk_edges[*path.first()?].crossing.is_some() {
+            let len = |e: usize| self.net.walk_edges[e].geom.length();
+            let sidewalk = |&e: &usize| self.net.walk_edges[e].crossing.is_none();
+            let e = self.net.walk_nodes[from].edges.iter().copied().filter(sidewalk).min_by(|&a, &b| len(a).total_cmp(&len(b)))?;
+            from = self.net.walk_edges[e].other(from);
+            path.insert(0, e);
         }
         let key = self.stats.ped_spawned;
         let mut rng = SplitMix64::keyed(&[self.seed, stream::PED_PARAMS, key]);
@@ -343,6 +353,35 @@ impl Simulation {
         (true, violation)
     }
 
+    /// Is a vehicle on the lane strip of conflict `k` now, or will one that
+    /// can no longer stop reach it before pedestrian `p` has crossed it?
+    /// `zb` is where the strip begins in the walking direction on a crossing
+    /// of length `len`, `s_dir` the place of `p` on it.
+    fn strip_busy(&self, p: &Ped, k: &crate::network::Conflict, zb: f64, len: f64, forward: bool, s_dir: f64) -> bool {
+        let PathRef::Lane(c) = k.other else { return false };
+        let ze = if forward { k.my_end } else { len - k.my_begin };
+        debug_assert!(ze >= zb);
+        // Time for me to clear the strip if I go on now.
+        let t_clear = (ze - (s_dir - p.radius)) / p.v_pref.max(0.5);
+        let h = self.params.junction.conflict_headway;
+        self.path_occupied(PathRef::Lane(c), k.other_begin, k.other_end, usize::MAX)
+            || self.users_of_connector(c).into_iter().any(|u| {
+                let w = &self.vehicles[u];
+                let to_line = self.dist_to_connector(u, c);
+                let committed = w.committed == Some(c) || to_line.is_some_and(|d| d <= 0.0);
+                // A vehicle that can still stop before the strip yields: it
+                // stops for a pedestrian on its zone. Only a vehicle that
+                // cannot stop holds me (else the two can wait for each other).
+                let d = to_line.unwrap_or(0.0) + k.other_begin;
+                // (Close before the strip only one that stands: a car that
+                // starts from its line is on the strip in the next step.)
+                let can_stop = if d > 1.0 { w.v < 0.5 } else { w.v < 0.1 && d > 0.0 } || d > w.v * w.v / (2.0 * 3.0) + 0.5 * w.v + 0.5;
+                committed
+                    && !can_stop
+                    && self.vehicle_window(u, c, k.other_begin, k.other_end, true).is_some_and(|win| win.t_in < t_clear + h)
+            })
+    }
+
     /// Red-light crossing decision (pass 4 Section 3): early impatience in the
     /// first 10 s, then a hazard rate after 20 s of waiting.
     fn ped_red_violator(&self, pid: usize, wait: f64) -> bool {
@@ -506,29 +545,12 @@ impl Simulation {
             // commit). Wait at the strip edge until it is clear.
             if let Some(x) = edge.crossing {
                 for k in &self.net.crossings[x].conflicts {
-                    let PathRef::Lane(c) = k.other else { continue };
-                    let (zb, ze) = if forward { (k.my_begin, k.my_end) } else { (len - k.my_end, len - k.my_begin) };
+                    let (zb, _) = if forward { (k.my_begin, k.my_end) } else { (len - k.my_end, len - k.my_begin) };
                     let front = s_dir + p.radius;
                     if front > zb + 0.05 || zb - front > 1.5 {
                         continue; // inside already (keep clearing) or not near yet
                     }
-                    // Time for me to clear the strip if I go on now.
-                    let t_clear = (ze - (s_dir - p.radius)) / p.v_pref.max(0.5);
-                    let h = self.params.junction.conflict_headway;
-                    let vehicle_due = self.users_of_connector(c).into_iter().any(|u| {
-                        let w = &self.vehicles[u];
-                        let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
-                        // A vehicle that can still stop before the strip
-                        // yields: it stops for a pedestrian on its zone. Only
-                        // a vehicle that cannot stop holds me (else the two
-                        // can wait for each other).
-                        let d = self.dist_to_connector(u, c).unwrap_or(0.0) + k.other_begin;
-                        let can_stop = w.v < 0.5 || d > w.v * w.v / (2.0 * 3.0) + 0.5 * w.v;
-                        committed
-                            && !can_stop
-                            && self.vehicle_window(u, c, k.other_begin, k.other_end, true).is_some_and(|win| win.t_in < t_clear + h)
-                    });
-                    if vehicle_due || self.path_occupied(PathRef::Lane(c), k.other_begin, k.other_end, usize::MAX) {
+                    if self.strip_busy(p, k, zb, len, forward, s_dir) {
                         let st = zb - p.radius - 0.05;
                         hold[pid] = Some(hold[pid].map_or(st, |h: f64| h.min(st)));
                     }
@@ -710,6 +732,21 @@ impl Simulation {
                 if let Some(x) = self.net.walk_edges[ne].crossing {
                     if p.committed != Some(x) {
                         break; // wait at the kerb
+                    }
+                }
+                // A lane strip that begins at the kerb line leaves no place to
+                // stand on the crossing before it: stay at the kerb until the
+                // strip is clear.
+                let nwe = &self.net.walk_edges[ne];
+                if let Some(x) = nwe.crossing {
+                    let nfwd = p.path_from[p.edge_idx + 1] == nwe.a;
+                    let nlen = nwe.geom.length();
+                    let busy = self.net.crossings[x].conflicts.iter().any(|k| {
+                        let zb = if nfwd { k.my_begin } else { nlen - k.my_end };
+                        zb < p.radius + KERB_STEP && self.strip_busy(p, k, zb, nlen, nfwd, 0.0)
+                    });
+                    if busy {
+                        break;
                     }
                 }
                 let leaving_crossing = self.net.walk_edges[e].crossing.is_some();
