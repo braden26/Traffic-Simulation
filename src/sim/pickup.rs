@@ -311,8 +311,9 @@ impl Simulation {
     }
 
     /// Put held road user `id` back where it was picked up (or as near as
-    /// there is room, on the same level). Refused when there is no room now:
-    /// try again later.
+    /// there is room, on the same level; a vehicle lifted from a street goes
+    /// back on that street only). Refused when there is no room now: try
+    /// again later.
     pub fn put_back(&mut self, id: u64) -> Result<PutSpot, String> {
         let h = self.held.iter().find(|h| h.id == id).ok_or("that road user is not in the hand")?;
         // Try the place itself, then places along the old street (a
@@ -333,14 +334,15 @@ impl Simulation {
                 places.push(h.from + Vec2::new(a.cos(), a.sin()) * r);
             }
         }
-        let mut last = String::new();
+        // The reason to give is the one for the place itself.
+        let mut first = None;
         for at in places {
             match self.put_down_at(id, at, true) {
                 Ok(spot) => return Ok(spot),
-                Err(e) => last = e,
+                Err(e) => first = first.or(Some(e)),
             }
         }
-        Err(last)
+        Err(first.unwrap_or_default())
     }
 
     /// The lane, position and route of `v` put down at `at`.
@@ -349,6 +351,7 @@ impl Simulation {
         // Nearest link lane for this class: (sort key, lane, s of the body
         // middle); see `place_key`.
         let was = back.then(|| (level_of(self.net.lanes[v.lane].z_at(v.s)), v.route[v.route_idx]));
+        let on_street = self.net.lanes[v.lane].link.is_some();
         let mut best: Option<([f64; 3], LaneId, f64)> = None;
         for (i, l) in self.net.lanes.iter().enumerate() {
             if l.link.is_none() || !l.allows(m) {
@@ -363,6 +366,9 @@ impl Simulation {
             }
             if was.is_some_and(|(level, _)| level_of(l.z_at(s)) != level) {
                 continue; // never back onto the bridge above
+            }
+            if back && on_street && l.link != was.map(|(_, link)| link) {
+                continue; // nor onto the oncoming side or a crossing street
             }
             let key = place_key(out, l.z_at(s), lat, was.map(|(_, link)| l.link == Some(link)));
             if best.is_none_or(|b| key < b.0) {

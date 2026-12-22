@@ -256,15 +256,18 @@ pub struct JunctionParams {
     /// Stuck vehicles are removed after this time (s). 0 = never. [D]
     pub teleport_after: f64,
     /// Stop-sign behaviour when no conflicting road user is in sight
-    /// (research pass 9 Section 4, SHRP2: 49.7 % full stops). With a
-    /// conflicting road user in sight every driver stops fully.
+    /// (research pass 11 Section 1.1). With a conflicting road user in sight
+    /// every driver stops fully.
     #[serde(default)]
     pub stop_sign: StopSignCompliance,
 }
 
 /// Shares of drivers who, with no conflict in sight, stop fully, roll
 /// slowly through, or roll faster; the rest of the shares is "faster".
-/// Region or enforcement parameter.
+/// Region or enforcement parameter. The default shares are a design estimate
+/// between two sources [D]: SHRP2 (49.7 % full stops over ALL crossings; with
+/// no other traffic the median lowest speed is 4 mph) and town streets in
+/// St. Cloud (35 % full, 52 % rolling, 13 % no stop).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StopSignCompliance {
     /// Share that stops fully.
@@ -280,8 +283,8 @@ pub struct StopSignCompliance {
 impl Default for StopSignCompliance {
     fn default() -> Self {
         StopSignCompliance {
-            full_stop_share: 0.5,
-            roll_share: 0.35,
+            full_stop_share: 0.25,
+            roll_share: 0.55,
             roll_speed: Uniform { min: 3.0 * MPH, max: 6.0 * MPH },
             fast_speed: Uniform { min: 6.0 * MPH, max: 10.0 * MPH },
         }

@@ -155,7 +155,13 @@ fn the_check_is_the_put_down() {
         match check {
             Err(_) => {
                 refused += 1;
-                sim.put_back(id).unwrap();
+                // No room now (traffic behind): it goes back a little later.
+                let mut n = 0;
+                while sim.put_back(id).is_err() {
+                    sim.run_for(1.0);
+                    n += 1;
+                    assert!(n < 60, "trial {trial}: {id} finds no room");
+                }
             }
             Ok(spot) => {
                 ok += 1;

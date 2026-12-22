@@ -160,6 +160,31 @@ fn all_way_stop_and_uncontrolled_resolve_without_deadlock() {
     }
 }
 
+#[test]
+fn saturated_all_way_stop_capacity() {
+    // Four single-lane approaches, all full, 80 % straight on: 375-525
+    // vehicles per hour and approach (research pass 11, doc 08 Section 3.3).
+    let mut g =
+        scenarios::grid(1, 1, 200.0, NodeControl::AllWayStop, vec![LaneSpec::motor()], ControlMode::FixedTime, Params::default(), 1);
+    let (entries, exits) = (g.entries.clone(), g.exits.clone());
+    assert_eq!(entries.len(), 4);
+    for &a in &entries {
+        let da = g.sim.net.links[a].reference.start_dir();
+        for &b in &exits {
+            let along = da.dot(g.sim.net.links[b].reference.start_dir());
+            if along > -0.5 {
+                g.sim.add_flow(VehicleClass::Car, a, b, if along > 0.5 { 720.0 } else { 90.0 }, 0.0, 5000.0);
+            }
+        }
+    }
+    g.sim.run_for(600.0);
+    let before = g.sim.stats.arrived;
+    g.sim.run_for(3600.0);
+    let per_approach = (g.sim.stats.arrived - before) as f64 / 4.0;
+    assert!((375.0..=525.0).contains(&per_approach), "{per_approach:.0} veh/h per approach");
+    assert_safe(&g.sim, "saturated all-way stop");
+}
+
 fn assert_safe(sim: &traffic_sim::Simulation, what: &str) {
     let st = &sim.stats;
     assert_eq!(st.overlaps, 0, "{what}: vehicle overlaps");
@@ -456,9 +481,10 @@ fn queue_start_acceleration_matches_field_data() {
 }
 
 #[test]
-fn stop_sign_full_stop_share_without_conflicts_matches_shrp2() {
-    // Research pass 9 Section 4: with no other road user present, about half
-    // of drivers stop fully at a stop sign (SHRP2 49.7 %).
+fn stop_sign_full_stop_share_without_conflicts() {
+    // Research pass 11: with no other road user present, about a quarter of
+    // drivers stop fully at a stop sign (a few more here: a car close behind
+    // another waits for it).
     let mut t = scenarios::t_junction(Sign::Stop, Params::default(), 5);
     t.sim.add_flow(VehicleClass::Car, t.south_in, t.east_out, 120.0, 0.0, 3600.0);
     let stop_speed = t.sim.params.junction.stop_speed;
@@ -479,7 +505,7 @@ fn stop_sign_full_stop_share_without_conflicts_matches_shrp2() {
     let n = min_speed.len() as f64;
     let full = min_speed.values().filter(|&&m| m < stop_speed).count() as f64 / n;
     assert!(n > 80.0, "too few vehicles: {n}");
-    assert!((0.38..=0.62).contains(&full), "full-stop share {full:.2} of {n}");
+    assert!((0.15..=0.40).contains(&full), "full-stop share {full:.2} of {n}");
     assert_eq!(t.sim.stats.conflict_overlaps, 0);
 }
 
@@ -606,7 +632,6 @@ fn demand_profile_follows_the_clock() {
     let (base, base_hash) = spawned(None, 900.0);
     let (night, _) = spawned(Some((3.0 * 3600.0, 1.0)), 900.0);
     let (evening, _) = spawned(Some((17.0 * 3600.0, 1.0)), 900.0);
-    // Over 03:00-03:15 the factor is about 0.24-0.25; over 17:00-17:15, 1.40-1.41.
     let f_night = (p.factor_at(3.0 * 3600.0) + p.factor_at(3.25 * 3600.0)) / 2.0;
     let f_eve = (p.factor_at(17.0 * 3600.0) + p.factor_at(17.25 * 3600.0)) / 2.0;
     for (got, f, what) in [(night, f_night, "03:00"), (evening, f_eve, "17:00")] {

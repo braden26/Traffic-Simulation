@@ -94,10 +94,10 @@ generated demand before the scale.
 
 Time of day: `Simulation::set_demand_profile(Some(DemandProfile))` and
 `set_clock(clock, rate)` make the flows run at `demand_scale x profile(clock)`
-(`demand_factor()`). `DemandProfile::manhattan()` is the hourly volume of all
-crossings into Manhattan (NYC DOT, Manhattan River Crossings 2005, 24-hour
-total 1,884,733), relative to 12:00-13:00: night 0.24, 07:00-08:00 1.34,
-17:00-18:00 1.41 [V]; the same shape is used for pedestrians [D]. The factor
+(`demand_factor()`). `DemandProfile::manhattan()` is the hourly volume into
+and out of the Manhattan CBD on a fall weekday (NYMTC Hub Bound 2024, 24-hour
+total 1,226,315), relative to 12:00-13:00: 03:00 0.20, 08:00-09:00 1.12,
+15:00-16:00 1.20 [V]; the same shape is used for pedestrians [D]. The factor
 interpolates between hour middles. `rate` > 1 gives a faster game day.
 
 Incidents: `add_incident(lane, s)` places a broken-down car (`Vehicle.disabled`)
@@ -238,8 +238,9 @@ vehicle of a queue may commit. `may_commit` checks, in order:
 1. Signal: green; amber with the yellow dilemma decision (ITE perception time,
    per-driver stopping deceleration); red only for turn on red after a stop.
 2. Stop sign: a full stop when a conflicting road user is in sight; with no
-   conflict in sight 50 % stop fully, 35 % roll at 3-6 mph, 15 % at 6-10 mph
-   (`junction.stop_sign`, research pass 9, SHRP2). All-way stop:
+   conflict in sight 25 % stop fully, 55 % roll at 3-6 mph, 20 % at 6-10 mph
+   (`junction.stop_sign`, research pass 11, a design estimate between two
+   sources). All-way stop:
    first-stopped first-served.
 3. Do not block the box: room on the exit lane (jam storage of vehicles on it
    and reservations) and no slow last vehicle near its start.

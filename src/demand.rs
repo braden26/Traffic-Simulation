@@ -16,13 +16,13 @@ pub struct DemandProfile {
     pub hourly: [f64; 24],
 }
 
-/// Two-way vehicle volumes of all crossings into Manhattan by hour, fall 2005
-/// counts: NYC DOT, "Manhattan River Crossings 2005", table "Total Manhattan
-/// Crossings, 2005 Average Hourly Traffic Volumes" (24-hour total 1,884,733).
-/// [V] The table does not say whether the days are weekdays only.
-pub const MANHATTAN_CROSSINGS_2005: [f64; 24] = [
-    42_275.0, 27_941.0, 21_169.0, 19_647.0, 26_598.0, 51_339.0, 93_146.0, 110_998.0, 108_151.0, 95_384.0, 85_216.0, 82_874.0, 82_599.0,
-    86_580.0, 98_126.0, 109_141.0, 114_336.0, 116_381.0, 109_930.0, 99_562.0, 87_839.0, 80_108.0, 73_718.0, 61_675.0,
+/// Vehicles into plus out of the Manhattan central business district (south
+/// of 60th Street) by hour, one fall weekday of 2024: NYMTC, "Hub Bound
+/// Travel" 2024 (24-hour totals: 618,970 in, 607,345 out). [V]
+/// (Research pass 11; it replaces the 2005 counts of all Manhattan crossings.)
+pub const MANHATTAN_CBD_2024: [f64; 24] = [
+    30_633.0, 18_367.0, 12_423.0, 11_711.0, 18_350.0, 37_317.0, 57_801.0, 65_438.0, 64_762.0, 60_663.0, 57_925.0, 57_180.0, 57_946.0,
+    60_310.0, 64_427.0, 69_468.0, 68_030.0, 66_667.0, 66_128.0, 64_575.0, 59_705.0, 57_378.0, 54_958.0, 44_153.0,
 ];
 
 impl DemandProfile {
@@ -36,12 +36,12 @@ impl DemandProfile {
         DemandProfile { hourly: volumes.map(|v| v / r) }
     }
 
-    /// The Manhattan crossings profile (fall 2005), relative to 12:00-13:00:
-    /// the scenarios' scale 1.0 is a weekday midday. Night 0.24, morning peak
-    /// (07:00-08:00) 1.34, evening peak (17:00-18:00) 1.41. The same shape is
+    /// The Manhattan profile (CBD cordon, 2024), relative to 12:00-13:00: the
+    /// scenarios' scale 1.0 is a weekday midday. Night (03:00) 0.20, morning
+    /// (08:00-09:00) 1.12, afternoon peak (15:00-16:00) 1.20. The same shape is
     /// used for the people on foot [D] (no hourly pedestrian count was used).
     pub fn manhattan() -> Self {
-        Self::from_volumes(MANHATTAN_CROSSINGS_2005, 12)
+        Self::from_volumes(MANHATTAN_CBD_2024, 12)
     }
 
     /// Factor at `clock` seconds after midnight (any value: it wraps).
@@ -76,8 +76,8 @@ mod tests {
         let p = DemandProfile::manhattan();
         assert_eq!(p.hourly[12], 1.0);
         assert!((p.factor_at(12.5 * 3600.0) - 1.0).abs() < 1e-12);
-        assert!((p.hourly[17] - 116_381.0 / 82_599.0).abs() < 1e-12);
-        assert!((p.hourly[3] - 0.2379).abs() < 1e-3);
+        assert!((p.hourly[17] - 66_667.0 / 57_946.0).abs() < 1e-12);
+        assert!((p.hourly[3] - 0.2021).abs() < 1e-3);
         // Interpolation between hour middles, and the wrap at midnight.
         let mid = (p.hourly[23] + p.hourly[0]) / 2.0;
         assert!((p.factor_at(0.0) - mid).abs() < 1e-12);
@@ -86,9 +86,9 @@ mod tests {
         let q = p.factor_at(8.0 * 3600.0);
         assert!((q - (p.hourly[7] + p.hourly[8]) / 2.0).abs() < 1e-12);
         // The daily volume implied by the profile matches the total.
-        let total: f64 = MANHATTAN_CROSSINGS_2005.iter().sum();
-        assert_eq!(total, 1_884_733.0);
-        assert!((p.mean() * 24.0 * 82_599.0 - total).abs() < 1e-6);
+        let total: f64 = MANHATTAN_CBD_2024.iter().sum();
+        assert_eq!(total, 1_226_315.0);
+        assert!((p.mean() * 24.0 * 57_946.0 - total).abs() < 1e-6);
     }
 
     #[test]
