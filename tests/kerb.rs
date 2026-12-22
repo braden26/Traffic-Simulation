@@ -68,3 +68,35 @@ fn a_truck_with_a_one_link_route_is_fine() {
     g.sim.run_for(60.0);
     assert_eq!(g.sim.stats.arrived, 1);
 }
+
+/// The truck leaves room for a long vehicle behind it on the link (else that
+/// vehicle stands in the junction for the whole delivery) and for the
+/// drivers who turn at the end of the street ahead of it.
+#[test]
+fn deliveries_leave_room_at_both_ends_of_the_block() {
+    let mut p = Params::default();
+    p.truck.length = traffic_sim::params::Normal::new(8.0, 1.0, 6.5, 10.0);
+    // Short blocks, about as between two streets of Manhattan.
+    let mut g = scenarios::grid(3, 3, 80.0, NodeControl::Signal, vec![LaneSpec::road(), LaneSpec::road()], ControlMode::FixedTime, p, 6);
+    g.sim.set_kerb_deliveries(1.0);
+    let (entries, exits) = (g.entries.clone(), g.exits.clone());
+    for (i, &e) in entries.iter().enumerate() {
+        g.sim.add_flow(VehicleClass::Truck, e, exits[(i + 6) % exits.len()], 60.0, 0.0, 900.0);
+    }
+    let mut planned = 0;
+    while g.sim.time < 900.0 {
+        g.sim.step();
+        for v in g.sim.vehicles.iter().filter(|v| v.alive) {
+            let Some(d) = &v.delivery else { continue };
+            let len = g.sim.net.lanes[g.sim.net.links[d.link].lanes[0]].length;
+            planned += 1;
+            assert!(
+                d.s - v.driver.length >= 20.0 - 1e-9 && len - d.s >= 20.0 - 1e-9,
+                "front {:.1} of {len:.1} m, truck {:.1} m",
+                d.s,
+                v.driver.length
+            );
+        }
+    }
+    assert!(planned > 0 && g.sim.stats.deliveries > 0);
+}

@@ -663,15 +663,15 @@ impl Default for Params {
             // gives 1,808 veh/h; a 1.6 gives 1,848 veh/h (1.95 s), inside the
             // pass 7 registry range a 1.5-1.8 and target 1,850-1,900.
             car: VehicleClassParams {
-                // Free-flow speed spread between drivers [V, fitted]: with the
-                // driver-type factors (x0.9 / x1.1 for 15 % each) this gives
-                // 58 % of free-flowing cars above the limit, 33 % more than
-                // 5 mph and 14 % more than 10 mph above it at 40 mph, as the
-                // NHTSA National Traffic Speeds Surveys measured on arterials
-                // and collectors (2009: 56-59 / 31-33 / 13-15 %; 2015:
-                // 59-60 / 36-37 / 18-19 %). SD about 7.7 mph at 40 mph (field
-                // test HS 810 849, 35 mph sites: SD 6.5-8.9 mph).
-                v0_factor: Normal::new(1.04, 0.19, 0.6, 1.6),
+                // Free-flow speed spread between the drivers of ONE street
+                // [V, fitted]: with the driver-type factors (x0.9 / x1.1 for
+                // 15 % each) and the slow drift, the SD is 14 % of the mean:
+                // 3.6 mph at 25 mph, 5.0 mph at 35 mph. MnDOT 2023-22 (city
+                // streets, limits 20-35 mph) measured an SD of 3.2-6.4 mph
+                // at a site, typically 4.7 mph. An earlier fit (SD 0.19) used
+                // the NHTSA national surveys, which pool many streets, so
+                // it also held the differences between streets.
+                v0_factor: Normal::new(1.04, 0.135, 0.75, 1.4),
                 v_max: Normal::fixed(180.0 * KMH),
                 time_gap: Normal::new(1.0, 0.25, 0.5, 2.0),
                 min_gap: 2.0,

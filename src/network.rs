@@ -17,6 +17,7 @@
 use crate::geom::{bezier_connector, intersect, signed_angle, Polyline, Vec2};
 use crate::params::{GapPair, Params};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 pub type NodeId = usize;
 pub type LinkId = usize;
@@ -483,6 +484,8 @@ pub struct NetworkBuilder {
     links: Vec<LinkSpec>,
     crossing_requests: Vec<(NodeId, CrossingControl)>,
     manual_connections: Vec<(LinkId, usize, LinkId, usize)>,
+    banned_turns: HashMap<(LinkId, LinkId), ModeMask>,
+    far_turn_lanes: HashSet<LinkId>,
     walk_nodes: Vec<Vec2>,
     walk_edges: Vec<(WalkNodeId, WalkNodeId, f64)>,
     end_offsets: Vec<(LinkId, f64, f64)>,
@@ -552,6 +555,29 @@ impl NetworkBuilder {
     /// connections are not generated for that node.
     pub fn connect(&mut self, in_link: LinkId, in_lane: usize, out_link: LinkId, out_lane: usize) {
         self.manual_connections.push((in_link, in_lane, out_link, out_lane));
+    }
+
+    /// A sign "no turn" for motor vehicles from `in_link` into `out_link`
+    /// (bicycles and trams may). No effect at a node with manual connections.
+    pub fn ban_turn(&mut self, in_link: LinkId, out_link: LinkId) {
+        self.ban_turn_for(in_link, out_link, modes::MOTOR);
+    }
+
+    /// The same for the vehicle categories in `mask` (`modes::MOTOR`,
+    /// `modes::MICRO`, `modes::TRAM`).
+    pub fn ban_turn_for(&mut self, in_link: LinkId, out_link: LinkId, mask: ModeMask) {
+        *self.banned_turns.entry((in_link, out_link)).or_insert(0) |= mask;
+    }
+
+    /// The innermost motor lane of `in_link` is a turn lane at its end:
+    /// motor vehicles only make the far-side turn from it (a left turn where
+    /// traffic keeps right). No effect at a node with manual connections.
+    pub fn far_turn_lane(&mut self, in_link: LinkId) {
+        self.far_turn_lanes.insert(in_link);
+    }
+
+    pub fn node_pos(&self, node: NodeId) -> Vec2 {
+        self.nodes[node].0
     }
 
     /// Lateral offset (m, positive to the left of the driving direction) of
@@ -1083,7 +1109,7 @@ impl Network {
             if net.nodes[n].boundary || manual_nodes.contains(&n) {
                 continue;
             }
-            net.auto_connect(n, &mut pairs);
+            net.auto_connect(n, &b.banned_turns, &b.far_turn_lanes, &mut pairs);
         }
         for (a, c, m) in pairs {
             // Lane ends that (nearly) meet head on, for example a one-way
@@ -1272,7 +1298,13 @@ impl Network {
         }
     }
 
-    fn auto_connect(&self, n: NodeId, pairs: &mut Vec<(LaneId, LaneId, ModeMask)>) {
+    fn auto_connect(
+        &self,
+        n: NodeId,
+        banned: &HashMap<(LinkId, LinkId), ModeMask>,
+        far_turn_lanes: &HashSet<LinkId>,
+        pairs: &mut Vec<(LaneId, LaneId, ModeMask)>,
+    ) {
         let node = &self.nodes[n];
         let categories = [modes::MOTOR, modes::MICRO, modes::TRAM];
         let mut local: Vec<(LaneId, LaneId, ModeMask)> = Vec::new();
@@ -1291,6 +1323,9 @@ impl Network {
                     continue;
                 }
                 for &cat in &categories {
+                    if banned.get(&(il, ol)).is_some_and(|m| m & cat != 0) {
+                        continue;
+                    }
                     let ins: Vec<LaneId> = self.links[il].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
                     let outs: Vec<LaneId> = self.links[ol].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
                     if ins.is_empty() || outs.is_empty() {
@@ -1347,7 +1382,8 @@ impl Network {
                         }
                         // A hairpin (only reached at a plain joint): lane to lane, as straight on.
                         Turn::Straight | Turn::UTurn => {
-                            for (i, &a) in ins.iter().enumerate() {
+                            let turn_lane = cat == modes::MOTOR && ins.len() > 1 && far_turn_lanes.contains(&il);
+                            for (i, &a) in ins[..ins.len() - turn_lane as usize].iter().enumerate() {
                                 let c = outs[i.min(outs.len() - 1)];
                                 add(a, c);
                             }

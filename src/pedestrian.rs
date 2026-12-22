@@ -51,6 +51,8 @@ pub struct Ped {
     pub violator: bool,
     /// Bus/tram stop to join on arrival.
     pub dest_stop: Option<usize>,
+    /// On a crossing, and a vehicle on the next lane stops them now.
+    pub held: bool,
 }
 
 /// Speed factor from the Kladek form of the Weidmann fundamental diagram:

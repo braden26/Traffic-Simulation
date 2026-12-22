@@ -22,7 +22,7 @@ const BLOCKER_ROOM: f64 = 30.0;
 const SQUEEZE_ROOM: f64 = 3.0;
 /// An incident with its rear in the first metres of a lane closes the
 /// connectors into that lane: a truck or a bus has no room behind it [D].
-const ENTRY_ROOM: f64 = 20.0;
+pub(super) const ENTRY_ROOM: f64 = 20.0;
 /// Cost of a lane that does not lead on.
 pub(crate) const NO_WAY: i32 = 1000;
 /// Direction of a lane cost when the lanes on both sides may be right.
@@ -169,9 +169,7 @@ impl Simulation {
 
     /// The free stretches of the lanes of `link` that `mask` may use, from
     /// position `from` on lane `reference` to the end of the link. None if
-    /// no blocker is in the way. A truck on its delivery stop near the lane
-    /// end does not count: there is no room to come back after it, and it
-    /// goes on by itself. `routes`: for route choice, incidents only.
+    /// no blocker is in the way. `routes`: for route choice, incidents only.
     fn stretches(&self, link: LinkId, mask: ModeMask, reference: LaneId, from: f64, routes: bool) -> Option<Vec<Stretch>> {
         let len = self.net.lanes[reference].length;
         let mut out = Vec::new();
@@ -180,7 +178,7 @@ impl Simulation {
             let mut on: Vec<(f64, f64)> = self
                 .blockers
                 .iter()
-                .filter(|b| b.lane == q && (b.incident || (!routes && b.front < self.net.lanes[q].length - BLOCKER_ROOM)))
+                .filter(|b| b.lane == q && (b.incident || !routes))
                 .map(|b| {
                     if q == reference {
                         (b.rear, b.front)

@@ -22,9 +22,9 @@
 //!   the First Avenue tunnel (its lanes are added to the surface road), FDR
 //!   Drive and the Lincoln Tunnel helix. Each tunnel is a gateway at its
 //!   grade-level portal road.
-//! - No trucks (long rigid bodies sweep outside their lane on tight turns),
-//!   no parking, no curb deliveries, no bus lanes (the core does not yet let
-//!   cars enter a bus lane to turn).
+//! - Trips start and end at the edges of the area: no taxi stops, no
+//!   parking, no bus lanes (the core does not yet let cars enter a bus lane
+//!   to turn). Trucks double-park for deliveries (`sim::kerb`).
 //! - Subway lines are drawn under four avenues only: lines that cross each
 //!   other at other depths (the 7 and the E/M) are left out because the
 //!   viewer has one underground level.
@@ -35,7 +35,7 @@ use crate::params::Params;
 use crate::rail::{RailLine, Signalling, Station};
 use crate::rng::SplitMix64;
 use crate::scenarios::DemoCity;
-use crate::signals::{auto_plan, ControlMode, Controller};
+use crate::signals::{auto_plan, ControlMode, Controller, Phase};
 use crate::sim::Simulation;
 use crate::transit::{Fare, Line};
 use crate::vehicle::VehicleClass;
@@ -44,6 +44,11 @@ use std::collections::HashMap;
 const MPH: f64 = 0.44704;
 /// NYC signals in Midtown run a fixed 90 s cycle.
 pub const CYCLE: f64 = 90.0;
+/// 12th Avenue (Route 9A) is so wide that the walk across it takes half of a
+/// 90 s cycle, and it has no wave with the streets: a longer cycle [D].
+const CYCLE_TWELFTH: f64 = 120.0;
+/// Green of the left-turn arrow from 12th Avenue (s). [D]
+const LEFT_GREEN: f64 = 14.0;
 /// Speed of the green wave on one-way avenues (the 25 mph limit).
 const PROGRESSION_SPEED: f64 = 25.0 * MPH;
 
@@ -94,7 +99,7 @@ struct Avenue {
 }
 
 const AVENUES: [Avenue; 14] = [
-    Avenue { name: "12th Ave", x: -1378.0, blocks: "T4/3*12 T4*11", bike: false },
+    Avenue { name: "12th Ave", x: -1378.0, blocks: "T4*23", bike: false },
     Avenue { name: "11th Ave", x: -1094.0, blocks: "T3*6 S5*4 S4*13", bike: true },
     Avenue { name: "10th Ave", x: -822.0, blocks: "N4*18 N3*5", bike: true },
     Avenue { name: "9th Ave", x: -549.0, blocks: "S4*23", bike: true },
@@ -297,7 +302,7 @@ struct Builder {
     /// Progression distance (m) of each signalised node along its one-way
     /// main road, if it has one (None: no green wave).
     wave: HashMap<NodeId, f64>,
-    /// Main-road green share at each signalised node.
+    /// Share of the vehicle green for the main road at each signalised node.
     main_share: HashMap<NodeId, f64>,
 }
 
@@ -462,6 +467,61 @@ fn rounded_corners(pts: &[Vec2], r: f64, step_deg: f64) -> Vec<Vec2> {
     out
 }
 
+/// "No turn" signs for motor vehicles.
+/// - THRU Streets (NYC DOT, since 2002; weekdays 10:00-18:00): from 36th,
+///   37th, 45th, 46th, 49th, 50th, 53rd and 54th St no turns between Third
+///   and Sixth Avenue, except into Park Avenue. [V]
+/// - No left turn across oncoming traffic from the wide two-way streets
+///   (34th, 42nd, 57th); from 12th Avenue only at these three, with an own
+///   signal phase (`lead_left_phase`). [D: without a turn lane one waiting
+///   car blocks a through lane]
+fn turn_bans(m: &mut Builder) {
+    const THRU: [u32; 8] = [36, 37, 45, 46, 49, 50, 53, 54];
+    let links: Vec<(NodeId, NodeId, LinkId)> = m.link_of.iter().map(|(&(a, c), &l)| (a, c, l)).collect();
+    let is_ave = |x: f64, name: &str| AVENUES.iter().any(|a| a.name == name && (a.x - x).abs() < 1.0);
+    let mut bans = Vec::new();
+    for &(a, n, l) in &links {
+        let at = m.b.node_pos(n);
+        let d = (at - m.b.node_pos(a)).normalized();
+        let street = STREETS.iter().find(|s| (s.1 - at.y).abs() < 1.0).map(|s| s.0);
+        let oncoming = links.iter().any(|&(q, to, _)| to == n && q != a && (at - m.b.node_pos(q)).normalized().dot(d) < -0.9);
+        for &(from, to, out) in &links {
+            if from != n || to == a {
+                continue;
+            }
+            let side = d.cross((m.b.node_pos(to) - at).normalized());
+            if side.abs() < 0.7 {
+                continue; // straight on
+            }
+            let thru = d.x.abs() > 0.9
+                && street.is_some_and(|s| THRU.contains(&s))
+                && ["5th Ave", "Madison Ave", "Lexington Ave"].iter().any(|v| is_ave(at.x, v));
+            let wide = street.is_some_and(|s| matches!(s, 34 | 42 | 57));
+            let on_twelfth = at.x < -1290.0 && d.y.abs() > 0.9;
+            let across = side > 0.0 && oncoming && ((d.x.abs() > 0.9 && wide) || (on_twelfth && (!wide || d.y > 0.0)));
+            if thru || across {
+                bans.push((l, out, across));
+            }
+        }
+    }
+    for (l, out, across) in bans {
+        m.b.ban_turn(l, out);
+        if across {
+            // A rider who waits for a gap in the middle of the road stops a
+            // traffic lane too: riders turn at another street.
+            m.b.ban_turn_for(l, out, crate::network::modes::MICRO);
+        }
+    }
+    // The left turns from 12th Avenue have their own lane.
+    for &(a, n, l) in &links {
+        let (from, at) = (m.b.node_pos(a), m.b.node_pos(n));
+        let wide = STREETS.iter().any(|s| matches!(s.0, 34 | 42 | 57) && (s.1 - at.y).abs() < 1.0);
+        if at.x < -1290.0 && wide && (at - from).normalized().y < -0.9 {
+            m.b.far_turn_lane(l);
+        }
+    }
+}
+
 /// Bus line definition: name, route as node chain, headway (s), first dispatch (s), SBS.
 struct BusPlan {
     name: String,
@@ -471,15 +531,56 @@ struct BusPlan {
     select: bool,
 }
 
-/// Midtown Manhattan with all road and pedestrian demand multiplied by
-/// `demand_scale` (1.0 = normal weekday midday, about 10,000 cars per hour
-/// entering the area). Transit timetables do not change.
+/// Midday volumes of the avenues at the south edge (34th St) and the north
+/// edge (57th St): vehicles per hour `[into the area, out of it]`, from 12th
+/// to 1st Avenue. Sources: NYC DOT Automated Traffic Volume Counts (weekday
+/// 12:00-14:00, `data/midtown_targets.json`) and, at the north edge, the 2024
+/// Hub Bound day volumes at 60th St (doc 10 Section 2.1b) x 4.7 % for a
+/// midday hour. [V] Without a count near by ([D]): 11th Avenue south, 12th
+/// Avenue southbound, Madison and Park Avenue south.
+const AVENUE_VOLUMES: [([f64; 2], [f64; 2]); 14] = [
+    ([2300.0, 2300.0], [2300.0, 2300.0]), // 12th
+    ([300.0, 670.0], [600.0, 0.0]),       // 11th
+    ([1000.0, 0.0], [0.0, 1200.0]),       // 10th
+    ([0.0, 890.0], [1100.0, 0.0]),        // 9th
+    ([1400.0, 0.0], [0.0, 1000.0]),       // 8th
+    ([0.0, 1560.0], [900.0, 0.0]),        // 7th
+    ([1650.0, 0.0], [0.0, 1400.0]),       // 6th
+    ([0.0, 980.0], [1100.0, 0.0]),        // 5th
+    ([900.0, 0.0], [0.0, 900.0]),         // Madison
+    ([500.0, 500.0], [750.0, 750.0]),     // Park
+    ([0.0, 1000.0], [1100.0, 0.0]),       // Lexington
+    ([1320.0, 0.0], [0.0, 900.0]),        // 3rd
+    ([0.0, 2100.0], [2000.0, 0.0]),       // 2nd
+    ([1070.0, 0.0], [0.0, 1250.0]),       // 1st
+];
+/// Broadway at Columbus Circle (Hub Bound 2024 day volume x 4.7 %). [V]
+const BROADWAY_VOLUME: f64 = 550.0;
+/// The tunnels, `[into the area, out of it]`: Hub Bound 2024 day volumes x
+/// 4.7 % are 2,300 / 2,600 (Lincoln) and 2,250 / 1,770 (Queens-Midtown); a
+/// part uses the approach roads south of 34th Street [D: 40 %].
+const LINCOLN_VOLUME: [f64; 2] = [1400.0, 1550.0];
+const QMT_VOLUME: [f64; 2] = [1350.0, 1050.0];
+/// Volumes of today against the measured volumes above, for motor vehicles.
+/// Most street counts are from 2012-2019 (median year 2017). The vehicles
+/// into the CBD on a fall weekday went from 727,934 (2019) to 618,970 (2024),
+/// NYMTC Hub Bound: x 0.85, and the congestion toll of 2025 took another
+/// 11 % off (MTA, January 2026): x 0.76. The volumes at the north edge and of
+/// the tunnels are of 2024: x 0.89. [V, one value for all is D]
+const VOLUME_OF_TODAY: f64 = 0.77;
+/// Weight of a trip that stays on its avenue, against 1 for other trips
+/// ahead (fitted to the counts on avenues and cross streets). [D]
+const SAME_AVENUE_WEIGHT: f64 = 6.0;
+
 /// Share of trucks in the motor vehicle demand (see `midtown_scaled`).
 pub const TRUCK_SHARE: f64 = 0.05;
 /// Share of trucks that double-park once for a delivery (doc 06 Section
 /// 2.6: about 40 % of commercial vehicles park where they may not).
 pub const DOUBLE_PARK_SHARE: f64 = 0.4;
 
+/// Midtown Manhattan with all road and pedestrian demand multiplied by
+/// `demand_scale` (1.0 = normal weekday midday, about 16,000 vehicles
+/// per hour into the area). Transit timetables do not change.
 pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
     assert!(demand_scale >= 0.0, "demand_scale must not be negative");
     // New York City: no turn on red (NYC Traffic Rules 4-03(a)(2)).
@@ -616,7 +717,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         }
         if let (Some(n), Some(bl)) = (grid[i][nj - 1], ave_blocks[i][nj - 2]) {
             let dir = if i == 0 { Vec2::new(-15.0, 89.0).normalized() } else { Vec2::new(0.0, 1.0) };
-            let end = Vec2::new(avenue_x(i, nj - 1), y(nj - 1)) + dir * 80.0;
+            let end = Vec2::new(avenue_x(i, nj - 1), y(nj - 1)) + dir * if i == 0 { 200.0 } else { 80.0 };
             north_stub[i] = m.stub(n, end, kind2(&bl), bl.back, bl.fwd);
         }
     }
@@ -643,6 +744,8 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     let qmt_out = m.stub(qmt_exit[0], Vec2::new(1287.0, -700.0), Kind::Tunnel, 3, 0).0.unwrap();
     let qmt_in = m.stub(qmt_appr[3], Vec2::new(1502.0, -700.0), Kind::Tunnel, 0, 2).1.unwrap();
 
+    turn_bans(&mut m);
+
     // 6. Green waves and splits. One-way avenues: progression distance from
     // the upstream end of the area. Broadway: from 57th St.
     for i in 0..ni {
@@ -650,7 +753,15 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
             let Some(n) = grid[i][j] else { continue };
             let blk = ave_blocks[i][j.min(nj - 2)].or(ave_blocks[i][j.saturating_sub(1)]);
             let major_street = matches!(STREETS[j].0, 34 | 42 | 57);
-            m.main_share.insert(n, if major_street { 0.5 } else { 0.6 });
+            // Vehicle green of the avenue at 9th Avenue (NYC DOT, Hell's
+            // Kitchen study 2014, 90 s cycle): 40-46 s at 42nd St, 45 s at
+            // 43rd and 44th St. [V] 12th Avenue is Route 9A: longer. [D]
+            let share = match (i, major_street) {
+                (0, _) => 0.65,
+                (_, true) => 0.53,
+                _ => 0.57,
+            };
+            m.main_share.insert(n, share);
             match blk.map(|b| b.dir) {
                 Some(Dir::Fwd) => {
                     m.wave.insert(n, y(j) - y(0));
@@ -658,7 +769,11 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
                 Some(Dir::Back) => {
                     m.wave.insert(n, y(nj - 1) - y(j));
                 }
-                _ => {}
+                // Two-way avenues: all signals together [D].
+                Some(Dir::Two) => {
+                    m.wave.insert(n, 0.0);
+                }
+                None => {}
             }
         }
     }
@@ -676,17 +791,20 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     let Builder { b, link_of, entries, exits, signals, wave, main_share } = m;
     let mut net = b.build(&params).expect("Midtown network builds");
 
-    // 7. Fixed-time signals, 90 s cycle.
+    // 7. Fixed-time signals.
+    let twelfth: Vec<NodeId> = grid[0].iter().flatten().copied().collect();
     let dt = params.sim.dt;
     let mut controllers = Vec::new();
     for &n in &signals {
         let mut c = auto_plan(&mut net, n, ControlMode::FixedTime, &params);
         let main = main_phase(&net, &c);
-        set_split(&mut c, main, main_share[&n]);
+        let cycle = if twelfth.contains(&n) { CYCLE_TWELFTH } else { CYCLE };
+        set_split(&mut c, main, main_share[&n], cycle);
+        let main = if twelfth.contains(&n) { lead_left_phase(&mut net, &mut c, main) } else { main };
         if let Some(&d) = wave.get(&n) {
             let start = c.time_to_phase_start(main, dt);
-            let offset = (d / PROGRESSION_SPEED).rem_euclid(CYCLE);
-            c.advance((start - offset).rem_euclid(CYCLE), dt);
+            let offset = (d / PROGRESSION_SPEED).rem_euclid(cycle);
+            c.advance((start - offset).rem_euclid(cycle), dt);
         }
         controllers.push(c);
     }
@@ -940,64 +1058,81 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         40,
     );
 
-    // 10. Road demand (veh/h at scale 1.0) by entry, spread over the exits
-    // in proportion to their lanes. Tunnels and 12th Ave carry the most.
-    let rate_of = |l: LinkId| -> f64 {
-        if l == lincoln_out {
-            return 800.0;
+    // 10. Road demand (veh/h at scale 1.0): the measured midday volumes of
+    // the entries and exits (`AVENUE_VOLUMES` and so on), joined to trips.
+    let volume = |l: LinkId, out: bool| -> f64 {
+        let k = out as usize;
+        if l == lincoln_out || l == lincoln_in {
+            return LINCOLN_VOLUME[k];
         }
-        if l == qmt_out {
-            return 600.0;
+        if l == qmt_out || l == qmt_in {
+            return QMT_VOLUME[k];
         }
         if Some(l) == bw_entry {
-            return 200.0;
+            return BROADWAY_VOLUME;
         }
-        if (0..ni).any(|i| south_stub[i].0 == Some(l) || north_stub[i].0 == Some(l)) {
-            let i = (0..ni).find(|&i| south_stub[i].0 == Some(l) || north_stub[i].0 == Some(l)).unwrap();
-            return match i {
-                0 => 600.0,
-                9 => 200.0,
-                1 if south_stub[i].0 == Some(l) => 250.0,
-                _ => 450.0,
-            };
+        for i in 0..ni {
+            if [south_stub[i].0, south_stub[i].1].contains(&Some(l)) {
+                return AVENUE_VOLUMES[i].0[k];
+            }
+            if [north_stub[i].0, north_stub[i].1].contains(&Some(l)) {
+                return AVENUE_VOLUMES[i].1[k];
+            }
         }
-        // Streets east of 1st Ave.
-        90.0 * sim.net.links[l].lanes.len() as f64
+        match east.iter().find(|(_, s)| s.0 == Some(l) || s.1 == Some(l)) {
+            Some((34 | 42 | 57, _)) => 550.0,
+            Some(_) => 250.0,
+            None => 50.0, // Pier 83
+        }
     };
-    // Destinations: through traffic dominates, so an exit gets a weight of
-    // its lanes times cos^2 of the angle between the entry direction and the
-    // line from the entry to the exit (at least 0.05; turning trips spread
-    // over many streets instead of all turning at the first one).
-    let lanes_of =
-        |l: LinkId| sim.net.links[l].lanes.iter().filter(|&&q| sim.net.lanes[q].allows(crate::network::modes::CAR)).count() as f64;
+    // Which trips: each entry-exit pair starts with a weight for its
+    // direction (through trips weigh most, trips back the least), then the
+    // table is scaled to the volumes of the entries and the exits in turn.
     let ahead = |e: LinkId, x: LinkId| -> f64 {
         let r = &sim.net.links[e].reference;
         let (p0, u) = (r.last(), r.end_dir());
         let q = sim.net.links[x].reference.first();
         let c = (q - p0).normalized().dot(u);
-        c.max(0.05).powi(2)
+        // Along the same avenue: over 12th Avenue (Route 9A) most traffic
+        // only goes through.
+        if c > 0.9 && (q.x - p0.x).abs() < 40.0 {
+            return if p0.x < avenue_x(0, nj - 1) + 100.0 { 60.0 } else { SAME_AVENUE_WEIGHT };
+        }
+        c.max(0.0).powi(2) + 0.05
     };
+    let tunnels = [lincoln_out, lincoln_in, qmt_out, qmt_in];
+    let mut table: Vec<Vec<f64>> = entries
+        .iter()
+        .map(|&e| {
+            // No trip back out where it came in (same boundary node), and no
+            // tunnel to tunnel trips.
+            let ok = |x: LinkId| sim.net.links[x].to != sim.net.links[e].from && !(tunnels.contains(&e) && tunnels.contains(&x));
+            exits.iter().map(|&x| if ok(x) { ahead(e, x) } else { 0.0 }).collect()
+        })
+        .collect();
+    let into: Vec<f64> = entries.iter().map(|&e| volume(e, false)).collect();
+    let mut out: Vec<f64> = exits.iter().map(|&x| volume(x, true)).collect();
+    let fit = into.iter().sum::<f64>() / out.iter().sum::<f64>();
+    out.iter_mut().for_each(|v| *v *= fit);
+    for _ in 0..50 {
+        for (x, &want) in out.iter().enumerate() {
+            let have: f64 = table.iter().map(|row| row[x]).sum();
+            table.iter_mut().for_each(|row| row[x] *= want / have);
+        }
+        for (row, &want) in table.iter_mut().zip(&into) {
+            let have: f64 = row.iter().sum();
+            row.iter_mut().for_each(|w| *w *= want / have);
+        }
+    }
     let mut flows = Vec::new();
-    for &e in &entries {
-        let rate = k * rate_of(e);
-        let origin_node = sim.net.links[e].from;
-        // No trip back out where it came in (same boundary node), and no
-        // tunnel to tunnel trips.
-        let tunnel = |x: LinkId| x == lincoln_in || x == qmt_in;
-        let ws: Vec<(LinkId, f64)> = exits
-            .iter()
-            .copied()
-            .filter(|&x| sim.net.links[x].to != origin_node && !((e == lincoln_out || e == qmt_out) && tunnel(x)))
-            .map(|x| (x, lanes_of(x) * ahead(e, x)))
-            .collect();
-        let total: f64 = ws.iter().map(|w| w.1).sum();
+    for (&e, row) in entries.iter().zip(&table) {
         // Trucks: about 5 % of the motor vehicles. MTA counts for the
         // Congestion Relief Zone (January 2025, average weekday): cars,
         // pickups and vans 57 %, taxis and for-hire vehicles 36 % of entries,
         // so trucks, buses and motorcycles share the other 7 % [D].
-        for (x, w) in ws {
-            flows.push((VehicleClass::Car, e, x, (1.0 - TRUCK_SHARE) * rate * w / total));
-            flows.push((VehicleClass::Truck, e, x, TRUCK_SHARE * rate * w / total));
+        for (&x, &rate) in exits.iter().zip(row) {
+            flows.push((VehicleClass::Car, e, x, (1.0 - TRUCK_SHARE) * k * VOLUME_OF_TODAY * rate));
+            flows.push((VehicleClass::Truck, e, x, TRUCK_SHARE * k * VOLUME_OF_TODAY * rate));
         }
     }
     // Bicycles: from avenue and street entries with bike access to exits with
@@ -1060,24 +1195,51 @@ fn main_phase(net: &crate::network::Network, c: &Controller) -> usize {
     (0..c.phases.len()).find(|&p| ns(p)).unwrap_or(0)
 }
 
-/// Split the 90 s cycle: the main phase gets `share` of the green time.
-fn set_split(c: &mut Controller, main: usize, share: f64) {
+/// Split the cycle: the vehicles of the main phase get `share` of the vehicle
+/// green (walk time plus pedestrian clearance, in which they stay green).
+fn set_split(c: &mut Controller, main: usize, share: f64, cycle: f64) {
     for p in &mut c.phases {
         p.green = 0.0;
     }
-    let lost = c.cycle_time();
-    let green = (CYCLE - lost).max(0.0);
     let n = c.phases.len();
-    for (q, p) in c.phases.iter_mut().enumerate() {
-        let g = if n == 1 {
-            green
-        } else if q == main {
-            green * share
-        } else {
-            green * (1.0 - share) / (n - 1) as f64
-        };
-        p.green = g.max(p.min_green);
+    let clear: Vec<f64> = (0..n).map(|i| c.phase_clearance(i)).collect();
+    let green = cycle - c.cycle_time() + clear.iter().sum::<f64>();
+    let least = |q: usize| c.phases[q].min_green + clear[q];
+    let others: f64 = (0..n).filter(|&q| q != main).map(least).sum();
+    let main_green = if n == 1 { green } else { (green * share).min(green - others).max(least(main)) };
+    let rest = if n == 1 { 0.0 } else { (green - main_green) / (n - 1) as f64 };
+    let greens: Vec<f64> = (0..n).map(|q| (if q == main { main_green } else { rest }).max(least(q)) - clear[q]).collect();
+    for (p, g) in c.phases.iter_mut().zip(greens) {
+        p.green = g;
     }
+}
+
+/// Give the left turns across oncoming traffic out of the main road an own
+/// phase before the main phase `main` (together with the straight traffic of
+/// their side); they do not go in the main phase. The time comes out of the
+/// main phase. Returns the phase that is the start of the main green.
+fn lead_left_phase(net: &mut crate::network::Network, c: &mut Controller, main: usize) -> usize {
+    use crate::network::Turn;
+    let approaches: Vec<usize> = c.phases[main].groups.iter().copied().filter(|&g| !net.signal_groups[g].connectors.is_empty()).collect();
+    if approaches.len() < 2 {
+        return main; // no oncoming traffic
+    }
+    for g in approaches {
+        let (left, rest): (Vec<_>, Vec<_>) = net.signal_groups[g].connectors.iter().partition(|&&q| net.lanes[q].turn == Turn::Far);
+        // (Riders may turn where the sign stops motor vehicles.)
+        if rest.is_empty() || !left.iter().any(|&q: &usize| net.lanes[q].allows(crate::network::modes::CAR)) {
+            continue;
+        }
+        net.signal_groups[g].connectors = rest;
+        let lg = net.add_signal_group(c.node, left, vec![]);
+        c.phases[main].green -= LEFT_GREEN + c.yellow + c.all_red.max(c.red_amber);
+        let lead = Phase { groups: vec![g, lg], green: LEFT_GREEN, min_green: 5.0, max_green: LEFT_GREEN };
+        c.phases.insert(main, lead);
+        c.current = 0;
+        c.next = 1;
+        return main;
+    }
+    main
 }
 
 /// Midtown Manhattan at normal demand.
