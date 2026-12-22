@@ -31,6 +31,7 @@ use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+mod blockers;
 mod kerb;
 mod meso;
 mod pickup;
@@ -38,6 +39,8 @@ mod swept;
 mod trip;
 mod weather;
 mod zones;
+
+pub(crate) use blockers::{EITHER_SIDE, NO_WAY};
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
 pub use pickup::{Held, HeldBody, NewUser, PutSpot, PED_ID_BASE};
 pub use trip::TripInfo;
@@ -191,6 +194,10 @@ pub struct Simulation {
     zone_limits: Vec<(LinkId, f64)>,
     /// Share of trucks that double-park for a delivery.
     kerb_share: f64,
+    /// Incidents and trucks on their delivery stop (with `occ`).
+    blockers: Vec<blockers::Blocker>,
+    /// Lanes with an incident close to their start.
+    entry_blocked: Vec<LaneId>,
 }
 
 /// A transit vehicle prepares its lane for the next stop when the stop is
@@ -212,9 +219,6 @@ const COURTESY_MIN_GAP: f64 = 1.0;
 /// A rider within this lateral distance (m) of its kerb position may turn to
 /// the near side without waiting for the kerb side to clear [D].
 const NEAR_TURN_KERB_TOLERANCE: f64 = 0.3;
-/// Room (m) a driver needs after a lane blocker (incident, double-parked
-/// truck) to come back into the lane before the stop line.
-const BLOCKER_ROOM: f64 = 30.0;
 
 impl Simulation {
     pub fn new(net: Network, params: Params, seed: u64) -> Self {
@@ -249,6 +253,8 @@ impl Simulation {
             base_link_limits: Vec::new(),
             zone_limits: Vec::new(),
             kerb_share: 0.0,
+            blockers: Vec::new(),
+            entry_blocked: Vec::new(),
             reach,
             params,
             signals,
@@ -750,10 +756,17 @@ impl Simulation {
         for o in &mut self.occ {
             o.clear();
         }
+        self.blockers.clear();
         for id in 0..self.vehicles.len() {
-            if self.vehicles[id].alive {
-                self.push_occ(id);
+            let v = &self.vehicles[id];
+            if !v.alive {
+                continue;
             }
+            if v.disabled || v.delivering() {
+                let b = blockers::Blocker { veh: id, lane: v.lane, rear: v.rear(), front: v.s, incident: v.disabled };
+                self.blockers.push(b);
+            }
+            self.push_occ(id);
         }
         for o in &mut self.occ {
             // Descending by front position; ties by id for determinism.
@@ -851,6 +864,11 @@ impl Simulation {
                 }
             }
         }
+        // An incident close to the start of a lane of the next link closes the
+        // connectors into it: use the others, if there are any.
+        let around_entry = !self.entry_blocked.is_empty()
+            && k + 1 < route.len()
+            && lanes.iter().any(|&j| self.net.lanes[j].allows(m) && self.leads_clear(j, route[k + 1], m));
         let good = |j: LaneId| -> bool {
             let l = &self.net.lanes[j];
             if !l.allows(m) {
@@ -860,7 +878,11 @@ impl Simulation {
                 return true;
             }
             let target = route[k + 1];
-            self.reach[j].iter().any(|&(to, um)| to == target && um & m != 0)
+            if around_entry {
+                self.leads_clear(j, target, m)
+            } else {
+                self.reach[j].iter().any(|&(to, um)| to == target && um & m != 0)
+            }
         };
         let dedicated_micro = class.is_micro() && lanes.iter().any(|&j| good(j) && self.net.lanes[j].modes & modes::MOTOR == 0);
         // Transit: the next stop is a short way down the route (far-side
@@ -914,44 +936,17 @@ impl Simulation {
             }
         }
         if best.0 == i32::MAX {
-            (1000, 0)
+            (NO_WAY, 0)
         } else {
             best
         }
     }
 
+    /// Lane changes that vehicle `id` needs from `lane` of its link for the
+    /// next part of its route, and the side of the first one. With a blocker
+    /// ahead on the link, `detour` counts them instead.
     pub(crate) fn lane_cost(&self, id: VehicleId, lane: LaneId) -> (i32, i32) {
         let v = &self.vehicles[id];
-        // A lane is blocked ahead by an incident (anywhere: it does not go
-        // away) or by a truck double-parked with room to come back into the
-        // lane after it (its front at least BLOCKER_ROOM before the lane
-        // end). In a blocked lane, go around; do not change into a lane that
-        // is blocked ahead. Past the blocker, the usual lane costs bring the
-        // driver back. A turn whose lanes all have an incident with no room
-        // after it is out of the routes (`update_closed_links`).
-        if !self.net.lanes[v.lane].is_connector() && self.net.lanes[lane].link == self.net.lanes[v.lane].link {
-            // A blocker in lane `q` with its rear (own lane) or its front
-            // (other lane) ahead of position `s` on `q`.
-            let blocked = |q: LaneId, s: f64, own: bool| {
-                let len = self.net.lanes[q].length;
-                self.occ[q].iter().any(|o| {
-                    let w = &self.vehicles[o.veh];
-                    let ahead = if own { o.pos - o.len > s } else { o.pos > s };
-                    o.main && o.veh != id && ahead && (w.disabled || (o.pos < len - BLOCKER_ROOM && w.delivering()))
-                })
-            };
-            if lane != v.lane {
-                if blocked(lane, self.net.map_pos(v.lane, v.s, lane), false) {
-                    return (1000, 0);
-                }
-                if blocked(v.lane, v.s, true) {
-                    return (0, 0);
-                }
-            } else if blocked(lane, v.s, true) {
-                let up = self.net.lanes[lane].inner.is_some_and(|q| self.net.lanes[q].allows(v.class.mask()));
-                return (1, if up { 1 } else { -1 });
-            }
-        }
         // A truck before its kerb delivery on this link wants the kerb lane.
         if let Some(d) = v.delivery.as_ref().filter(|d| d.until.is_none() && v.route[v.route_idx] == d.link && v.s < d.s) {
             if self.net.lanes[lane].link == Some(d.link) {
@@ -991,6 +986,9 @@ impl Simulation {
             // Into the link of a kerb delivery: the kerb lane.
             if v.delivery.as_ref().is_some_and(|d| d.until.is_none() && d.link == target) {
                 cost = self.net.lanes[to].index as i32;
+            }
+            if self.entry_blocked.contains(&to) {
+                cost += NO_WAY;
             }
             let load = self.occ[to].len();
             if best.is_none_or(|(bc, bl, bid)| (cost, load, c) < (bc, bl, bid)) {
@@ -1634,26 +1632,6 @@ impl Simulation {
         }
     }
 
-    /// A link or a turn of the rest of the route is closed by incidents:
-    /// choose a new route from the current link (on link entry). Vehicles
-    /// that were committed to their next junction when the closure came
-    /// (`update_closed_links` keeps their route) choose here, on the next
-    /// link; meso vehicles do the same in `meso_check_route`.
-    fn avoid_closed_links(&mut self, id: VehicleId) {
-        let v = &self.vehicles[id];
-        if v.transit.is_some() || !self.route_blocked(&v.route, v.route_idx) {
-            return;
-        }
-        let cur = v.current_link();
-        let dest = *v.route.last().unwrap();
-        let key = hash_words(&[v.agent_key, self.tick, 0x1C1E]);
-        if let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), cur, dest, self.seed, key) {
-            let v = &mut self.vehicles[id];
-            v.route = r;
-            v.route_idx = 0;
-        }
-    }
-
     pub(crate) fn reserve_exit(&mut self, id: VehicleId, conn: LaneId) {
         self.release_reservation(id);
         let exit = self.net.lanes[conn].to_lane.unwrap();
@@ -1676,165 +1654,6 @@ impl Simulation {
         self.vehicles[id].s = s.max(self.vehicles[id].driver.length);
         self.rebuild_occupancy();
         id
-    }
-
-    /// Place an incident: a broken-down car whose front is at `s` on link
-    /// lane `lane`. It stands still and blocks the lane until it is cleared;
-    /// the vehicles behind it stop or change lanes around it. When every lane
-    /// of a link that cars may use is blocked, the link is closed for route
-    /// choice, and vehicles whose route uses it choose a new route.
-    /// Errors: the lane is a connector or not for cars, `s` is too close to
-    /// a lane end, or another road user is within a few metres.
-    pub fn add_incident(&mut self, lane: LaneId, s: f64) -> Result<VehicleId, String> {
-        let l = &self.net.lanes[lane];
-        let Some(link) = l.link else { return Err("incidents go on a link lane, not inside a junction".into()) };
-        // A meso link goes back to the micro model first (the incident needs
-        // the vehicles on its lanes).
-        if self.meso.links[link].on {
-            let mut on: Vec<bool> = self.meso.links.iter().map(|m| m.on).collect();
-            on[link] = false;
-            self.set_meso_links(&on);
-        }
-        let l = &self.net.lanes[lane];
-        if !l.allows(crate::network::modes::CAR) {
-            return Err("the lane is not for cars".into());
-        }
-        // Room for the longest car body (5.5 m) and 1 m to each lane end.
-        if !(s.is_finite() && s >= 6.5 && s <= l.length - 1.0) {
-            return Err(format!("position {s:.1} m is too close to an end of the {:.1} m lane", l.length));
-        }
-        const CLEAR: f64 = 2.0;
-        if self.occ[lane].iter().any(|o| o.pos > s - 5.5 - CLEAR && o.pos - o.len < s + CLEAR) {
-            return Err("another road user is there".into());
-        }
-        // A vehicle behind must be able to stop before it (a breakdown in
-        // front of a car that cannot stop in time is not placed).
-        let too_close = self.occ[lane].iter().any(|o| {
-            let gap = s - 5.5 - o.pos;
-            let b = self.vehicles[o.veh].driver.max_decel;
-            gap >= 0.0 && gap < o.v * o.v / (2.0 * b) + CLEAR
-        });
-        if too_close {
-            return Err("a vehicle behind could not stop in time".into());
-        }
-        let id = self.spawn_vehicle_at(VehicleClass::Car, vec![link], lane, s, 0.0);
-        let v = &mut self.vehicles[id];
-        v.s = s;
-        v.v = 0.0;
-        v.a = 0.0;
-        v.disabled = true;
-        v.plan_next = None;
-        self.stats.spawned -= 1; // not a trip
-        self.stats.incidents += 1;
-        self.rebuild_occupancy();
-        self.update_closed_links();
-        Ok(id)
-    }
-
-    /// Remove an incident placed with `add_incident`. Returns false if `id`
-    /// is not an incident.
-    pub fn clear_incident(&mut self, id: VehicleId) -> bool {
-        if !self.vehicles.get(id).is_some_and(|v| v.alive && v.disabled) {
-            return false;
-        }
-        self.remove_vehicle(id);
-        self.rebuild_occupancy();
-        self.update_closed_links();
-        true
-    }
-
-    /// Remove all incidents.
-    pub fn clear_incidents(&mut self) {
-        for (id, _, _) in self.incidents() {
-            self.remove_vehicle(id);
-        }
-        self.rebuild_occupancy();
-        self.update_closed_links();
-    }
-
-    /// The incidents now: (vehicle id, lane, front position).
-    pub fn incidents(&self) -> Vec<(VehicleId, LaneId, f64)> {
-        self.vehicles.iter().filter(|v| v.alive && v.disabled).map(|v| (v.id, v.lane, v.s)).collect()
-    }
-
-    /// True if every lane for cars of `link` is blocked by an incident.
-    pub fn link_closed(&self, link: LinkId) -> bool {
-        self.travel_times.closed[link]
-    }
-
-    /// True if the route from index `k` on uses a closed link (after link
-    /// `k`) or a blocked turn (from link `k` on).
-    pub(crate) fn route_blocked(&self, route: &[LinkId], k: usize) -> bool {
-        let tt = &self.travel_times;
-        route[k + 1..].iter().any(|&l| tt.closed[l])
-            || (!tt.blocked_turns.is_empty() && route[k..].windows(2).any(|w| tt.blocked_turns.contains(&(w[0], w[1]))))
-    }
-
-    /// Mark the links whose car lanes are all blocked and the turns whose car
-    /// lanes all have an incident near the stop line, and give vehicles
-    /// whose remaining route uses one a new route (traffic news).
-    fn update_closed_links(&mut self) {
-        let car = crate::network::modes::CAR;
-        let mut blocked = vec![false; self.net.lanes.len()];
-        // An incident with its front in the last BLOCKER_ROOM of the lane:
-        // no room to go around it and come back before the stop line.
-        let mut end_blocked = vec![false; self.net.lanes.len()];
-        for v in self.vehicles.iter().filter(|v| v.alive && v.disabled) {
-            blocked[v.lane] = true;
-            end_blocked[v.lane] |= v.s >= self.net.lanes[v.lane].length - BLOCKER_ROOM;
-        }
-        let mut changed = false;
-        for (k, link) in self.net.links.iter().enumerate() {
-            let mut car_lanes = link.lanes.iter().filter(|&&q| self.net.lanes[q].allows(car)).peekable();
-            let closed = car_lanes.peek().is_some() && car_lanes.all(|&q| blocked[q]);
-            changed |= closed && !self.travel_times.closed[k];
-            self.travel_times.closed[k] = closed;
-        }
-        let mut turns = Vec::new();
-        for (k, link) in self.net.links.iter().enumerate() {
-            if !link.lanes.iter().any(|&q| end_blocked[q]) {
-                continue;
-            }
-            // Next link -> every car connector to it leaves an end-blocked lane.
-            let mut moves: Vec<(LinkId, bool)> = Vec::new();
-            for &q in &link.lanes {
-                for &c in &self.net.lanes[q].next {
-                    let cl = &self.net.lanes[c];
-                    let Some(next) = cl.to_lane.and_then(|t| self.net.lanes[t].link).filter(|_| cl.allows(car)) else { continue };
-                    match moves.iter_mut().find(|m| m.0 == next) {
-                        Some(m) => m.1 &= end_blocked[q],
-                        None => moves.push((next, end_blocked[q])),
-                    }
-                }
-            }
-            turns.extend(moves.into_iter().filter(|m| m.1).map(|m| (k, m.0)));
-        }
-        changed |= turns.iter().any(|t| !self.travel_times.blocked_turns.contains(t));
-        self.travel_times.blocked_turns = turns;
-        if !changed {
-            return;
-        }
-        for id in 0..self.vehicles.len() {
-            let v = &self.vehicles[id];
-            if !v.alive || v.disabled || v.transit.is_some() || v.is_last_link() {
-                continue;
-            }
-            // Keep the next link when the vehicle has committed to it (it
-            // chooses again on that link: `avoid_closed_links`).
-            if v.committed.is_some() || !self.route_blocked(&v.route, v.route_idx) {
-                continue;
-            }
-            let cur = v.current_link();
-            let dest = *v.route.last().unwrap();
-            let key = hash_words(&[v.agent_key, self.tick, 0x1C1D]);
-            if let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), cur, dest, self.seed, key) {
-                let v = &mut self.vehicles[id];
-                v.route = r;
-                v.route_idx = 0;
-                let pn = self.next_on_route(id, self.vehicles[id].lane, 0);
-                self.vehicles[id].plan_next = pn;
-            }
-        }
     }
 
     // ------------------------------------------------------------------
