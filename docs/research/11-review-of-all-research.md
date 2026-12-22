@@ -118,7 +118,8 @@ typical city is probably a little higher.
 4. Mode share for Asian cities after 2015 (Tokyo partly done).
 5. Lane-free traffic parameters (India, Vietnam).
 6. Bicycle speeds in China; bicycle acceleration values.
-7. Real signal timing plans for Manhattan (offsets, splits).
+7. Signal offsets for Manhattan (the splits are now in doc 13 Section 7).
+   Turn counts and the share of taxi stops in a travel lane in Midtown.
 8. Work zone duration by project type. Enforcement decay after police leave.
 9. Diverging diamond capacity and safety.
 10. Stop-sign behaviour by traffic state (full stop share with and without
