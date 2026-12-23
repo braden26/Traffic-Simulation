@@ -185,3 +185,24 @@ fn a_turning_truck_keeps_clear_of_the_stop_lines() {
         }
     }
 }
+
+/// Trucks that turn across a cycle lane beside them (at the kerb or on the
+/// far side) keep clear of the riders in it.
+#[test]
+fn a_turning_truck_keeps_clear_of_the_riders_beside_it() {
+    for (lanes, what) in [(vec![LaneSpec::bike(), LaneSpec::motor()], "kerb side"), (vec![LaneSpec::motor(), LaneSpec::bike()], "far side")]
+    {
+        for seed in 1..=4 {
+            let mut g = scenarios::grid(1, 1, 200.0, NodeControl::Signal, lanes.clone(), ControlMode::FixedTime, Params::default(), seed);
+            let (entries, exits) = (g.entries.clone(), g.exits.clone());
+            for (i, &e) in entries.iter().enumerate() {
+                for k in 1..4 {
+                    let to = exits[(i + k) % exits.len()];
+                    g.sim.add_flow(VehicleClass::Truck, e, to, 60.0, 0.0, 1800.0);
+                    g.sim.add_flow(VehicleClass::Bicycle, e, to, 80.0, 0.0, 1800.0);
+                }
+            }
+            scan(&mut g, 1800.0, &format!("cycle lane on the {what}, seed {seed}"));
+        }
+    }
+}
