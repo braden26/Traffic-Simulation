@@ -34,6 +34,9 @@ fn default_duration() -> f64 {
 fn default_frame_interval() -> f64 {
     0.5
 }
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
 fn default_true() -> bool {
     true
 }
@@ -181,6 +184,10 @@ pub struct Node {
     pub id: String,
     pub x: f64,
     pub y: f64,
+    /// Height of the road surface above the ground (m): a bridge is above 0,
+    /// a tunnel below 0. A road goes at one grade from node to node.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub z: f64,
     #[serde(default)]
     pub control: Control,
     /// Signal mode. Used only when `control` is `signal`.

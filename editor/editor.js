@@ -72,6 +72,7 @@
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
     prate: 120, ptrip: false, lclass: "bus", headway: 300, ldemand: 240,
     drawMode: "grid", snapCells: 4, ringRadius: 40, ringLegs: 4, ringTrucks: true,
+    level: "ground", height: 5, stayUp: false,
   };
   const CELL = 5; // grid cell (m)
   try { Object.assign(opt, JSON.parse(localStorage.getItem(STORE_KEY + "-draw") || "{}")); } catch (e) { /* no storage */ }
@@ -109,7 +110,7 @@
     const e = { ...emptyScenario(), name: "", warm_up: 0 };
     for (const k of Object.keys(e)) if (s[k] === undefined) s[k] = Array.isArray(e[k]) ? [] : e[k];
     const each = (k, fn) => list(s, k, "").forEach((o, i) => { const path = `${k}[${i}]`; if (!isObj(o)) fail(path, "must be an object"); fn(o, path); });
-    each("nodes", (n, p) => { str(n.id, p + ".id"); num(n.x, p + ".x"); num(n.y, p + ".y"); });
+    each("nodes", (n, p) => { str(n.id, p + ".id"); num(n.x, p + ".x"); num(n.y, p + ".y"); if (n.z !== undefined) num(n.z, p + ".z"); });
     each("roads", (r, p) => {
       str(r.id, p + ".id"); str(r.from, p + ".from"); str(r.to, p + ".to");
       for (const side of ["forward", "backward"]) list(r, side, p).forEach((l, k) => { if (!isObj(l)) fail(`${p}.${side}[${k}]`, "must be a lane object"); });
@@ -581,7 +582,9 @@
     if (pr.s < SPLIT_CLEAR) return nodeById(r.from) || null;
     if (L - pr.s < SPLIT_CLEAR) return nodeById(r.to) || null;
     const at = pointAt(pts, pr.s).p;
+    const h = heightAt(r, pr.s);
     const n = node || addNode(at);
+    if (!node && h) n.z = round(h);
     // A bend point at the split becomes the node itself.
     const bends = (list) => list.filter((q) => dist(P(q), at) > 0.05);
     const shape = r.shape || [];
@@ -629,6 +632,13 @@
     return n;
   }
   const round4 = (v) => Math.round(v * 10000) / 10000;
+  // Height of a road at distance s from its start (m): one grade from node to node.
+  function heightAt(r, s) {
+    const a = nodeById(r.from).z || 0, b = nodeById(r.to).z || 0;
+    return a === b ? a : a + (b - a) * (s / geo(r).L);
+  }
+  // Room (m of height) that a road needs over the road below it (crossings.rs).
+  const CLEARANCE = 4.5;
   // The point where segments a0-a1 and b0-b1 cross, or null.
   function segCross(a0, a1, b0, b1) {
     const r = sub(a1, a0), q = sub(b1, b0), w = sub(b0, a0);
@@ -637,9 +647,11 @@
     const t = (w.x * q.y - w.y * q.x) / den, u = (w.x * r.y - w.y * r.x) / den;
     return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? add(a0, mul(r, t)) : null;
   }
-  // The first place along road r where it crosses another road and there is
-  // room for a junction: { s, p, id } or null. Without room (an end of one of
-  // the roads is near) the roads stay as they are, and the check reports it.
+  // The first place along road r where it crosses another road on the same
+  // level and there is room for a junction: { s, p, id, dz } or null. Without
+  // room (an end of one of the roads is near) the roads stay as they are, and
+  // the check reports it. `dz`: the difference in height there, less than
+  // CLEARANCE; at more than that, one road is a bridge over the other.
   function firstCrossing(r) {
     const g = geo(r), a = g.pts;
     let best = null;
@@ -651,20 +663,24 @@
         if (!p) continue;
         const s = polyLen(a.slice(0, i)) + dist(a[i - 1], p), so = polyLen(h.pts.slice(0, j)) + dist(h.pts[j - 1], p);
         if (s < END_CLEAR || g.L - s < END_CLEAR || (best && best.s <= s)) continue;
+        const dz = Math.abs(heightAt(r, s) - heightAt(o, so));
+        if (dz >= CLEARANCE) continue;
         // splitRoad uses the end node of the other road when it is this near.
         const end = so < SPLIT_CLEAR ? o.from : h.L - so < SPLIT_CLEAR ? o.to : null;
         if (end ? end === r.from || end === r.to : so < END_CLEAR || h.L - so < END_CLEAR) continue;
-        best = { s, p, id: o.id };
+        best = { s, p, id: o.id, dz };
       }
     }
     return best;
   }
-  // A new road that goes across other roads gets a junction at each of them:
-  // all roads are on one level, so without a node the traffic of the two roads
-  // would drive through each other. Returns the number of junctions.
+  // A new road that goes across other roads on its level gets a junction at
+  // each of them: without a node the traffic of the two roads would drive
+  // through each other. Returns the number of junctions, or the crossing where
+  // the road is too low for a bridge and too high for a junction.
   function joinCrossings(r) {
     let made = 0;
     for (let x; (x = firstCrossing(r)); made++) {
+      if (x.dz > 1) return x;
       const n = splitRoad(roadIndex(x.id), x.p);
       const i = S.roads.indexOf(r);
       splitRoad(i, x.p, n);
@@ -739,9 +755,12 @@
       R = Math.ceil(need);
     }
     const mine = new Set(streets.map((s) => s.road.id));
+    const z = cut ? heightAt(cut, project(roadPts(cut), c).s) : (node && node.z) || 0;
     for (const r of S.roads) {
       const pts = roadPts(r);
-      if (!mine.has(r.id) && pts.length > 1 && project(pts, c).d < R + LEG_REACH) return { error: `Road ${r.id} is too near: a roundabout of radius ${Math.round(R)} m needs ${Math.round(R + LEG_REACH)} m of free ground around it.` };
+      if (mine.has(r.id) || pts.length < 2) continue;
+      const q = project(pts, c);
+      if (q.d < R + LEG_REACH && Math.abs(heightAt(r, q.s) - z) < CLEARANCE) return { error: `Road ${r.id} is too near: a roundabout of radius ${Math.round(R)} m needs ${Math.round(R + LEG_REACH)} m of free ground around it.` };
     }
     return { radius: R, legs };
   }
@@ -791,12 +810,14 @@
     const half = ringLeg() / 2 / R;
     const ring = [];
     const inner = new Map(); // id of a road part inside -> its leg
+    const z = (node && node.z) || 0; // the ring is level
     // People walk around the ring, and cross each street where it divides.
     const walk = plan.legs.some((l) => !l.road || l.road.sidewalk > 0) ? 2 : 0;
     const crossings = node && (node.crossings || "none") !== "none" ? "zebra" : "none";
     let removed = 0;
     for (const leg of plan.legs) {
       leg.split = addNode(leg.p);
+      if (z) leg.split.z = z;
       leg.split.crossings = crossings;
       if (leg.road) {
         // Cut the street. A split keeps the id at the start of the road.
@@ -817,7 +838,7 @@
       if (leg.inLanes.length) ring.push({ a: turn(leg.a + half), leg, entry: true });
     }
     ring.sort((x, y) => x.a - y.a);
-    for (const q of ring) { q.node = addNode(at(q.a)); q.node.control = "roundabout"; }
+    for (const q of ring) { q.node = addNode(at(q.a)); q.node.control = "roundabout"; if (z) q.node.z = z; }
     const speed = Math.floor(Math.sqrt(2.0 * R) * 36) / 10; // 2 m/s² to the side (params.junction.turn_lateral_accel)
     ring.forEach((q, i) => {
       const next = ring[(i + 1) % ring.length];
@@ -1264,13 +1285,57 @@
       draw();
     }
   }
+  // Returns the new road (its first part), or null when it cannot be there;
+  // then the caller takes the change back.
   function makeRoad(a, n, shape) {
     const r = addRoad(a, n, shape.length > 0);
     if (!r) return null;
     if (shape.length) r.shape = shape.map((q) => [round(q[0]), round(q[1])]);
-    const made = joinCrossings(r);
+    const parts = liftRoad(r, a, n);
+    if (!parts) return null;
+    let made = 0;
+    for (const q of parts) {
+      const k = joinCrossings(q);
+      if (typeof k === "number") { made += k; continue; }
+      toast(opt.level === "ground" || k.dz < 1
+        ? `The street is ${k.dz.toFixed(1)} m above or below road ${k.id} where they cross. A junction needs the same height.`
+        : `The street is only ${k.dz.toFixed(1)} m above or below road ${k.id} where they cross. It needs ${CLEARANCE} m: start or end it farther away.`, 6000);
+      return null;
+    }
     if (made) toast(`Made ${made} junction${made > 1 ? "s" : ""} where the street crosses other streets.`);
     return r;
+  }
+  // Bridges and tunnels: a new road goes up (or down) from its start node to
+  // the height of the tool, and back to its end node. The ends of the ramps
+  // are nodes. Returns the parts of the road, or null (too short).
+  const RAMP_GRADE = 0.06;
+  const deckHeight = () => (opt.level === "bridge" ? 1 : opt.level === "tunnel" ? -1 : 0) * Math.abs(opt.height);
+  const ramp = (z) => { const d = Math.abs(deckHeight() - (z || 0)) / RAMP_GRADE; return d && Math.max(d, END_CLEAR); };
+  // Shortest street with ramps from height z0 and to height z1 (m).
+  function liftLength(z0, z1) { const up = ramp(z0), down = ramp(z1); return up + down + (up && down ? END_CLEAR : 0); }
+  function liftRoad(r, a, n) {
+    const deck = deckHeight();
+    if (!deck) return [r];
+    // A new end in the air: the next street goes on from there.
+    if (opt.stayUp && S.roads.every((q) => q === r || (q.from !== n.id && q.to !== n.id))) n.z = deck;
+    const L = geo(r).L;
+    const up = ramp(a.z), down = ramp(n.z);
+    const need = liftLength(a.z, n.z);
+    if (L < need) {
+      toast(`Too short: this ${opt.level} needs ${Math.ceil(need)} m (ramps of ${Math.round(Math.max(up, down))} m at 6 %). The street is ${Math.round(L)} m long.`, 6000);
+      return null;
+    }
+    const pts = geo(r).pts;
+    const top = up && L - up > 1 ? pointAt(pts, up).p : null, end = down && L - down > 1 ? pointAt(pts, L - down).p : null;
+    const parts = [r];
+    for (const p of [top, end]) {
+      if (!p) continue;
+      const q = parts[parts.length - 1], i = S.roads.indexOf(q);
+      const k = splitRoad(i, p);
+      k.z = deck;
+      if (S.roads[i + 1] && S.roads[i + 1].from === k.id) parts.push(S.roads[i + 1]);
+    }
+    return parts;
   }
   // Ramer-Douglas-Peucker simplification (tolerance in m).
   function simplify(pts, tol) {
@@ -1410,7 +1475,9 @@
       const shape = d.shape.slice();
       const end = P(shape.pop());
       if (a && polyLen([V(a.x, a.y), ...shape.map(P), end]) >= END_CLEAR) {
-        edit(() => { const n = addNode(end); const r = makeRoad(a, n, shape); if (r) sel = { type: "road", i: S.roads.indexOf(r) }; });
+        const before = snapshot();
+        const r = makeRoad(a, addNode(end), shape);
+        if (r) { sel = { type: "road", i: S.roads.indexOf(r) }; commit(before); } else S = JSON.parse(before);
       } else toast("Too short: a road must be at least 12 m long.");
     }
     if (d.tool === "line" && d.route.length) {
@@ -1448,8 +1515,8 @@
     if (built && $("optBuilt").checked) drawBuilt();
     const a = toWorld(0, H), b = toWorld(W, 0);
     const view = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
-    S.roads.forEach((r, i) => {
-      const g = geo(r);
+    byHeight().forEach((i) => {
+      const r = S.roads[i], g = geo(r);
       if (g && boxesMeet(g.box, view)) drawRoad(r, g, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i));
     });
     S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i, bad.has("lines:" + i)));
@@ -1502,9 +1569,26 @@
     }
     ctx.restore();
   }
+  // Indices of the roads, the low ones first.
+  function byHeight() {
+    const order = S.roads.map((_, i) => i);
+    if (!S.nodes.some((n) => n.z)) return order;
+    const z = S.roads.map((r) => { const a = nodeById(r.from), b = nodeById(r.to); return ((a && a.z) || 0) + ((b && b.z) || 0); });
+    return order.sort((i, j) => z[i] - z[j]);
+  }
   function drawRoad(r, g, selected, bad) {
     const pts = g.pts, ext = g.ext;
     const sw = r.sidewalk || 0;
+    const z = (nodeById(r.from).z || 0) + (nodeById(r.to).z || 0);
+    if (z > 0) {
+      // A bridge or its ramp: light edges, over the roads below.
+      path(offsetPts(pts, (ext.left - ext.right) / 2));
+      ctx.lineCap = "butt";
+      const w = (ext.right + ext.left + 2 * sw) * cam.scale;
+      ctx.lineWidth = w + 5; ctx.strokeStyle = "#c9ced6"; ctx.stroke();
+      ctx.lineWidth = w + 2; ctx.strokeStyle = "#1e2024"; ctx.stroke();
+    }
+    ctx.globalAlpha = z < 0 ? 0.45 : 1; // a tunnel
     ctx.lineCap = "butt"; ctx.lineJoin = "round";
     if (cam.scale < 0.5) {
       // Far away: lanes are under 2 px, so draw the road as one band.
@@ -1515,6 +1599,7 @@
       ctx.strokeStyle = LANE_TYPES.road.fill;
       ctx.stroke();
     } else drawLanes(r, g, sw);
+    ctx.globalAlpha = 1;
     if (selected || bad) {
       for (const off of [ext.right + sw, -(ext.left + sw)]) {
         path(offsetPts(pts, -off));
@@ -1604,7 +1689,7 @@
       ctx.fillStyle = "#e4e6ea";
       for (let k = -1; k <= 1; k++) ctx.fillRect(s.x + k * 4 - 1, s.y + r + 3, 2, 5);
     }
-    if (cam.scale > 1.5) { ctx.fillStyle = "#9aa0a8"; ctx.font = "10px system-ui"; ctx.fillText(n.id, s.x + r + 2, s.y - r); }
+    if (cam.scale > 1.5) { ctx.fillStyle = "#9aa0a8"; ctx.font = "10px system-ui"; ctx.fillText(n.id + (n.z ? ` ${n.z > 0 ? "+" : ""}${n.z} m` : ""), s.x + r + 2, s.y - r); }
   }
   function drawStop(st, selected, bad) {
     const pose = refPose(st.at, st.lane || 0, st.pos);
@@ -1743,7 +1828,9 @@
         const line = [V(a.x, a.y), ...(draft.shape || []).map(P), end];
         path(line); ctx.stroke();
         const e = toScreen(end);
-        ctx.fillStyle = "#5aa9ff"; ctx.font = "11px system-ui"; ctx.fillText(polyLen(line).toFixed(0) + " m", e.x + 8, e.y - 8);
+        ctx.fillStyle = "#5aa9ff"; ctx.font = "11px system-ui"; const L = polyLen(line), t = roadTarget(hover);
+        const need = opt.level === "ground" ? 0 : liftLength(a.z, t.node ? t.node.z : t.point && opt.stayUp ? deckHeight() : 0);
+        ctx.fillText(L.toFixed(0) + " m" + (L < need ? ` (this ${opt.level} needs ${Math.ceil(need)} m)` : ""), e.x + 8, e.y - 8);
         for (const q of draft.shape || []) { const s = toScreen(P(q)); ctx.fillRect(s.x - 3, s.y - 3, 6, 6); }
       }
     } else if (draft.tool === "flow" || draft.tool === "ped") {
@@ -2035,6 +2122,13 @@
       case "road":
         out.push(row("Road type", selectEl(opt.template, Object.entries(TEMPLATES).map(([k, v]) => [k, v.label]), (v) => o("template", v))));
         out.push(row("Speed km/h", h("input", { type: "number", value: opt.speedOverride, placeholder: "preset", onchange: (e) => o("speedOverride", e.target.value) })));
+        out.push(row("Level", selectEl(opt.level, [["ground", "On the ground"], ["bridge", "Bridge"], ["tunnel", "Tunnel"]], (v) => { o("level", v); renderSide(); draw(); })));
+        if (opt.level !== "ground") {
+          out.push(row(opt.level === "bridge" ? "Height m" : "Depth m", h("input", { type: "number", min: 5, max: 30, step: 1, value: opt.height,
+            onchange: (e) => { opt.height = Math.min(30, Math.max(5, Math.abs(+e.target.value) || 5)); renderSide(); draw(); } })));
+          out.push(h("label", {}, h("input", { type: "checkbox", checked: opt.stayUp, onchange: (e) => { opt.stayUp = e.target.checked; draw(); } }), "A new end stays at this height"));
+          out.push(h("div", { class: "muted" }, `The street gets a ramp of ${Math.round(Math.abs(opt.height) / RAMP_GRADE)} m at each end that is on the ground. It gets no junction with the streets ${opt.level === "bridge" ? "below" : "above"} it.`));
+        }
         out.push(row("Drawing", selectEl(opt.drawMode, [["grid", "Grid snap"], ["free", "Free form"]], (v) => { setDrawMode(v); })));
         if (opt.drawMode === "grid") {
           out.push(row("Road snap every", h("input", { type: "number", min: 1, step: 1, value: opt.snapCells,
@@ -2128,6 +2222,7 @@
         }
         out.push(row("Crossings", selectEl(o.crossings || "none", [["none", "None"], ["zebra", "Zebra"], ["signal", "Signalised"], ["uncontrolled", "Unmarked"]], (v) => edit(() => (o.crossings = v)))));
         out.push(row("x, y", num(o.x, (v) => (o.x = v || 0)), num(o.y, (v) => (o.y = v || 0))));
+        out.push(row("Height m", num(o.z || 0, (v) => { if (v) o.z = v; else delete o.z; }), h("span", { class: "muted" }, "over the ground; a tunnel is below 0")));
         out.push(del);
         return out;
       }

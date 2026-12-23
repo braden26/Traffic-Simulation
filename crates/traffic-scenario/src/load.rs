@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 
 use traffic_sim::geom::{Polyline, Vec2};
-use traffic_sim::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NodeControl};
+use traffic_sim::network::{
+    CrossingControl, LaneSpec, LinkId, LinkSpec, NodeControl, Structure, LEVEL_SEPARATION,
+};
 use traffic_sim::rail::{RailLine as CoreRailLine, Signalling as CoreSignalling, Station};
 use traffic_sim::routing;
 use traffic_sim::signals::{auto_plan, ControlMode};
@@ -17,9 +19,15 @@ use traffic_sim::view::ViewBridge;
 use traffic_sim::{NetworkBuilder, Params, Simulation};
 use traffic_view_api::find_overlaps;
 
-use crate::crossings::without_junction;
+use crate::crossings::{without_junction, CLEARANCE};
 use crate::format::*;
 
+/// Largest height of a road above or below the ground (m).
+const MAX_HEIGHT: f64 = 100.0;
+/// Grade limits: over the first one trucks lose much speed (the usual design
+/// limit of city streets and ramps); no road is steeper than the second one.
+const STEEP_GRADE: f64 = 0.08;
+const MAX_GRADE: f64 = 0.25;
 /// Distance within which a pedestrian end point snaps to a sidewalk end (m).
 pub const PED_SNAP: f64 = 40.0;
 /// Distance between the centre lines of the two rail tracks (m).
@@ -311,6 +319,12 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         }
         if !(coord(n.x) && coord(n.y)) {
             pr.error(&path, COORD_MSG);
+        }
+        if !(finite(n.z) && n.z.abs() <= MAX_HEIGHT) {
+            pr.error(
+                format!("{path}.z"),
+                format!("must be -{MAX_HEIGHT} to {MAX_HEIGHT} m"),
+            );
         }
         if n.crossings == Crossings::Signal && n.control != Control::Signal {
             pr.error(
@@ -861,7 +875,41 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         pts.push(node_at(&r.to));
         distinct(&pts)
     });
-    for c in without_junction(&s.roads, road_pts.collect()) {
+    let road_pts: Vec<Vec<Vec2>> = road_pts.collect();
+    let z_of = |id: &str| s.nodes[node_idx[id]].z;
+    let road_z: Vec<[f64; 2]> = s
+        .roads
+        .iter()
+        .map(|r| [z_of(&r.from), z_of(&r.to)])
+        .collect();
+    for (i, (pts, z)) in road_pts.iter().zip(&road_z).enumerate() {
+        let length: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let grade = (z[1] - z[0]).abs() / length;
+        let path = format!("roads[{i}]");
+        let text = format!(
+            "the grade is {:.0} % ({:.1} m of height in {length:.0} m)",
+            grade * 100.0,
+            (z[1] - z[0]).abs()
+        );
+        if grade > MAX_GRADE {
+            pr.error(
+                path,
+                format!("{text}: the limit is {:.0} %", MAX_GRADE * 100.0),
+            );
+        } else if grade > STEEP_GRADE + 1e-3 {
+            pr.warn(
+                path,
+                format!(
+                    "{text}: trucks go slowly on more than {:.0} %",
+                    STEEP_GRADE * 100.0
+                ),
+            );
+        }
+    }
+    if pr.has_errors() {
+        return Err(pr.0);
+    }
+    for c in without_junction(&s.roads, road_pts, &road_z) {
         let more = match c.count - 1 {
             0 => String::new(),
             1 => " (and 1 more road)".into(),
@@ -872,6 +920,16 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         } else {
             format!("road \"{}\"", s.roads[c.other].id)
         };
+        if c.dz >= 0.5 {
+            pr.warn(
+                format!("roads[{}]", c.road),
+                format!(
+                    "is only {:.1} m above or below {what} at ({:.0}, {:.0}){more}: a bridge or tunnel needs {CLEARANCE} m",
+                    c.dz, c.at.x, c.at.y
+                ),
+            );
+            continue;
+        }
         pr.warn(
             format!("roads[{}]", c.road),
             format!(
@@ -891,7 +949,10 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             Control::Uncontrolled => NodeControl::Uncontrolled,
             Control::Roundabout => NodeControl::Roundabout,
         };
-        b.add_node(Vec2::new(n.x, n.y), control);
+        let id = b.add_node(Vec2::new(n.x, n.y), control);
+        if n.z != 0.0 {
+            b.set_node_z(id, n.z);
+        }
     }
     let mut links: HashMap<RoadRef, LinkId> = HashMap::new();
     let mut link_names: Vec<String> = Vec::new();
@@ -903,6 +964,17 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         f.priority = r.priority;
         f.sign = sign(r.sign_forward);
         f.sidewalk = r.sidewalk;
+        // A road that starts or ends near the ground is a ramp (an embankment
+        // or an open cutting).
+        let z = [s.nodes[a].z, s.nodes[c].z];
+        f.structure = if z[0].min(z[1]) >= LEVEL_SEPARATION {
+            Structure::Bridge
+        } else if z[0].max(z[1]) <= -LEVEL_SEPARATION {
+            Structure::Tunnel
+        } else {
+            Structure::AtGrade
+        };
+        let structure = f.structure;
         links.insert(
             RoadRef {
                 road: r.id.clone(),
@@ -917,6 +989,7 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
             k.priority = r.priority;
             k.sign = sign(r.sign_backward);
             k.sidewalk = r.sidewalk;
+            k.structure = structure;
             links.insert(
                 RoadRef {
                     road: r.id.clone(),

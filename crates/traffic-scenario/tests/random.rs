@@ -112,6 +112,8 @@ fn scenario(g: &mut Rng) -> Scenario {
             id: format!("n{i}"),
             x: grid * cx as f64,
             y: grid * cy as f64,
+            // At most 15 % between neighbours of a careful scenario.
+            z: g.pick(&[0.0, 0.0, 0.0, 6.0, -6.0]),
             control: g.pick(&[
                 Control::Priority,
                 Control::Signal,

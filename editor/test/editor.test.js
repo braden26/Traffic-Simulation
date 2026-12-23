@@ -723,6 +723,62 @@ check("roundabout tool: without room it makes no change and says why", () => {
   assert.strictEqual(JSON.stringify(E.scenario), before);
 });
 
+check("road tool: a bridge or a tunnel crosses streets without a junction, with ramps at 6 %", () => {
+  for (const level of ["bridge", "tunnel"]) {
+    const E = start();
+    E.scenario = twoRoads();
+    const before = JSON.stringify(E.scenario);
+    E.setTool("road");
+    E.setDrawMode("grid");
+    E.lookAt(100, 50, 1.5);
+    E.set("level", level);
+    E.click(100, -150); E.click(100, 250);
+    const S = E.scenario, z = level === "bridge" ? 5 : -5;
+    assert.strictEqual(S.nodes.length, 4 + 4, level);
+    assert.strictEqual(S.roads.length, 2 + 3, level);
+    eq(S.nodes.slice(4).map((q) => q.z || 0).sort((a, b) => Math.abs(a) - Math.abs(b)), [0, 0, z, z]);
+    if (core) eq(core.check(S).problems, [], level);
+    // A street on the ground that crosses the deck gets no junction; one that crosses a low part is refused.
+    E.set("level", "ground");
+    E.click(40, 50); E.click(160, 50);
+    assert.strictEqual(E.scenario.roads.length, 6);
+    const now = JSON.stringify(E.scenario);
+    toasts.length = 0;
+    E.click(40, -110); E.click(160, -110);
+    assert.ok(toasts.some((t) => t.includes("needs the same height")), toasts.join(" | "));
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), now);
+    // A split in the ramp takes the height there.
+    E.internals.edit(() => { const n = E.internals.splitRoad(2, { x: 100, y: -110 }); assert.ok(Math.abs(n.z - (z * 40) / 83.33) < 0.02, String(n.z)); });
+    while (JSON.stringify(E.scenario) !== before) { const now = JSON.stringify(E.scenario); E.undo(); assert.notStrictEqual(JSON.stringify(E.scenario), now); }
+  }
+});
+
+check("road tool: a bridge that is too short or too low is refused; an end in the air goes on", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  const before = JSON.stringify(E.scenario);
+  E.setTool("road");
+  E.setDrawMode("grid");
+  E.lookAt(100, 50, 1.5);
+  E.set("level", "bridge");
+  for (const [y0, y1, msg] of [[-60, 60, "Too short"], [-50, 300, "It needs 4.5 m"]]) {
+    toasts.length = 0;
+    E.click(100, y0); E.click(100, y1);
+    assert.ok(toasts.some((t) => t.includes(msg)), toasts.join(" | "));
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), before);
+  }
+  E.set("stayUp", true);
+  E.click(100, -100); E.click(100, 50); // up, and it stays up
+  E.click(100, 50); E.click(100, 90); // on the deck: no ramps
+  E.set("stayUp", false);
+  E.click(100, 90); E.click(100, 200); // down
+  assert.strictEqual(E.scenario.roads.length, 2 + 2 + 1 + 2);
+  if (core) eq(core.check(E.scenario).problems, []);
+  E.set("level", "ground");
+});
+
 check("keys do not change the scenario while a node is dragged", () => {
   const E = start();
   E.scenario = twoRoads();
