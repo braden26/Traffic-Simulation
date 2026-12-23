@@ -156,6 +156,7 @@ impl Simulation {
         lanes.iter().any(|&q| self.net.lanes[q].allows(car))
             && !self.stops.iter().any(|s| lanes.contains(&s.lane))
             && !self.vehicles.iter().any(|v| v.alive && v.disabled && lanes.contains(&v.lane))
+            && !self.siren_route(link)
     }
 
     /// Choose the links that run in the meso model (`on[link]`; links that
@@ -283,7 +284,7 @@ impl Simulation {
     /// Vehicle `v` (on route index `k`) would leave the micro model on its
     /// link `route[k]` if that is a meso link.
     fn meso_absorbable(&self, v: &Vehicle, k: usize) -> bool {
-        if v.disabled || v.delivering() || v.transit.is_some() {
+        if v.disabled || v.delivering() || v.transit.is_some() || v.emergency {
             return false;
         }
         k + 1 >= v.route.len() || self.meso.links[v.route[k + 1]].on
@@ -694,6 +695,9 @@ impl Simulation {
         veh.lat = if veh.class.is_micro() { self.kerb_lat(lane, veh.driver.width) } else { 0.0 };
         veh.lc_from = None;
         veh.lc_aborted = false;
+        veh.in_gap = false;
+        veh.oncoming = None;
+        veh.aside = None;
         veh.lc_side = 0.0;
         veh.plan_next = None;
         veh.committed = None;

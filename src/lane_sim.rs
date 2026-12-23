@@ -89,7 +89,7 @@ impl Simulation {
         let mut courtesy = Vec::new();
         for id in 0..self.vehicles.len() {
             let v = &self.vehicles[id];
-            if !v.alive || v.disabled || v.delivering() || !v.class.can_change_lane() || v.lc_from.is_some() {
+            if !v.alive || v.disabled || v.delivering() || !v.class.can_change_lane() || v.lc_from.is_some() || v.aside.is_some() {
                 continue;
             }
             if v.transit.as_ref().is_some_and(|t| t.dwell.is_some()) {
@@ -355,10 +355,14 @@ impl Simulation {
             if !self.vehicles[id].alive {
                 continue;
             }
+            if self.vehicles[id].emergency {
+                self.siren_lateral(id, dt);
+                continue;
+            }
             let v = &self.vehicles[id];
             let lane = v.lane;
             let micro = v.class.is_micro();
-            let target = if micro { self.micro_lat_target(id) } else { 0.0 };
+            let target = if micro { self.micro_lat_target(id) } else { v.aside.map_or(0.0, |a| a.lat) };
             let rate = if let Some(from) = v.lc_from {
                 self.net.lane_spacing(from, lane) / v.driver.lc_duration.max(0.5)
             } else if micro {
@@ -377,7 +381,9 @@ impl Simulation {
             let step = rate * dt;
             let new_lat = if dl.abs() <= step { target } else { v.lat + step * dl.signum() };
             // Micro-vehicles never move sideways into another road user.
-            if micro && v.lc_from.is_none() && !self.lat_free(id, new_lat) {
+            // Nor does a driver who makes room for an emergency vehicle.
+            let makes_room = !micro && new_lat != v.lat && !self.sirens.is_empty();
+            if (micro || makes_room) && v.lc_from.is_none() && !self.lat_free(id, new_lat) {
                 continue;
             }
             // A lane change ends only when the body is inside the new lane: a

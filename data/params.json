@@ -384,7 +384,8 @@
     "startup_lost_time": 2.0,
     "saturation_flow": 1900.0,
     "turn_on_red": true,
-    "red_amber": 0.0
+    "red_amber": 0.0,
+    "emergency_preemption": true
   },
   "pedestrian": {
     "speed": {

@@ -616,6 +616,8 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     assert!(demand_scale >= 0.0, "demand_scale must not be negative");
     // New York City: no turn on red (NYC Traffic Rules 4-03(a)(2)).
     params.signal.turn_on_red = false;
+    // Fixed-time signals that do not react to emergency vehicles [D].
+    params.signal.emergency_preemption = false;
     // Trucks in Midtown are single-unit box trucks and large vans (53 ft
     // trailers keep to through truck routes) [D]: 6.5-10 m, mean 8 m.
     params.truck.length = crate::params::Normal::new(8.0, 1.0, 6.5, 10.0);

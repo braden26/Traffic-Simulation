@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 mod blockers;
+mod emergency;
 mod kerb;
 pub(crate) mod lane_plan;
 mod meso;
@@ -44,6 +45,7 @@ mod swept;
 mod trip;
 mod weather;
 mod zones;
+pub(crate) use emergency::Aside;
 
 pub(crate) use blockers::{EITHER_SIDE, NO_WAY};
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
@@ -155,6 +157,7 @@ struct PendingTrip {
     dest: LinkId,
 }
 
+#[derive(Clone)]
 pub struct Simulation {
     pub params: Params,
     pub net: Network,
@@ -221,6 +224,9 @@ pub struct Simulation {
     pub(crate) ped_detail: Option<(Vec2, Vec2)>,
     /// Share of cars that stop in the kerb lane for passengers.
     passenger_share: f64,
+    /// Emergency vehicles in this step (see `sim::emergency`).
+    pub(crate) sirens: Vec<emergency::Siren>,
+    any_emergency: bool,
     /// Charge to drive into the area (see `set_road_charge`).
     road_charge: Option<crate::demand::RoadCharge>,
     /// Addresses of passengers: links with the sum of the weights up to each.
@@ -301,6 +307,8 @@ impl Simulation {
             ped_detail: None,
             passenger_share: 0.0,
             road_charge: None,
+            sirens: Vec::new(),
+            any_emergency: false,
             addresses: Vec::new(),
             blockers: Vec::new(),
             entry_blocked: Vec::new(),
@@ -471,6 +479,7 @@ impl Simulation {
         self.drift_desired_speeds(dt);
         self.rebuild_occupancy();
         self.update_plans();
+        self.update_sirens();
         self.build_crossing_occ();
         self.update_signals(dt);
         self.update_peds(dt);
@@ -764,6 +773,11 @@ impl Simulation {
             let spacing = self.net.lane_spacing(from, v.lane);
             let e = Occ { pos: self.net.map_pos(v.lane, v.s, from), lat: v.lat + v.lc_side * spacing, main: false, ..base };
             self.occ[from].push(e);
+        } else if let Some(q) = v.oncoming {
+            // Its lane runs the other way: the front is the far end.
+            let rear = self.net.map_pos(v.lane, v.s, q);
+            let e = Occ { pos: rear + v.driver.length, main: false, v: 0.0, a: 0.0, ..self.occ_beside(base, v.lane, q) };
+            self.occ[q].push(e);
         } else if v.class.is_micro() {
             // A rider whose body sticks out of its lane (two riders side by
             // side in a narrow cycle lane) is also in the neighbour lane on
@@ -874,6 +888,9 @@ impl Simulation {
 
     /// Lateral overlap test between a vehicle and an occupancy entry.
     pub(crate) fn lat_overlap(&self, me: &Vehicle, my_lat: f64, o: &Occ) -> bool {
+        if let Some(touch) = self.siren_overlap(me, my_lat, o) {
+            return touch;
+        }
         // Two motor vehicles in one lane always interact: a car that has begun a
         // lane change is committed to the target lane (MOBIL assumes the new
         // follower reacts at once), and its shadow stays in the old lane until
@@ -1626,6 +1643,9 @@ impl Simulation {
                 }
             }
         }
+        if !self.sirens.is_empty() {
+            a = self.siren_accel(id, a);
+        }
         a
     }
 
@@ -1689,7 +1709,11 @@ impl Simulation {
                 v.lane = next;
                 let was_changing = v.lc_from.take().is_some();
                 v.lc_aborted = false;
-                if !v.class.is_micro() {
+                self.vehicles[id].oncoming = None;
+                let v = &mut self.vehicles[id];
+                if v.emergency || v.aside.is_some() {
+                    // It moves back to its lane on the way (`lateral_update`).
+                } else if !v.class.is_micro() {
                     v.lat = 0.0;
                 } else {
                     // The body moves into the new lane: always for a rider

@@ -102,6 +102,8 @@ pub struct PutSpot {
 pub enum NewUser {
     /// Car, truck, bicycle or e-scooter.
     Vehicle(VehicleClass),
+    /// An ambulance on a call (see `sim::emergency`).
+    Ambulance,
     Person,
 }
 
@@ -205,7 +207,8 @@ impl Simulation {
     /// cannot go there. Changes nothing.
     pub fn check_new(&self, what: NewUser, at: Vec2) -> Result<PutSpot, String> {
         match what {
-            NewUser::Vehicle(c) => self.plan_new_vehicle(c, at).map(|(_, p)| p.spot),
+            NewUser::Vehicle(c) => self.plan_new_vehicle(c, false, at).map(|(_, p)| p.spot),
+            NewUser::Ambulance => self.plan_new_vehicle(VehicleClass::Car, true, at).map(|(_, p)| p.spot),
             NewUser::Person => self.plan_new_ped(at).map(|(_, p)| p.spot),
         }
     }
@@ -215,8 +218,10 @@ impl Simulation {
     /// demand that it can reach from there. Returns its snapshot id.
     pub fn place_new(&mut self, what: NewUser, at: Vec2) -> Result<(u64, PutSpot), String> {
         match what {
-            NewUser::Vehicle(c) => {
-                let (v, plan) = self.plan_new_vehicle(c, at)?;
+            NewUser::Vehicle(_) | NewUser::Ambulance => {
+                let (class, on_call) = if let NewUser::Vehicle(c) = what { (c, false) } else { (VehicleClass::Car, true) };
+                let (v, plan) = self.plan_new_vehicle(class, on_call, at)?;
+
                 let id = v.agent_key;
                 let spot = self.commit_vehicle(v, plan)?;
                 self.next_key += 1;
@@ -239,7 +244,7 @@ impl Simulation {
         (0..self.net.lanes.len()).filter(|&i| self.net.lanes[i].link.is_some() && self.net.lanes[i].allows(m)).collect()
     }
 
-    fn plan_new_vehicle(&self, class: VehicleClass, at: Vec2) -> Result<(Vehicle, VehiclePlan), String> {
+    fn plan_new_vehicle(&self, class: VehicleClass, on_call: bool, at: Vec2) -> Result<(Vehicle, VehiclePlan), String> {
         if matches!(class, VehicleClass::Bus | VehicleClass::Tram) {
             return Err("buses and trams come from the timetable only".into());
         }
@@ -254,6 +259,9 @@ impl Simulation {
             dests = (0..self.net.links.len()).collect();
         }
         let mut v = Vehicle::at_rest(class, driver, key, self.time);
+        if on_call {
+            Simulation::into_ambulance(&mut v);
+        }
         let mut last = Err("there is no destination".into());
         for d in dest_order(dests, &[self.seed, key, 0xADD0]) {
             v.set_route(vec![d]);
@@ -429,6 +437,7 @@ impl Simulation {
         // would stand where it is put down, or plan a stop off its new route.
         v.delivery = None;
         v.enter_link_time = self.time;
+        self.any_emergency |= v.emergency;
         self.meso_place(v, lane, s, 0.0);
         Ok(spot)
     }

@@ -38,7 +38,8 @@
 //!    `tl_check(id, x, y)`: the same answer as `tl_put_down`, but nothing
 //!    changes (for a mark at the pointer).
 //!    `tl_place_new(kind, x, y)` adds a new road user near (x, y) m: kind
-//!    0 = car, 1 = truck, 2 = bicycle, 3 = e-scooter, 4 = person. It goes to
+//!    0 = car, 1 = truck, 2 = bicycle, 3 = e-scooter, 4 = person,
+//!    5 = ambulance on a call. It goes to
 //!    a destination of the demand. Output = [snapshot id, `PutSpot`], or the
 //!    reason. `tl_check_new(kind, x, y)`: where it would stand, or the
 //!    reason; nothing changes. `tl_drop_lanes(kind)`: output = the lane ids
@@ -225,6 +226,8 @@ pub struct LiveStats {
     pub speed_zones: Vec<ZoneView>,
     /// Places (m) of the junctions whose green times the player changed.
     pub changed_signals: Vec<[f64; 2]>,
+    /// Ambulances on a call now (agent ids).
+    pub ambulances: Vec<u64>,
     /// Incidents now (broken-down cars).
     pub incidents: Vec<IncidentView>,
     /// Fault counters (must stay 0).
@@ -497,6 +500,7 @@ impl LiveRun {
                 .collect(),
             deliveries_now: sim.deliveries_now().len(),
             deliveries: sim.stats.deliveries,
+            ambulances: sim.emergency_vehicles().iter().map(|v| v.0).collect(),
             changed_signals: sim
                 .changed_signals()
                 .iter()
@@ -952,6 +956,7 @@ fn new_user(kind: u32) -> Option<NewUser> {
         2 => NewUser::Vehicle(VehicleClass::Bicycle),
         3 => NewUser::Vehicle(VehicleClass::EScooter),
         4 => NewUser::Person,
+        5 => NewUser::Ambulance,
         _ => return None,
     })
 }
@@ -984,6 +989,7 @@ pub extern "C" fn tl_check_new(kind: u32, x: f64, y: f64) -> u32 {
 pub extern "C" fn tl_drop_lanes(kind: u32) -> u32 {
     match new_user(kind) {
         Some(NewUser::Vehicle(c)) => hand(|sim| Ok(sim.put_down_lanes(c))),
+        Some(NewUser::Ambulance) => hand(|sim| Ok(sim.put_down_lanes(VehicleClass::Car))),
         Some(NewUser::Person) => hand(|_| Ok(Vec::<usize>::new())),
         None => bad_argument(),
     }

@@ -339,6 +339,9 @@ impl Simulation {
 
     /// Can pedestrian `pid` step onto crossing `x` now?
     fn ped_may_commit(&self, pid: usize, x: CrossingId, wait: f64) -> (bool, bool) {
+        if self.siren_at_crossing(x) {
+            return (false, false);
+        }
         let p = &self.peds[pid];
         let cr = &self.net.crossings[x];
         let pp = &self.params.pedestrian;
@@ -945,6 +948,7 @@ impl Simulation {
             }
             d[g].pressure += 0.5 * d[g].peds as f64;
         }
+        self.siren_demand(&mut d);
         self.group_demand = d.clone();
         self.signals.step(dt, &d);
     }

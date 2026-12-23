@@ -320,6 +320,14 @@ amount. Private cars and trucks make fewer trips when the charge is higher;
 taxis and for-hire cars do not. Values and results: `docs/research/12`
 Section 5. Checks: `tests/road_charge.rs`.
 
+Emergency vehicles (`src/sim/emergency.rs`, `add_ambulance`): the ambulance
+drives between two lanes or on the centre line where the traffic is slow, goes
+past red lights slowly, and calls its green light
+(`SignalParams::emergency_preemption`). Drivers near it move aside
+(`Vehicle::aside`) and wait before junctions. Nothing of this runs when no
+emergency vehicle is there. Values and results: `docs/research/14`. Checks:
+`tests/emergency.rs`, `examples/emergency_check.rs`.
+
 ## 6. Pedestrians
 
 Large crowds: `set_walks(false)` stops the pedestrian flows, and

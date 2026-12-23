@@ -42,6 +42,9 @@ pub struct Phase {
     pub max_green: f64,
 }
 
+/// Least green (s) before an emergency vehicle ends a phase [D].
+const PREEMPT_MIN_GREEN: f64 = 5.0;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ControlMode {
     FixedTime,
@@ -77,6 +80,9 @@ pub struct GroupDemand {
     pub pressure: f64,
     /// A transit vehicle with signal priority approaches.
     pub transit: bool,
+    /// An emergency vehicle comes, and the signals give way to it.
+    #[serde(default)]
+    pub emergency: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,6 +152,14 @@ impl Controller {
     /// Decide whether the green stage ends now and which phase follows.
     fn decide_end(&mut self, d: &[GroupDemand], dt: f64) -> Option<usize> {
         let n = self.phases.len();
+        // Preemption: hold or call the phase of an emergency vehicle.
+        let siren = |p: &usize| self.phases[*p].groups.iter().any(|&g| d[g].emergency);
+        if siren(&self.current) {
+            return None;
+        }
+        if let Some(p) = (1..n).map(|k| (self.current + k) % n).find(siren) {
+            return (self.green_time >= PREEMPT_MIN_GREEN.min(self.phases[self.current].min_green)).then_some(p);
+        }
         let ph = &self.phases[self.current];
         match self.mode {
             ControlMode::FixedTime => {

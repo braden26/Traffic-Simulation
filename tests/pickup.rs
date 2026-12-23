@@ -193,6 +193,7 @@ fn new_road_users_join_the_traffic() {
         NewUser::Vehicle(VehicleClass::Bicycle),
         NewUser::Vehicle(VehicleClass::EScooter),
         NewUser::Person,
+        NewUser::Ambulance,
     ];
     let sim = &mut city.sim;
     assert!(sim.place_new(NewUser::Vehicle(VehicleClass::Bus), Vec2::new(0.0, 0.0)).is_err());
@@ -204,7 +205,8 @@ fn new_road_users_join_the_traffic() {
         for n in 0..200usize {
             // Points spread over the lanes (or sidewalks) of this kind.
             let at = match kind {
-                NewUser::Vehicle(c) => {
+                NewUser::Vehicle(_) | NewUser::Ambulance => {
+                    let c = if let NewUser::Vehicle(c) = kind { c } else { VehicleClass::Car };
                     let l = sim.put_down_lanes(c);
                     let q = l[(n * 7919 + k) % l.len()];
                     sim.net.lane_pose(q, sim.net.lanes[q].length * 0.5, 0.0).0

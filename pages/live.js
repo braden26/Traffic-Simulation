@@ -291,8 +291,8 @@
   // what it says about it.
   let landings = [];
   const KIND_CODE = { car: 0, truck: 1, bike: 2, e_scooter: 3, pedestrian: 4 };
-  const NEW_KINDS = [["car", 4.6, 1.8], ["truck", 8, 2.5], ["bike", 1.8, 0.65], ["e_scooter", 1.2, 0.6], ["pedestrian", 0.5, 0.5]];
-  const NAMES = ["car", "truck", "bicycle", "e-scooter", "person"];
+  const NEW_KINDS = [["car", 4.6, 1.8], ["truck", 8, 2.5], ["bike", 1.8, 0.65], ["e_scooter", 1.2, 0.6], ["pedestrian", 0.5, 0.5], ["car", 6.7, 2.2]];
+  const NAMES = ["car", "truck", "bicycle", "e-scooter", "person", "ambulance"];
   const FALL = 0.28, BOUNCE = 0.45, SAY = 2.4; // s
   const calm = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
   function handHint(t) { $("incHint").textContent = t; }
@@ -319,7 +319,7 @@
     if (t && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("sigBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
     handHint(t === "pick" ? "Tap a car, bicycle or person to pick it up." : t === "add" ? addHint() : "");
   }
-  function addHint() { return `Tap a ${held.code === 4 ? "sidewalk" : "street"} to add ${held.code === 3 ? "an" : "a"} ${NAMES[held.code]}. Each tap adds one (Esc stops).`; }
+  function addHint() { return `Tap a ${held.code === 4 ? "sidewalk" : "street"} to add ${held.code === 3 || held.code === 5 ? "an" : "a"} ${NAMES[held.code]}. Each tap adds one (Esc stops).${held.code === 5 ? " Drivers near it move aside." : ""}`; }
   $("pickBtn").onclick = () => setTool(tool === "pick" ? null : "pick");
   $("addBtn").onclick = () => setTool(tool === "add" ? null : "add");
   $("addKind").onchange = () => setTool("add");
@@ -345,7 +345,7 @@
   }
   function land(h, m, from) {
     const words = h.code === 4 ? (h.id ? ["Whoa!", "Hey!", "Phew!", "Again?!", "Oof!"] : ["Hello!", "Hi!", "Nice day!"])
-      : h.code >= 2 ? ["Ding ding!", "Whoa!", "Phew!"] : h.id ? ["Beep beep!", "Honk!", "Hey!"] : ["Vroom!", "Beep!"];
+      : h.code === 5 ? ["Nee-naw!", "Wee-oo!"] : h.code >= 2 ? ["Ding ding!", "Whoa!", "Phew!"] : h.id ? ["Beep beep!", "Honk!", "Hey!"] : ["Vroom!", "Beep!"];
     landings.push(Object.assign({}, h, {
       id: m.id, length: m.spot.length, width: m.spot.width, spot: m.spot, dropT: m.t, shownAt: TV.time,
       from, since: performance.now(), say: words[Math.floor(Math.random() * words.length)], down: true,
@@ -524,7 +524,40 @@
     g.scale(px, -px);
     const a = { id: h.id || 0, kind: h.kind, x: 0, y: 0, heading, length: h.length, width: h.width, speed: 0, accel: 0, flags: 0 };
     window.TrafficDetailed.drawAgent(g, a, { t: 0, now: 0, decor: true }, null);
+    if (h.code === 5) { g.rotate(heading); paintAmbulance(g, h.length, h.width); }
     g.restore();
+  }
+  // An ambulance from above, over the plain vehicle: white, a red stripe on
+  // each side, a cross, and red and white lights that flash in turn. In
+  // metres, front to +x.
+  function paintAmbulance(g, L, W) {
+    const on = calm.matches || performance.now() % 700 < 350;
+    g.fillStyle = "#f6f7f8"; g.beginPath(); g.roundRect(-L / 2, -W / 2, L, W, 0.35); g.fill();
+    g.fillStyle = "#d0021b";
+    g.fillRect(-L / 2 + 0.2, -W / 2 + 0.12, L - 0.6, 0.22); g.fillRect(-L / 2 + 0.2, W / 2 - 0.34, L - 0.6, 0.22);
+    g.fillRect(-1.7, -0.2, 1.4, 0.4); g.fillRect(-1.2, -0.7, 0.4, 1.4);
+    g.fillStyle = "#27323f"; g.beginPath(); g.roundRect(L / 2 - 1.7, -W / 2 + 0.2, 0.75, W - 0.4, 0.15); g.fill();
+    for (const [y, lit] of [[-0.55, on], [0.55, !on || calm.matches]]) {
+      g.fillStyle = lit ? "#ff2a2a" : "#7a1018"; g.beginPath(); g.roundRect(L / 2 - 2.35, y - 0.4, 0.4, 0.8, 0.1); g.fill();
+    }
+  }
+  function drawAmbulances(g, r, cam) {
+    const ids = new Set((lastStats && lastStats.ambulances) || []);
+    if (!ids.size) return;
+    for (const a of agentsNow()) {
+      if (!ids.has(a.id)) continue;
+      const x = (a.x - cam.x) * cam.scale + r.width / 2, y = (cam.y - a.y) * cam.scale + r.height / 2;
+      if (x < -40 || y < -40 || x > r.width + 40 || y > r.height + 40) continue;
+      g.save();
+      g.translate(x, y);
+      // A glow that marks it on the whole map too.
+      const u = calm.matches ? 0.5 : (performance.now() % 1000) / 1000, R = Math.max(9, 5 * cam.scale) * (0.7 + 0.8 * u);
+      g.strokeStyle = `rgba(255,42,42,${0.9 * (1 - u)})`; g.lineWidth = 2.5; g.beginPath(); g.arc(0, 0, R, 0, 7); g.stroke();
+      const px = Math.max(cam.scale, 1.6);
+      g.rotate(-a.heading); g.scale(px, -px);
+      paintAmbulance(g, a.length || 6.7, a.width || 2.2);
+      g.restore();
+    }
   }
   function drawLandings(g, r, cam, ts) {
     const f = shownFrame(), now = landings.length ? agentsNow() : [];
@@ -651,7 +684,7 @@
   // ------------------------------------------------------------ follow camera
   // Tap a road user: the viewer follows it. The page asks the core for its
   // trip once a second, shows a card and draws the path it has left to go.
-  const TRIP_NAMES = { car: "🚗 Car", truck: "🚚 Truck", bus: "🚌 Bus", tram: "🚋 Tram", bicycle: "🚲 Bicycle", e_scooter: "🛴 E-scooter", pedestrian: "🚶 Person" };
+  const TRIP_NAMES = { car: "🚗 Car", ambulance: "🚑 Ambulance", truck: "🚚 Truck", bus: "🚌 Bus", tram: "🚋 Tram", bicycle: "🚲 Bicycle", e_scooter: "🛴 E-scooter", pedestrian: "🚶 Person" };
   function speedText(v) { return C.units === "mph" ? `${fmt(v / MPH)} mph` : `${fmt(v * 3.6)} km/h`; }
   function distText(m) {
     if (C.units === "mph") return m >= 0.1 * 1609.344 ? `${fmt(m / 1609.344, 1)} mi` : `${fmt(m / 0.3048)} ft`;
@@ -1128,6 +1161,7 @@
     };
     for (const [x, y] of (lastStats && lastStats.changed_signals) || []) ring(x, y, "rgba(255,176,0,0.8)", 2);
     if (signal) ring(signal.x, signal.y, "#ffb000", 4);
+    drawAmbulances(g, r, cam);
     if (!list.length) return;
     for (const i of list) {
       const sx = (i.x - cam.x) * cam.scale + r.width / 2, sy = (cam.y - i.y) * cam.scale + r.height / 2;

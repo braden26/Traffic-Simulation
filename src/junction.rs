@@ -542,6 +542,9 @@ impl Simulation {
     fn signal_still_ok(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
         let Some(g) = self.net.lanes[c].signal_group else { return true };
         let v = &self.vehicles[id];
+        if v.emergency {
+            return true;
+        }
         let comfortable_stop = d > 0.0 && v.v * v.v / (2.0 * d) <= v.driver.idm_b;
         match self.signals.aspect(g) {
             Aspect::Green => true,
@@ -578,6 +581,12 @@ impl Simulation {
 
     /// Full permission test for vehicle `id` to enter connector `c`, `d` m ahead.
     pub(crate) fn may_commit(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
+        if self.vehicles[id].emergency {
+            return self.siren_may_commit(id, c);
+        }
+        if self.waits_for_siren(id, c) {
+            return false;
+        }
         let jp = self.params.junction.clone();
         let conn = self.net.lanes[c].clone();
         let node = conn.node.unwrap();
@@ -812,12 +821,12 @@ impl Simulation {
         true
     }
 
-    fn conflicts_with(&self, a: LaneId, b: LaneId) -> bool {
+    pub(crate) fn conflicts_with(&self, a: LaneId, b: LaneId) -> bool {
         self.net.lanes[a].conflicts.iter().any(|k| k.other == PathRef::Lane(b))
     }
 
     /// Vehicle permission with respect to pedestrians on one crossing.
-    fn crossing_clear_for_vehicle(&self, id: VehicleId, x: usize, b: f64, e: f64, mine: &Window, veh_yields: bool) -> bool {
+    pub(crate) fn crossing_clear_for_vehicle(&self, id: VehicleId, x: usize, b: f64, e: f64, mine: &Window, veh_yields: bool) -> bool {
         let h = self.params.junction.conflict_headway;
         let cr = &self.net.crossings[x];
         let walk_green = cr.signal_group.is_some_and(|g| self.signals.aspect(g) == Aspect::Green);
