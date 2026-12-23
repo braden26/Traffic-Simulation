@@ -1239,10 +1239,11 @@
   // core sends the queues once a second.
   let signal = null, signalAt = -1e9;
   function closeSignal() { signal = null; $("sigCard").classList.add("hidden"); }
+  const HEADINGS = ["East", "Northeast", "North", "Northwest", "West", "Southwest", "South", "Southeast"];
   function phaseName(headings) {
-    const on = [["North", 0, 1], ["South", 0, -1], ["East", 1, 0], ["West", -1, 0]]
-      .filter(([, x, y]) => headings.some((h) => h[0] * x + h[1] * y > 0.71)).map((q) => q[0]);
-    if (!on.length) return "People on foot only";
+    if (!headings.length) return "People on foot only";
+    const of = new Set(headings.map((h) => (Math.round(Math.atan2(h[1], h[0]) / (Math.PI / 4)) + 8) % 8));
+    const on = [2, 6, 0, 4, 1, 3, 5, 7].filter((k) => of.has(k)).map((k) => HEADINGS[k]);
     return on.map((n, i) => (i ? n.toLowerCase() : n) + (i < on.length - 1 ? "-" : "bound")).join(" and ");
   }
   function onSignal(m) {
