@@ -168,6 +168,9 @@ impl Simulation {
                         true
                     }
                 };
+                if !v.class.is_micro() && self.place_is_kept(id, n) {
+                    continue;
+                }
                 if blocked || claims.iter().any(claim_clash) || self.swept_at(id, n, pos_n) {
                     if mandatory && urgent {
                         courtesy.push((n, id));
