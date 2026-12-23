@@ -1376,9 +1376,10 @@ impl Simulation {
                         // comfortable stopping distance, so the vehicle can still
                         // stop smoothly if the request fails.
                         if v.committed != Some(c) && base + l.length <= self.request_distance(id) {
-                            // At the stop line, set back for swept paths
-                            // (`Lane::stop_back`) unless already past it.
-                            let line = if first && pos0 > l.length - l.stop_back { l.length } else { l.length - l.stop_back };
+                            // At the stop line (set back: `Lane::stop_back`).
+                            // Already past it: soon, but in the lane.
+                            let line = l.length - l.stop_back;
+                            let line = if first && pos0 > line { l.length.min(pos0 + 0.5 + speed * speed / (2.0 * p.b)) } else { line };
                             emit_stop(base + line, 0.5, &mut acc);
                             // Somebody can stand just after the line.
                             let rear = |o: &&Occ| o.pos - o.len;
