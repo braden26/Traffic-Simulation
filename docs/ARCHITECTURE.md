@@ -328,6 +328,11 @@ roads, so `scenarios::demo_city_with` builds the city again with roundabouts at
 the junctions that have room (`DEMO_ROUNDABOUTS`); Midtown has no room for one.
 Checks: `tests/junction_type.rs`.
 
+Destination of a road user in the hand (`src/sim/pickup.rs`,
+`set_destination`): a vehicle goes to the end of the street near the tap, a
+pedestrian to the nearer end of the sidewalk. Refused when there is no route
+from the place where it was picked up, so that it can always go back.
+
 Emergency vehicles (`src/sim/emergency.rs`, `add_ambulance`): the ambulance
 drives between two lanes or on the centre line where the traffic is slow, goes
 past red lights slowly, and calls its green light

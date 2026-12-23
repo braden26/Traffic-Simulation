@@ -35,6 +35,9 @@
 //!    returns 0, or 1 when refused (output = the reason as JSON text). A
 //!    successful `tl_put_down` or `tl_put_back` writes where the road user
 //!    stands (`PutSpot` JSON: x, y, heading, length, width).
+//!    `tl_destination(id)`: output = where a held road user goes (JSON
+//!    [x, y]); `tl_set_destination(id, x, y)`: send it to another street or
+//!    sidewalk (same output, or the reason).
 //!    `tl_check(id, x, y)`: the same answer as `tl_put_down`, but nothing
 //!    changes (for a mark at the pointer).
 //!    `tl_place_new(kind, x, y)` adds a new road user near (x, y) m: kind
@@ -1082,6 +1085,27 @@ pub extern "C" fn tl_put_down(id: f64, x: f64, y: f64) -> u32 {
         return 1;
     }
     hand(|sim| sim.put_down(id as u64, Vec2::new(x, y)))
+}
+
+/// Where held road user `id` goes.
+#[no_mangle]
+pub extern "C" fn tl_destination(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return bad_argument();
+    }
+    hand(|sim| sim.held_destination(id as u64).map(|p| [p.x, p.y]))
+}
+
+/// Send held road user `id` to the street or sidewalk near (x, y).
+#[no_mangle]
+pub extern "C" fn tl_set_destination(id: f64, x: f64, y: f64) -> u32 {
+    if !((0.0..9.0e15).contains(&id) && x.is_finite() && y.is_finite()) {
+        return bad_argument();
+    }
+    hand(|sim| {
+        sim.set_destination(id as u64, Vec2::new(x, y))
+            .map(|p| [p.x, p.y])
+    })
 }
 
 /// Put held road user `id` back where it was picked up.

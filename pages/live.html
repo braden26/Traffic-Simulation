@@ -31,8 +31,8 @@
   #stage.placing canvas#view { cursor: crosshair; }
   #stage.hand canvas#view { cursor: grab; }
   #incHint { color: #ffb000; }
-  #pickBtn, #addBtn, #sigBtn { min-height: 40px; }
-  #pickBtn[aria-pressed=true], #addBtn[aria-pressed=true], #sigBtn[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
+  #pickBtn, #addBtn, #sigBtn, #junBtn, #destBtn { min-height: 40px; }
+  #pickBtn[aria-pressed=true], #addBtn[aria-pressed=true], #sigBtn[aria-pressed=true], #junBtn[aria-pressed=true], #destBtn[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
   #addBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
   #addBox select { min-height: 40px; }
   #zoneBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
@@ -136,6 +136,7 @@
         <option value="night">night</option>
       </select></span>
     <button id="pickBtn" aria-pressed="false" title="Tap a car, bicycle or person to pick it up, then tap where to put it down">✋ Pick up</button>
+    <button id="destBtn" class="hidden" aria-pressed="false" title="Then tap the street or sidewalk where the one in your hand must go">🏁 Destination</button>
     <span id="addBox">
       <button id="addBtn" aria-pressed="false" title="Then tap a street or a sidewalk: each tap adds one. Esc stops.">➕ Add</button>
       <select id="addKind" aria-label="What to add">

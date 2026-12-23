@@ -96,6 +96,10 @@
           const r = m.back ? x.tl_put_back(m.id) : x.tl_put_down(m.id, m.x, m.y);
           const out = JSON.parse(text());
           postMessage({ type: "drop", id: m.id, back: !!m.back, ok: r === 0, spot: r === 0 ? out : null, t: x.tl_time(), error: r === 0 ? "" : out });
+        } else if (m.cmd === "dest") {
+          // Where the one in the hand goes; with a place: somewhere else.
+          const r = m.x == null ? x.tl_destination(m.id) : x.tl_set_destination(m.id, m.x, m.y), out = JSON.parse(text());
+          postMessage({ type: "dest", id: m.id, set: m.x != null, at: r === 0 ? out : null, error: r === 0 ? "" : out });
         } else if (m.cmd === "place") {
           const r = x.tl_place_new(m.kind, m.x, m.y), out = JSON.parse(text());
           postMessage({ type: "place", kind: m.kind, ok: r === 0, id: r === 0 ? out[0] : 0, spot: r === 0 ? out[1] : null, t: x.tl_time(), error: r === 0 ? "" : out });
@@ -230,6 +234,8 @@
       onJunction(m);
     } else if (m.type === "pick" || m.type === "drop" || m.type === "place") {
       onHand(m);
+    } else if (m.type === "dest") {
+      onDest(m);
     } else if (m.type === "check") {
       checkBusy = false;
       if (m.seq === toolSeq && held) mark = m;
@@ -315,8 +321,29 @@
   function handHint(t) { $("incHint").textContent = t; }
   function setHeld(h) {
     held = h; toolSeq++; quietAt = null; mark = null; checkPos = "";
+    destAt = null; setAim(false);
+    $("destBtn").classList.toggle("hidden", !(h && h.id));
+    if (h && h.id) worker.postMessage({ cmd: "dest", id: h.id });
     if (h && h.code !== 4 && !dropLanes[h.code] && worker) worker.postMessage({ cmd: "dropLanes", kind: h.code });
   }
+  // Destination of the one in the hand: a flag on the map. With the
+  // "Destination" button, the next tap on the map moves it.
+  let destAt = null, aiming = false;
+  function setAim(on) { aiming = on; mark = null; checkPos = ""; $("destBtn").setAttribute("aria-pressed", String(on)); }
+  function onDest(m) {
+    pending = false;
+    if (!held || held.id !== m.id) return;
+    if (m.at) destAt = m.at;
+    if (!m.set) return;
+    setAim(!m.at);
+    const them = held.code === 4;
+    handHint(m.at ? `${them ? "They go" : "It goes"} to the flag. Now tap a ${them ? "sidewalk" : "street"} to put ${them ? "them" : "it"} down.` : `Not changed: ${m.error}.`);
+  }
+  $("destBtn").onclick = () => {
+    if (!held || !held.id || pending) return;
+    setAim(!aiming);
+    handHint(aiming ? `Tap the ${held.code === 4 ? "sidewalk where they must" : "street where it must"} go.` : "Tap where to put it down.");
+  };
   function newHeld() {
     const code = +$("addKind").value, [kind, length, width] = NEW_KINDS[code];
     return { id: null, kind, code, length, width, since: performance.now() };
@@ -342,7 +369,7 @@
   $("addKind").onchange = () => setTool("add");
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (tool) setTool(null);
+    if (aiming) { setAim(false); handHint("Tap where to put it down."); } else if (tool) setTool(null);
     else if (incMode) setIncMode(incMode);
     else { closeSignal(); closeJunction(); }
   });
@@ -380,7 +407,7 @@
       // The tool was closed (Esc) while the pick was on its way: put it back.
       if (h.seq !== toolSeq || tool !== "pick") { giveBack(h); return; }
       setHeld(h);
-      handHint(h.code === 4 ? "Picked up! Tap a sidewalk to put them down (Esc puts them back)." : "Picked up! Tap a street to put it down (Esc puts it back).");
+      handHint(h.code === 4 ? "Picked up! Tap a sidewalk to put them down (Esc puts them back), or choose a new destination." : "Picked up! Tap a street to put it down (Esc puts it back), or choose a new destination.");
     } else if (m.type === "drop" && m.back) {
       const h = inHand.get(m.id);
       if (!h) return;
@@ -432,6 +459,11 @@
     handPos = { x: e.clientX, y: e.clientY };
     if (pending) return;
     const [x, y] = worldAt(e);
+    if (aiming && held) {
+      pending = true;
+      worker.postMessage({ cmd: "dest", id: held.id, x, y });
+      return;
+    }
     if (held) {
       pending = true;
       // It falls from the hand (above the pointer) to its place.
@@ -458,7 +490,7 @@
   // Ask the core about the place at the pointer: when the pointer (or the
   // map under it) has moved, and again now and then because traffic moves.
   function askMark(ts) {
-    if (!held || !handPos || pending || checkBusy) return;
+    if (!held || aiming || !handPos || pending || checkBusy) return;
     const [x, y] = worldAt({ clientX: handPos.x, clientY: handPos.y });
     const pos = `${x.toFixed(2)},${y.toFixed(2)}`;
     if (ts - checkAt < (pos === checkPos ? 400 : 60)) return;
@@ -532,7 +564,11 @@
     if (held) drawAllowed(g, r, cam);
     if (held && !quietAt) { askMark(ts); drawMark(g, r, cam, ts); }
     drawLandings(g, r, cam, ts);
-    if (held && handPos && !quietAt) drawHeld(g, r, cam, ts);
+    if (held && destAt) drawFlag(g, (destAt[0] - cam.x) * cam.scale + r.width / 2, (cam.y - destAt[1]) * cam.scale + r.height / 2, "#5aa9ff");
+    if (held && handPos && !quietAt) {
+      if (aiming) drawFlag(g, handPos.x - r.left, handPos.y - r.top, "#ffb000");
+      else drawHeld(g, r, cam, ts);
+    }
   }
   // A vehicle or person seen from above, as the viewer draws it, around the
   // origin; `px` pixels per metre.
@@ -724,6 +760,15 @@
     card.innerHTML = rows.join("<br>");
     card.classList.remove("hidden");
   }
+  function drawFlag(g, fx, fy, colour) {
+    g.save();
+    g.lineCap = "round";
+    for (const [w, c] of [[5, "rgba(11,18,32,0.7)"], [2, "#e8eefc"]]) { g.strokeStyle = c; g.lineWidth = w; g.beginPath(); g.moveTo(fx, fy); g.lineTo(fx, fy - 26); g.stroke(); }
+    g.fillStyle = colour; g.strokeStyle = "rgba(11,18,32,0.7)"; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(fx + 1, fy - 26); g.lineTo(fx + 18, fy - 20); g.lineTo(fx + 1, fy - 14); g.closePath(); g.stroke(); g.fill();
+    g.fillStyle = "#e8eefc"; g.beginPath(); g.arc(fx, fy, 3, 0, 2 * Math.PI); g.fill();
+    g.restore();
+  }
   function drawTrip(ts) {
     const id = started ? TV.debugCam().follow : null;
     if (id == null) {
@@ -748,14 +793,9 @@
       g.stroke();
     }
     // Destination: a small flag.
-    const [fx, fy] = toS(pts[pts.length - 1]);
-    g.setLineDash([]);
-    g.strokeStyle = "#e8eefc"; g.lineWidth = 2;
-    g.beginPath(); g.moveTo(fx, fy); g.lineTo(fx, fy - 22); g.stroke();
-    g.fillStyle = "#5aa9ff";
-    g.beginPath(); g.moveTo(fx, fy - 22); g.lineTo(fx + 14, fy - 17); g.lineTo(fx, fy - 12); g.closePath(); g.fill();
-    g.fillStyle = "#e8eefc"; g.beginPath(); g.arc(fx, fy, 3, 0, 2 * Math.PI); g.fill();
     g.restore();
+    const [fx, fy] = toS(pts[pts.length - 1]);
+    drawFlag(g, fx, fy, "#5aa9ff");
   }
 
   // ------------------------------------------------------------ weather and night
