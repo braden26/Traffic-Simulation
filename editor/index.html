@@ -86,6 +86,12 @@
   #vside td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
   #vside .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
   #vside label { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  #liveBox { display: flex; gap: 8px; align-items: center; }
+  #liveBox label { display: flex; gap: 6px; align-items: center; }
+  #liveBox input { padding: 0; width: 160px; accent-color: var(--accent); }
+  #liveScaleOut { font-variant-numeric: tabular-nums; min-width: 46px; }
+  /* What belongs to one of the two play modes: a recording or a live run. */
+  #play:not(.live) :is(#liveBox, #liveSide, #goLive), #play.live :is(#dlRec, #scanBtn) { display: none; }
   #tip { position: absolute; pointer-events: none; background: rgba(20,22,26,.95); border: 1px solid var(--line);
     border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: pre; display: none; }
   #overlapList { max-height: 140px; overflow-y: auto; }
@@ -118,7 +124,8 @@
     <label class="muted"><input type="checkbox" id="optBuilt"> Show built lanes</label>
     <select id="drawMode" title="Grid snap or free form drawing"><option value="grid">Grid snap</option><option value="free">Free form</option></select>
     <button id="edFit" title="Fit view (F)">Fit</button>
-    <button id="runBtn" title="Run the scenario and play it">▶ Run</button>
+    <button id="runBtn" title="Simulate the recording time of the scenario, then play it">▶ Run</button>
+    <button id="liveBtn" title="Simulate without an end while you watch, and change the traffic">● Live</button>
     <input id="edFile" type="file" accept=".json,application/json" hidden>
   </div>
   <div id="tools"></div>
@@ -139,7 +146,7 @@
 </div>
 
 <div id="runBox"><div>
-  <div id="runText">Running…</div>
+  <div id="runText" aria-live="polite">Running…</div>
   <progress id="runProg" max="1" value="0"></progress>
   <div style="margin-top:10px;text-align:right"><button id="runCancel">Cancel</button></div>
 </div></div>
@@ -147,6 +154,11 @@
 <div id="play">
   <div id="playTop">
     <button id="backBtn">◀ Back to editor</button>
+    <span id="liveBox">
+      <label>Traffic <input id="liveScale" type="range" min="0" max="3" step="0.05" value="1"></label>
+      <span id="liveScaleOut">1.00 ×</span>
+      <button id="liveRestart" title="Start the live run again from time 0">Restart</button>
+    </span>
     <span id="runSummary" class="muted"></span>
     <span style="flex:1"></span>
     <button id="dlRec" title="Download the recording (.jsonl) for viewer/">Download recording</button>
@@ -166,9 +178,14 @@
       <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>
       <option value="4">4×</option><option value="8">8×</option>
     </select>
+    <button id="goLive" title="Go to the newest moment">Now</button>
     <button id="fitBtn" title="Fit view">Fit</button>
   </div>
   <div id="vside">
+    <div id="liveSide">
+      <h2>Live</h2>
+      <table id="liveStats"></table>
+    </div>
     <h2>Display</h2>
     <label>Style <select id="styleMode"><option value="detailed" selected>detailed</option><option value="debug">debug</option></select></label>
     <label>Colour <select id="colourMode"><option value="kind">by agent kind</option><option value="speed">by speed</option></select></label>

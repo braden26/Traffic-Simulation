@@ -37,6 +37,17 @@ the right or middle button moves the camera in every tool. The editor
 keeps your work in the browser between visits. **Show built lanes** draws the
 lanes, junction paths and sidewalks exactly as the core builds them.
 
+## Run and live run
+
+- **Run** simulates the warm-up and the recording time of the scenario, then
+  plays the recording. You can download the recording.
+- **Live** simulates while you watch and has no end. The **Traffic** slider
+  changes all flows at once (0 to 3 times the scenario; bus, tram and metro
+  timetables stay). You can pause, change the speed and go back over the last
+  600 frames; **Now** goes to the newest moment. A flow with an end time still
+  stops at that time; the others go on for 24 simulated hours. The slider
+  does not change the scenario file.
+
 ## Check
 
 After each change the core checks the scenario in a background worker, so

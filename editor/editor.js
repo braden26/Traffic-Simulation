@@ -1615,7 +1615,7 @@
   function runCheck() {
     const st = $("checkState");
     if (!wasm) {
-      $("runBtn").disabled = true;
+      $("runBtn").disabled = $("liveBtn").disabled = true;
       if (window.TRAFFIC_WASM_MISSING) st.innerHTML = 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.';
       // The browser's error text is not HTML.
       else st.textContent = wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
@@ -1685,7 +1685,7 @@
       b.onclick = () => { const s = selOfPath(p.path); if (s) { sel = s; focusSel(); renderSide(); draw(); } };
       box.appendChild(b);
     }
-    $("runBtn").disabled = !!errs || !wasm;
+    $("runBtn").disabled = $("liveBtn").disabled = !!errs || !wasm;
   }
   const PATH_TYPES = { nodes: "node", roads: "road", vehicles: "vehicle", flows: "flow", trips: "trip", pedestrian_flows: "pedflow",
     pedestrian_trips: "pedtrip", stops: "stop", lines: "line", rail_lines: "rail" };
@@ -2081,9 +2081,131 @@
     worker = null;
     $("runBox").style.display = "none";
   }
-  function showPlay(on) {
+
+  // ------------------------------------------------------------ live run
+  // The worker simulates a little ahead of the screen; this page keeps the
+  // time and moves the viewer to it (the viewer's own playback stops at the
+  // last frame). Playback controls that the viewer owns pause the run.
+  const LIVE_DT = 0.5; // s of simulation between frames up to 4x
+  const live = { worker: null, on: false, playing: false, shown: 0, last: 0, waiting: 0, ts: null, okAt: 0, behind: false };
+  function liveWorkerSource() {
+    return `
+    let x = null;
+    const need = (code) => { if (code !== 0) throw new Error("no live run (" + code + ")"); return out(x); };
+    const state = () => ({ frame: need(x.tw_live_frame()), stats: need(x.tw_live_stats()) });
+    // Messages that arrive while the module starts wait for it.
+    let last = Promise.resolve();
+    onmessage = (ev) => { last = last.then(() => handle(ev.data)); };
+    async function handle(m) {
+      try {
+        if (m.cmd === "start") {
+          x = (await WebAssembly.instantiate(m.module, {})).exports;
+          const start = call(x, "tw_live_start", m.text);
+          if (start.code !== 0) { postMessage({ kind: "problems", report: JSON.parse(start.out) }); return; }
+          x.tw_live_demand(m.scale);
+          const end = x.tw_live_warm_up();
+          for (let t = 0; t < end - 1e-9;) { t = x.tw_live_advance(Math.min(5, end - t)); postMessage({ kind: "progress", t, end }); }
+          postMessage({ kind: "started", network: need(x.tw_live_network()), ...state() });
+        } else if (m.cmd === "demand") {
+          x.tw_live_demand(m.scale);
+        } else if (m.cmd === "step") {
+          x.tw_live_advance(m.seconds);
+          postMessage({ kind: "frame", ...state() });
+        }
+      } catch (e) { postMessage({ kind: "error", message: fault(x, e) }); }
+    }`;
+  }
+  function runLive() {
+    if (!wasm) return toast("The core is not built: run editor/build.sh.", 5000);
+    stopLive();
+    stopWorker();
+    const text = snapshot();
+    const w = live.worker = worker = makeWorker(liveWorkerSource());
+    $("runBox").style.display = "flex";
+    $("runText").textContent = "Starting…";
+    $("runProg").value = 0;
+    const fail = (msg) => {
+      leaveLive();
+      toast(msg, 8000);
+    };
+    w.onmessage = (ev) => {
+      if (live.worker !== w) return;
+      const m = ev.data;
+      if (m.kind === "progress") { $("runProg").value = m.t / m.end; $("runText").textContent = `Warm-up: ${m.t.toFixed(0)} of ${m.end.toFixed(0)} s…`; return; }
+      if (m.kind === "problems") { fail("The scenario has errors. See Check."); problems = m.report.problems; problemsText = text; renderProblems(); draw(); return; }
+      if (m.kind === "error") { fail("The core stopped with an internal error: " + m.message); return; }
+      const f = JSON.parse(m.frame);
+      if (m.kind === "started") {
+        // From here the Run dialog does not own the worker any more.
+        worker = null;
+        $("runBox").style.display = "none";
+        showPlay(true, true);
+        window.trafficViewer.liveStart(JSON.parse(m.network), f, S.name || "Scenario", { keep: 600 });
+        Object.assign(live, { on: true, playing: true, shown: f.t, waiting: 0, ts: null, okAt: performance.now(), behind: false });
+        requestAnimationFrame(liveTick);
+      } else {
+        live.waiting--;
+        window.trafficViewer.livePush(f);
+      }
+      live.last = f.t;
+      showLiveStats(JSON.parse(m.stats));
+    };
+    w.onerror = (e) => { if (live.worker === w) fail("Live run failed: " + e.message); };
+    w.postMessage({ cmd: "start", module: wasm.module, text, scale: +$("liveScale").value });
+  }
+  function stopLive() {
+    if (live.worker) live.worker.terminate();
+    if (worker === live.worker) worker = null;
+    Object.assign(live, { worker: null, on: false, playing: false });
+  }
+  // Stop a live run or its start; back to the editor when its view is open.
+  function leaveLive() {
+    stopLive();
+    stopWorker();
+    if ($("play").classList.contains("live")) showPlay(false);
+  }
+  function liveTick(ts) {
+    if (!live.on) return;
+    requestAnimationFrame(liveTick);
+    const TV = window.trafficViewer, speed = +$("rate").value || 1;
+    if (live.playing) {
+      // After a hidden tab or a slow frame, go on from here without a jump.
+      if (live.ts != null) live.shown += Math.min(0.25, (ts - live.ts) / 1000) * speed;
+      // The start and a single slow step do not count.
+      if (live.shown <= live.last + 0.05) live.okAt = ts;
+      live.behind = ts - live.okAt > 1000;
+      live.shown = Math.min(live.shown, live.last);
+      TV.seek(live.shown);
+    } else live.shown = TV.time; // the step buttons and the scrub bar move the time
+    live.ts = ts;
+    const dt = LIVE_DT * Math.max(1, speed / 4), lead = Math.max(1, speed / 2);
+    if (live.waiting < 2 && live.last + live.waiting * dt < live.shown + lead) {
+      live.waiting++;
+      live.worker.postMessage({ cmd: "step", seconds: dt });
+    }
+    $("playBtn").textContent = live.playing ? "Pause" : "Play";
+    $("goLive").disabled = live.playing && live.last - live.shown < lead + dt + 0.5;
+  }
+  function showLiveStats(s) {
+    const kmh = (s.car_mean_speed * 3.6).toFixed(0);
+    $("runSummary").textContent = `${s.vehicles} vehicles, ${s.pedestrians} pedestrians` + (live.behind && live.playing ? " · this computer cannot simulate faster" : "");
+    const rows = [["Vehicles now", s.vehicles], ["Pedestrians now", s.pedestrians], ["Mean car speed", kmh + " km/h"],
+      ["Cars that stand", (s.cars_stopped_share * 100).toFixed(0) + " %"], ["Vehicles entered", s.vehicles_spawned], ["Vehicles arrived", s.vehicles_arrived],
+      ["Mean trip time", s.mean_travel_time.toFixed(0) + " s"], ["Pedestrians arrived", s.pedestrians_arrived], ["Boardings", s.boardings], ["Safety faults", s.faults]];
+    $("liveStats").innerHTML = "";
+    for (const [k, v] of rows) $("liveStats").append(h("tr", {}, h("td", {}, k), h("td", { class: k === "Safety faults" && v ? "bad" : "" }, String(v))));
+  }
+  function setLiveDemand() {
+    const v = +$("liveScale").value;
+    $("liveScaleOut").textContent = v.toFixed(2) + " ×";
+    if (live.on) live.worker.postMessage({ cmd: "demand", scale: v });
+  }
+
+  function showPlay(on, isLive = false) {
+    $("play").classList.toggle("live", on && isLive);
     // Back in the editor, stop the playback: the hidden viewer would draw each frame.
-    if (!on && $("playBtn").textContent === "Pause") $("playBtn").click();
+    if (!on && live.on) stopLive();
+    else if (!on && $("playBtn").textContent === "Pause") $("playBtn").click();
     $("edit").style.display = on ? "none" : "grid";
     $("play").style.display = on ? "grid" : "none";
     window.dispatchEvent(new Event("resize"));
@@ -2114,7 +2236,17 @@
   $("drawMode").value = opt.drawMode;
   $("drawMode").onchange = (e) => setDrawMode(e.target.value);
   $("runBtn").onclick = run;
-  $("runCancel").onclick = stopWorker;
+  $("liveBtn").onclick = runLive;
+  $("liveRestart").onclick = runLive;
+  $("liveScale").oninput = setLiveDemand;
+  $("goLive").onclick = () => { live.shown = live.last; live.playing = true; };
+  // The viewer owns these controls; in a live run they work on the live time.
+  const viewerPlay = $("playBtn").onclick;
+  $("playBtn").onclick = (e) => { if (live.on) live.playing = !live.playing; else if (viewerPlay) viewerPlay(e); };
+  for (const id of ["stepBack", "stepFwd"]) $(id).addEventListener("click", () => { live.playing = false; });
+  $("scrub").addEventListener("input", () => { live.playing = false; });
+  window.addEventListener("keydown", (e) => { if (live.on && (e.key === "," || e.key === ".")) live.playing = false; });
+  $("runCancel").onclick = leaveLive;
   $("backBtn").onclick = () => showPlay(false);
   $("dlRec").onclick = () => lastRecording && download(fileName() + ".jsonl", lastRecording, "application/x-ndjson");
   // The lanes come with a check; to hide them, a new check is not necessary.
@@ -2196,6 +2328,8 @@
     set: (k, v) => { opt[k] = v; renderSide(); },
     setDrawMode: (v) => setDrawMode(v),
     get draft() { return draft; },
+    runLive,
+    get live() { return { on: live.on, playing: live.playing, shown: live.shown, last: live.last }; },
     // Internals for editor/test/editor.test.js.
     internals: { LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
