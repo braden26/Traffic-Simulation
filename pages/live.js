@@ -1139,7 +1139,7 @@
       info += ` · at ${hhmm(lastStats.clock)} the time of day gives ${fmt(f, 2)} × normal`;
     }
     if (lastStats && lastStats.base_vehicles_per_hour > 0) {
-      info += ` · about ${fmt(lastStats.base_vehicles_per_hour * f)} vehicles/h and ${fmt(lastStats.base_peds_per_hour * f)} people on foot/h enter`;
+      info += ` · about ${fmt(lastStats.base_vehicles_per_hour * f)} vehicles/h and ${fmt(lastStats.base_peds_per_hour * f)} people on foot/h want to enter`;
     }
     $("dinfo").textContent = info;
   }

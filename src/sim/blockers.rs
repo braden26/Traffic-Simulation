@@ -270,7 +270,7 @@ impl Simulation {
             (s >= v.s).then(|| self.lane_costs_to(id, st, room, goal)).flatten()
         };
         if let Some(d) = v.delivery.as_ref().filter(|d| d.until.is_none() && d.link == link) {
-            if let Some(costs) = to_point(self.net.links[link].lanes[0], d.s) {
+            if let Some(costs) = to_point(self.net.kerb_lane(link), d.s) {
                 return Some(costs);
             }
         }

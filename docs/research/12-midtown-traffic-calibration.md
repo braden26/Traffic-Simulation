@@ -57,7 +57,8 @@ What changed (with the lane choice of PR 37, which took the avenues from about
   their way, and 60 % of them stop in the kerb lane there [D].
 - **Fast model**: a turn loses capacity to the people on the crosswalk (HCM
   pedestrian adjustment), and a stop in the lane blocks that lane.
-- **Demand 1.0** is now 0.6 of the volume of today (`VOLUME_CARRIED`). With
+- **Demand 1.0** is now 0.6 of the volume of today (changed again in
+  Section 5). With
   the full volume the queues grow from the start.
 
 Open:
@@ -197,3 +198,39 @@ Trips that stay on 12th Avenue (Route 9A) are free, as in the real rules.
 - NYC DOT, Cycling at a Crossroads (2018): https://www.nyc.gov/html/dot/downloads/pdf/cycling-at-a-crossroads-2018.pdf
 - NYC DOT, 6th Avenue (June 2026): https://www.nyc.gov/html/dot/downloads/pdf/sixth-ave-watts-st-w59-st-cb5-jun2026.pdf
 - FHWA-HRT-21-105, table 6 (turn speeds): https://www.fhwa.dot.gov/publications/research/safety/21105/21105.pdf
+
+## 5. Density: vehicles, people and the picture (2026-12-23)
+
+Midtown still looked empty. Four causes:
+
+- **Too few vehicles.** The model had about 16 vehicles for each km of lane.
+  The measured flow and speed of an avenue lane give about 30 [D: flow /
+  speed]. A fixed demand cannot hold a high density: a little too much and the
+  queues grow for ever. Now 0.9 of the volume of today wants to enter, and
+  drivers stay away from full streets (`Simulation::set_full_at`): with 5,500
+  vehicles in the area, bicycles and queues at the edges included, half of the
+  new trips do not start.
+- **Too few people on the crosswalks**: 666 per hour in the mean, against
+  1,155 in the data (doc 13). The walks did not cross the road at their start.
+  Now 1,063.
+- **No parked vehicles.** The streets have parked vehicles at the kerbs (a
+  street of 30 ft with one or two lanes has them on both sides). They are
+  scenery and do not move.
+- **Houses and grass** between the streets, which the viewer put there. Now
+  paved blocks with tall buildings, parks and the rivers.
+
+Full model, 4,500 s, then 500 s:
+
+| | 4,500 vehicles, seed 1 | 5,500, seed 1 | 5,500, seed 2 | Data |
+|---|---|---|---|---|
+| Cars, trucks and buses at the end | 3,856 | 4,585 | 4,723 | - |
+| The same per lane-km | 19.8 | 23.5 | 24.2 | about 30 |
+| Avenue volumes / old counts | 0.42 | 0.41 | 0.46 | 0.77 |
+| Cross street volumes / old counts | 0.45 | 0.45 | 0.44 | 0.77 |
+| Median speed on the avenue parts | 6.3 mph | 5.5 mph | 5.5 mph | 4.9 mph |
+| Mean speed of all cars | 4.4 mph | 3.4 mph | 3.8 mph | 5.7 mph |
+| Trips that ended | 11,299 | 10,833 | 11,942 | - |
+
+Open: the streets carry about 0.6 of the volume of today, as before. More
+vehicles give a street that looks right, not more trips, and the mean speed is
+now below the data.

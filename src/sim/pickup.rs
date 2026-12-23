@@ -369,6 +369,8 @@ impl Simulation {
             dest_stop: None,
             held: false,
             slow_time: 0.0,
+            standing: false,
+            facing: 0.0,
         };
         let mut last = Err("there is no destination".into());
         for d in dest_order(dests, &[self.seed, key, 0xADD1]) {

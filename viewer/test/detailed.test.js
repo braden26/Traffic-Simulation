@@ -403,6 +403,22 @@ check("decorative buildings: clear of every lane and of each other", () => {
   for (const a of auto) for (const b of auto) if (a !== b) assert.ok(!D.polysOverlap(a.poly, b.poly, 0.1), "buildings " + a.id + " and " + b.id + " overlap");
   for (const t of prep.trees) for (const b of auto) assert.ok(!D.polysOverlap([[t.p[0] - t.r * 0.8, t.p[1] - t.r * 0.8], [t.p[0] + t.r * 0.8, t.p[1] - t.r * 0.8], [t.p[0] + t.r * 0.8, t.p[1] + t.r * 0.8], [t.p[0] - t.r * 0.8, t.p[1] + t.r * 0.8]], b.poly, 0));
 });
+check("parked vehicles: inside their part of the lane, not on each other, the same each time", () => {
+  const lane = { id: 5, kind: "road", width: 2.4, points: [[0, 0], [100, 0]], parking: [[6, 40], [60, 94]] };
+  const a = D.parkedVehicles(lane);
+  assert.ok(a.length >= 8 && a.length <= 14, "vehicles " + a.length);
+  for (const v of a) assert.ok(lane.parking.some(([p, q]) => v.x - v.length / 2 >= p - 1e-9 && v.x + v.length / 2 <= q + 1e-9));
+  for (let i = 1; i < a.length; i++) assert.ok(a[i].x - a[i].length / 2 > a[i - 1].x + a[i - 1].length / 2 + 0.5);
+  eq(D.parkedVehicles(lane), a);
+  eq(D.parkedVehicles({ ...lane, parking: undefined }).length, 0);
+});
+check("trees grow in a park and not in the water", () => {
+  const sq = (x0, x1) => [[x0, 10], [x1, 10], [x1, 60], [x0, 60]];
+  const p = D.prepare({ lanes: [{ id: 1, kind: "road", width: 3, points: [[0, 0], [100, 0]] }],
+    grounds: [{ kind: "park", polygon: sq(0, 100) }, { kind: "water", polygon: sq(50, 100) }] });
+  assert.ok(p.trees.length > 5);
+  for (const t of p.trees) assert.ok(t.p[0] < 50 && t.p[1] > 10, "tree at " + t.p);
+});
 check("pitched roofs only on rectangles", () => {
   const b = D.makeBuilding({ id: 9, kind: "house", roof: "gable", height: 7, footprint: [[0, 0], [10, 0], [12, 8], [0, 8]] });
   eq(b.roof, "flat");

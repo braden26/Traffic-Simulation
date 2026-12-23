@@ -22,6 +22,8 @@ fn midtown_runs_without_overlaps() {
     while city.sim.time < seconds {
         city.step();
         k += 1;
+        let on = |v: &&traffic_sim::vehicle::Vehicle| v.alive && city.sim.net.lanes[v.lane].modes == 0;
+        assert_eq!(city.sim.vehicles.iter().find(on).map(|v| v.id), None, "a vehicle on a parking lane");
         if !k.is_multiple_of(4) {
             continue;
         }
@@ -76,4 +78,32 @@ fn park_avenue_viaduct_is_a_bridge_over_the_streets() {
             }
         }
     }
+}
+
+/// The picture of Midtown: buildings beside the streets and not on them,
+/// parks, rivers and parked vehicles.
+#[test]
+fn blocks_stand_between_the_streets() {
+    use traffic_sim::scenery::{polygon_area, strip_touches, Strip};
+    let city = manhattan::midtown_scaled(Params::default(), 1, 60.0, 0.0);
+    let net = &city.sim.net;
+    let buildings = &net.scenery.buildings;
+    assert!(buildings.len() > 3000, "{} buildings", buildings.len());
+    let ways = net.lanes.iter().map(|l| (&l.geom, l.width)).chain(net.walk_edges.iter().map(|e| (&e.geom, e.width)));
+    let strips: Vec<Strip> = ways
+        .flat_map(|(line, width)| line.points().windows(2).map(move |w| Strip { a: w[0], b: w[1], half: width / 2.0 }))
+        .filter(|s| s.a.distance(s.b) > 0.05)
+        .collect();
+    for b in buildings {
+        assert!(polygon_area(&b.footprint) >= 60.0 && b.height >= 10.0, "{b:?}");
+        let (c, r) = (b.footprint[0], b.footprint.iter().map(|p| p.distance(b.footprint[0])).fold(0.0, f64::max));
+        let near = |s: &&Strip| s.a.distance(c).min(s.b.distance(c)) < r + s.a.distance(s.b) + s.half;
+        assert!(!strips.iter().filter(near).any(|s| strip_touches(&b.footprint, s)), "on a road: {b:?}");
+    }
+    let built: f64 = buildings.iter().map(|b| polygon_area(&b.footprint)).sum();
+    assert!((3.0e6..4.5e6).contains(&built), "{built} m2 of the 6.6 km2");
+    let view = ViewBridge::new(&city.sim);
+    let parked: f64 = view.network().lanes.iter().flat_map(|l| &l.parking).map(|r| r[1] - r[0]).sum();
+    assert!(parked > 50e3, "{parked} m of parked vehicles");
+    assert_eq!(view.network().buildings.len(), buildings.len());
 }

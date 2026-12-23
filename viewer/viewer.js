@@ -513,6 +513,7 @@
     const detailed = useDetailed() && cam.scale >= 1.2;
     const dopt = {
       leftHand: !!(rec.network.left_hand_traffic), t: cur, now: performance.now(), decor: $("optDecor").checked,
+      taxiShare: rec.network.taxi_share || 0,
       turnOf: rec.detail ? (id) => rec.detail.connTurn.get(id) : null,
     };
     for (const a of sorted) {

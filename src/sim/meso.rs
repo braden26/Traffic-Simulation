@@ -396,7 +396,7 @@ impl Simulation {
     /// books the lane that it blocks. The vehicle comes onto the link now.
     fn meso_stop(&mut self, link: LinkId, veh: &mut Vehicle, now: f64) -> f64 {
         let Some(d) = veh.delivery.take_if(|d| d.link == link && d.until.is_none()) else { return 0.0 };
-        let v_free = veh.driver.desired_speed(self.net.lanes[self.net.links[link].lanes[0]].speed_limit).max(1.0);
+        let v_free = veh.driver.desired_speed(self.net.lanes[self.net.kerb_lane(link)].speed_limit).max(1.0);
         let from = now + d.s / v_free;
         self.meso.links[link].stops.push((from, from + d.dwell));
         if veh.class == crate::vehicle::VehicleClass::Car {

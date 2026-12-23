@@ -28,6 +28,7 @@ pub mod rng;
 pub mod routing;
 mod safety;
 pub mod scenarios;
+pub mod scenery;
 pub mod signals;
 pub mod sim;
 pub mod snapshot;

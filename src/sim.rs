@@ -175,6 +175,8 @@ pub struct Simulation {
     /// Factor on every vehicle and pedestrian flow rate (`add_flow`,
     /// `add_ped_flow`); see `set_demand_scale`.
     demand_scale: f64,
+    /// Vehicles at which half of the drivers stay away (see `set_full_at`).
+    full_at: Option<f64>,
     /// Time-of-day profile of the flow demand (None: constant).
     demand_profile: Option<crate::demand::DemandProfile>,
     /// Clock: seconds after midnight at time 0, and clock seconds per
@@ -337,6 +339,7 @@ impl Simulation {
             tick: 0,
             seed,
             demand_scale: 1.0,
+            full_at: None,
             demand_profile: None,
             clock_start: 0.0,
             clock_rate: 1.0,
@@ -396,6 +399,23 @@ impl Simulation {
     pub fn set_demand_scale(&mut self, scale: f64) {
         assert!(scale.is_finite() && scale >= 0.0, "demand scale must be finite and >= 0, got {scale}");
         self.demand_scale = scale;
+    }
+
+    /// Drivers stay away from full streets (take another way, another time or
+    /// the train) [D]: with `vehicles` on the streets or in the queues to
+    /// them, half of the new trips do not start; with 15 % fewer all start,
+    /// with 15 % more none. The number goes with the demand scale and the
+    /// 24-hour profile, and for each trip with the road charge. Without it
+    /// (None, the default) the queues grow as long as the demand is more than
+    /// the streets carry. Scheduled trips and transit do not change.
+    pub fn set_full_at(&mut self, vehicles: Option<f64>) {
+        assert!(vehicles.is_none_or(|n| n.is_finite() && n > 0.0), "the number of vehicles must be finite and > 0");
+        self.full_at = vehicles;
+    }
+
+    /// The number of `set_full_at`.
+    pub fn full_at(&self) -> Option<f64> {
+        self.full_at
     }
 
     /// The factor on flow rates (see `set_demand_scale`).
@@ -594,13 +614,16 @@ impl Simulation {
         }
         // Poisson flows: keyed RNG per flow and tick.
         let factor = self.demand_factor();
+        let now = self.full_at.map(|n| (self.active_vehicles() + self.waiting_to_enter()) as f64 / (n * factor).max(1e-9));
         for i in 0..self.flows.len() {
             let f = self.flows[i].clone();
             if self.time < f.start || self.time >= f.end {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, f.id, self.tick]);
-            let n = rng.poisson(f.rate * self.charge_factor(&f) * factor * dt);
+            let charge = self.charge_factor(&f);
+            let start = now.map_or(1.0, |full| ((1.15 - full / charge) / 0.3).clamp(0.0, 1.0));
+            let n = rng.poisson(f.rate * charge * start * factor * dt);
             for _ in 0..n {
                 self.queue_trip(f.class, f.origin, f.dest);
             }
@@ -1290,7 +1313,8 @@ impl Simulation {
                     if gap < 0.0 && self.beside_not_ahead(v, lat, o) {
                         continue;
                     }
-                    if l.is_connector() || self.net.lanes[lane0].is_connector() {
+                    // (`!main`: its front is past this lane, maybe in a turn.)
+                    if l.is_connector() || self.net.lanes[lane0].is_connector() || !o.main {
                         gap -= self.corner_room(id, o, gap);
                     }
                     emit(gap, o.v, o.a, &mut acc);

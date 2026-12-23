@@ -545,14 +545,19 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   bridge with design elevations [D] (4.9 m over the cross streets, 7.0 m at
   the T junction, grades up to 8.6 %); no First Avenue tunnel (its lanes are
   on the surface road), FDR Drive or Lincoln Tunnel helix (tunnels are
-  gateways at their portal roads); no car parking or bus lanes; four
+  gateways at their portal roads); no bus lanes; parked vehicles stand at
+  the kerbs of the streets (`LaneSpec::parking`) as scenery only: they do not
+  come or go; four
   subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
-  Demand 1.0 is 0.6 of the volume of a weekday midday of today
-  (`VOLUME_CARRIED`, research doc 12), with the measured number of people on
-  foot. The network then holds about 4,700 vehicles after one hour and 5,800
-  after two hours (mean car speed 5 mph); at the full volume the queues grow
-  from the start.
+  At demand 1.0 more drivers want to enter than the streets carry
+  (`VOLUME_WANTED`), and drivers stay away from full streets
+  (`Simulation::set_full_at`, `FULL_VEHICLES` = 5,500): the number of vehicles
+  is steady for hours (research doc 12, Section 5). The people on foot have
+  their measured number.
+- Scenery (`Network::scenery`, `manhattan/blocks.rs`): paved blocks, parks,
+  rivers and buildings for the viewers. The simulation does not read it. The
+  footprints and heights of the buildings are made by rule, not from a map.
   `examples/midtown_check.rs` compares a run with
   `data/midtown_targets.json`. Turn signs (`NetworkBuilder::ban_turn`): the
   THRU Streets of NYC DOT, and no left turn across oncoming traffic except

@@ -520,7 +520,6 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
             continue;
         }
         let z = sim.net.has_levels.then(|| sim.ped_z(p.id));
-        let heading = if p.vel.length() > 0.05 { p.vel.angle() } else { 0.0 };
         let mut flags = 0;
         if matches!(p.state, PedState::Waiting { .. }) {
             flags |= FLAG_WAITING;
@@ -530,7 +529,7 @@ pub fn frame_snapshot(sim: &Simulation) -> FrameSnapshot {
             kind: AgentKind::Pedestrian,
             x: p.pos.x,
             y: p.pos.y,
-            heading,
+            heading: p.facing,
             length: 2.0 * p.radius,
             width: 2.0 * p.radius,
             speed: p.vel.length(),

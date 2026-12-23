@@ -57,6 +57,13 @@ pub struct NetworkView {
     /// decoration where this is empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buildings: Vec<BuildingView>,
+    /// Ground areas under the roads and buildings, in drawing order.
+    /// Optional: viewers have their own ground where this is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounds: Vec<GroundView>,
+    /// Share of the cars that are taxis (0 to 1), for their colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taxi_share: Option<f64>,
     /// Network errors: points where two roads cross in plan with no
     /// junction and less than [`LEVEL_SEPARATION`] between their levels.
     /// Viewers mark them. A correct network has none.
@@ -76,6 +83,8 @@ impl Default for NetworkView {
             conflicts: Vec::new(),
             signs: Vec::new(),
             buildings: Vec::new(),
+            grounds: Vec::new(),
+            taxi_share: None,
             plan_crossings: Vec::new(),
         }
     }
@@ -116,6 +125,11 @@ pub struct LaneView {
     /// often includes its ramps, so viewers draw it by its height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure: Option<StructureKind>,
+    /// Parts of the lane where vehicles stand parked: `[from, to]` in metres
+    /// along `points`. They are scenery: no agent stands for them, and
+    /// viewers choose the vehicles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parking: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -165,6 +179,25 @@ impl LaneView {
         }
         z[z.len() - 1]
     }
+}
+
+/// An area of ground.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundView {
+    pub kind: GroundKind,
+    /// Outline, metres. Not closed.
+    pub polygon: Vec<Point>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundKind {
+    /// Paved ground of a city block.
+    Paved,
+    Park,
+    Water,
+    #[serde(other)]
+    Other,
 }
 
 /// A building footprint.
@@ -946,6 +979,7 @@ mod tests {
                 turn: None,
                 elevation: None,
                 structure: None,
+                parking: Vec::new(),
             }],
             signals: vec![SignalView {
                 id: 7,
@@ -1071,6 +1105,7 @@ mod tests {
             turn: None,
             elevation: None,
             structure: None,
+            parking: Vec::new(),
         };
         assert_eq!(l.elevation_at(30.0), 0.0);
         l.elevation = Some(vec![0.0, 6.0, 6.0]);
@@ -1146,6 +1181,7 @@ mod tests {
             turn: None,
             elevation: Some(vec![0.0, f64::INFINITY]),
             structure: None,
+            parking: Vec::new(),
         });
         assert!(RecordingWriter::new(Vec::new(), &net).is_err());
         // Every other network number is checked too.

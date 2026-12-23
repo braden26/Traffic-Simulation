@@ -143,9 +143,9 @@ impl Simulation {
             .filter(|&l| {
                 let lanes = &self.net.links[l].lanes;
                 lanes.iter().filter(|&&q| self.net.lanes[q].allows(mask) && self.net.lanes[q].is_full()).count() >= min_lanes
-                    && self.net.lanes[lanes[0]].allows(mask)
+                    && self.net.lanes[self.net.kerb_lane(l)].allows(mask)
                     && {
-                        let (from, to) = spots(self.net.lanes[lanes[0]].length, own);
+                        let (from, to) = spots(self.net.lanes[self.net.kerb_lane(l)].length, own);
                         from <= to
                     }
             })
@@ -154,7 +154,7 @@ impl Simulation {
             return;
         }
         let link = cands[(rng.unit() * cands.len() as f64) as usize % cands.len()];
-        let len = self.net.lanes[self.net.links[link].lanes[0]].length;
+        let len = self.net.lanes[self.net.kerb_lane(link)].length;
         let (from, to) = spots(len, own);
         let s = rng.uniform(from, to);
         let z = rng.normal();
@@ -170,7 +170,7 @@ impl Simulation {
     /// Stop point (front, m on `lane`) of a planned delivery, for path_accel.
     pub(crate) fn delivery_stop(&self, id: VehicleId, lane: usize) -> Option<f64> {
         let d = self.vehicles[id].delivery.as_ref()?;
-        (d.until.is_none() && self.net.links[d.link].lanes[0] == lane).then_some(d.s)
+        (d.until.is_none() && self.net.kerb_lane(d.link) == lane).then_some(d.s)
     }
 
     /// Start and end deliveries (after the move).
@@ -193,7 +193,7 @@ impl Simulation {
                 }
                 None => {
                     let on_link = self.net.lanes[v.lane].link == Some(d.link);
-                    let kerb = self.net.links[d.link].lanes[0];
+                    let kerb = self.net.kerb_lane(d.link);
                     if !on_link {
                         // Gone past the link (a new route): no delivery.
                         if !v.route[v.route_idx..].contains(&d.link) {

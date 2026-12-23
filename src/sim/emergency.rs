@@ -312,8 +312,11 @@ impl Simulation {
                 let tail = q - Vec2::new(g.cos(), g.sin()) * (e.driver.length / 2.0);
                 (tail - p).dot(ahead) > v.driver.length / 2.0 + 2.0 || q.distance(p) > FAR
             };
+            // It is behind them on a road with one lane and cannot use the
+            // oncoming lane now: they drive on (else both creep along).
+            let no_way = |e: &Vehicle| e.lane == v.lane && e.oncoming.is_none() && self.gap_partner(e.id, e.lane).is_none();
             let siren = self.sirens.iter().map(|s| &self.vehicles[s.id]).find(|e| e.agent_key == a.for_key);
-            if siren.is_none_or(gone) {
+            if siren.is_none_or(|e| gone(e) || no_way(e)) {
                 self.vehicles[id].aside = None;
             }
         }

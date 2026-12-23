@@ -22,9 +22,10 @@
 //!   the First Avenue tunnel (its lanes are added to the surface road), FDR
 //!   Drive and the Lincoln Tunnel helix. Each tunnel is a gateway at its
 //!   grade-level portal road.
-//! - Trips start and end at the edges of the area: no taxi stops, no
-//!   parking, no bus lanes (the core does not yet let cars enter a bus lane
-//!   to turn). Trucks double-park for deliveries (`sim::kerb`).
+//! - Trips start and end at the edges of the area; many cars stop at an
+//!   address on their way. Parked vehicles are scenery and do not move. No
+//!   bus lanes (the core does not yet let cars enter a bus lane to turn).
+//!   Trucks double-park for deliveries (`sim::kerb`).
 //! - Subway lines are drawn under four avenues only: lines that cross each
 //!   other at other depths (the 7 and the E/M) are left out because the
 //!   viewer has one underground level.
@@ -40,6 +41,8 @@ use crate::sim::Simulation;
 use crate::transit::{Fare, Line};
 use crate::vehicle::VehicleClass;
 use std::collections::HashMap;
+
+mod blocks;
 
 const MPH: f64 = 0.44704;
 /// NYC signals in Midtown run a fixed 90 s cycle.
@@ -255,7 +258,9 @@ enum Kind {
         bike: bool,
     },
     Twelfth,
-    Street,
+    Street {
+        one_way: bool,
+    },
     Broadway {
         bike: bool,
     },
@@ -279,7 +284,14 @@ fn lanes(kind: Kind, n: usize) -> Vec<LaneSpec> {
             l.push(LaneSpec::bike().with_width(2.0));
             l
         }
-        Kind::Avenue { bike: false } | Kind::Broadway { bike: false } | Kind::Street => vec![LaneSpec::road().with_speed(v); n],
+        Kind::Avenue { bike: false } | Kind::Broadway { bike: false } => vec![LaneSpec::road().with_speed(v); n],
+        // Vehicles are parked at both kerbs (a one-way street is 9-10 m wide).
+        Kind::Street { one_way } => {
+            let mut l = vec![LaneSpec::parking()];
+            l.extend(vec![LaneSpec::road().with_speed(v); n]);
+            l.extend(one_way.then(LaneSpec::parking));
+            l
+        }
         Kind::Twelfth => vec![LaneSpec::road().with_width(3.4).with_speed(30.0 * MPH); n],
         Kind::Tunnel => vec![LaneSpec::motor().with_width(3.4).with_speed(v); n],
         Kind::Viaduct => vec![LaneSpec::motor().with_speed(v); n],
@@ -290,7 +302,7 @@ fn sidewalk(kind: Kind) -> f64 {
     match kind {
         Kind::Avenue { .. } => 4.5,
         Kind::Broadway { .. } => 4.0,
-        Kind::Street => 3.5,
+        Kind::Street { .. } => 3.5,
         Kind::Twelfth => 3.0,
         Kind::Tunnel | Kind::Viaduct => 0.0,
     }
@@ -581,11 +593,17 @@ const QMT_VOLUME: [f64; 2] = [1350.0, 1050.0];
 /// 11 % off (MTA, January 2026): x 0.76. The volumes at the north edge and of
 /// the tunnels are of 2024: x 0.89. [V, one value for all is D]
 const VOLUME_OF_TODAY: f64 = 0.77;
-/// Part of that volume that the streets of the model carry for two hours or
-/// more. With the full volume and the real number of people on foot, the
-/// queues grow without end [open: why real streets carry more; see
-/// docs/research/12-midtown-traffic-calibration.md].
-const VOLUME_CARRIED: f64 = 0.6;
+/// Part of that volume that wants to enter. The streets of the model carry
+/// about 0.6 of it with the real number of people on foot [open: why real
+/// streets carry more; see docs/research/12-midtown-traffic-calibration.md];
+/// `FULL_VEHICLES` keeps the rest of the drivers away.
+const VOLUME_WANTED: f64 = 0.9;
+/// Vehicles in the area at which half of the drivers stay away, at scale 1.0
+/// (`Simulation::set_full_at`). The measured flow and speed of the avenues
+/// give about 30 vehicles for each km of lane (doc 12); the model has 200 km
+/// of lanes, bicycle lanes not included. With more than about 5,500 vehicles
+/// the speed falls below the measured one. [D]
+const FULL_VEHICLES: f64 = 5500.0;
 /// Weight of a trip that stays on its avenue, against 1 for other trips
 /// ahead (fitted to the counts on avenues and cross streets). [D]
 const SAME_AVENUE_WEIGHT: f64 = 6.0;
@@ -605,11 +623,13 @@ const WALK_BLOCKS_AVENUE: usize = 5;
 const WALK_BLOCKS_STREET: usize = 2;
 
 /// The same for the block of street `num` that starts at avenue `i` (index
-/// in `AVENUES`): 3,000-4,000 between 6th and Lexington Avenue, 300-1,000 at
+/// in `AVENUES`): 3,000-4,000 between 6th and Lexington Avenue, about 2,700
+/// from 8th to 6th (fitted to the people on the crosswalks), 300-1,000 at
 /// the rivers, 1,300-2,100 in the mean; 34th, 42nd and 57th Street more [V].
 fn street_walkers(num: u32, i: usize) -> f64 {
     let block = match i {
         6..=9 => 3300.0,
+        4..=5 => 2700.0,
         3..=11 => 1900.0,
         _ => 600.0,
     };
@@ -623,8 +643,8 @@ const PASSENGER_STOP_SHARE: f64 = 0.7;
 pub const DOUBLE_PARK_SHARE: f64 = 0.4;
 
 /// Midtown Manhattan with all road and pedestrian demand multiplied by
-/// `demand_scale` (1.0 = normal weekday midday: the most traffic that
-/// does not make queues that grow, see `VOLUME_CARRIED`). Transit timetables do not change.
+/// `demand_scale` (1.0 = normal weekday midday, see
+/// `FULL_VEHICLES`). Transit timetables do not change.
 pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
     assert!(demand_scale >= 0.0, "demand_scale must not be negative");
     // New York City: no turn on red (NYC Traffic Rules 4-03(a)(2)).
@@ -635,7 +655,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     // trailers keep to through truck routes) [D]: 6.5-10 m, mean 8 m.
     params.truck.length = crate::params::Normal::new(8.0, 1.0, 6.5, 10.0);
     let k = demand_scale;
-    let kv = k * VOLUME_OF_TODAY * VOLUME_CARRIED;
+    let kv = k * VOLUME_OF_TODAY * VOLUME_WANTED;
     let (ni, nj) = (AVENUES.len(), STREETS.len());
     let ave_blocks: Vec<Vec<Option<Block>>> = AVENUES.iter().map(|a| expand(a.blocks)).collect();
     let st_blocks: Vec<Vec<Option<Block>>> = STREET_BLOCKS.iter().map(|s| expand(s)).collect();
@@ -714,7 +734,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
             }
             let blk = spanned[0].unwrap();
             assert!(spanned.iter().all(|b| *b == Some(blk)), "street {}: mixed blocks between nodes", STREETS[j].0);
-            m.block_links(a, c, blk, Kind::Street);
+            m.block_links(a, c, blk, Kind::Street { one_way: blk.dir != Dir::Two });
             // Main road at a Broadway or tunnel-road node is that road; on
             // the grid it is the avenue (set below).
         }
@@ -782,12 +802,18 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         let n = grid[ni - 1][j].expect("1st Ave node");
         let b = parse_token(tok).unwrap();
         // Eastbound lanes leave the area, westbound lanes enter it.
-        east.insert(num, m.stub(n, Vec2::new(AVENUES[ni - 1].x + 110.0, y(j)), Kind::Street, b.back, b.fwd));
+        east.insert(num, m.stub(n, Vec2::new(AVENUES[ni - 1].x + 110.0, y(j)), Kind::Street { one_way: b.dir != Dir::Two }, b.back, b.fwd));
     }
     // West 42nd St at Pier 83 (Circle Line), west of 12th Ave: the M42
     // terminal.
     let j42 = street_index(42);
-    let pier83 = m.stub(grid[0][j42].expect("12th Ave at 42nd St"), Vec2::new(avenue_x(0, j42) - 80.0, y(j42)), Kind::Street, 1, 1);
+    let pier83 = m.stub(
+        grid[0][j42].expect("12th Ave at 42nd St"),
+        Vec2::new(avenue_x(0, j42) - 80.0, y(j42)),
+        Kind::Street { one_way: false },
+        1,
+        1,
+    );
     // Tunnel portals.
     let lincoln_out = m.stub(dyer[0], Vec2::new(-670.0, -540.0), Kind::Tunnel, 3, 0).0.unwrap();
     let lincoln_in =
@@ -841,6 +867,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     }
     let Builder { b, link_of, entries, exits, signals, wave, main_share } = m;
     let mut net = b.build(&params).expect("Midtown network builds");
+    net.scenery = blocks::midtown(&net);
 
     // 7. Fixed-time signals.
     let twelfth: Vec<NodeId> = grid[0].iter().flatten().copied().collect();
@@ -1003,7 +1030,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         let mut stops = Vec::new();
         let mut since = 0.0;
         for (q, &l) in route.iter().enumerate() {
-            let lane = sim.net.links[l].lanes[0];
+            let lane = sim.net.kerb_lane(l);
             let len = sim.net.lanes[lane].length;
             since += len;
             // No stop where the bus must leave the kerb lane for its next
@@ -1207,10 +1234,10 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     // (TLC, May 2026, 12-14 h) for about 12,500 cars at scale 1.0. The
     // addresses are on all streets and avenues inside the area, by length.
     let inside = |l: &crate::network::Link| {
-        !entries.contains(&l.id) && !exits.contains(&l.id) && l.sidewalk > 0.0 && sim.net.lanes[l.lanes[0]].length >= 45.0
+        !entries.contains(&l.id) && !exits.contains(&l.id) && l.sidewalk > 0.0 && sim.net.lanes[sim.net.kerb_lane(l.id)].length >= 45.0
     };
     let addresses: Vec<(LinkId, f64)> =
-        sim.net.links.iter().filter(|l| inside(l)).map(|l| (l.id, sim.net.lanes[l.lanes[0]].length)).collect();
+        sim.net.links.iter().filter(|l| inside(l)).map(|l| (l.id, sim.net.lanes[sim.net.kerb_lane(l.id)].length)).collect();
     sim.set_addresses(&addresses);
     sim.set_passenger_stops(PASSENGER_STOP_SHARE);
     for (class, e, x, rate) in flows {
@@ -1247,6 +1274,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     for q in 0..w {
         sim.add_ped_flow(walk_nodes[q], walk_nodes[(q + w / 2) % w], k * 10.0, 0.0, until);
     }
+    sim.set_full_at((k > 0.0).then_some(FULL_VEHICLES * k));
     let mut all_entries = entries;
     all_entries.sort_unstable();
     let mut all_exits = exits;
@@ -1301,9 +1329,10 @@ impl<'a> CornerIndex<'a> {
                 }
                 let mean = line[a..b].iter().map(|p| p.1).sum::<f64>() / (b - a) as f64;
                 let rate = mean / (4 * blocks) as f64;
-                let (from, to) = (corner(a, true), corner(b, false));
-                out.push((from, to, rate));
-                out.push((to, from, rate));
+                // A walk crosses the road at its start, not that at its end:
+                // as many people cross each road as walk to it.
+                out.push((corner(a, false), corner(b, false), rate));
+                out.push((corner(b, true), corner(a, true), rate));
             }
         }
     }

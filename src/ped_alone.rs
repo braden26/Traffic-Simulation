@@ -5,7 +5,7 @@
 
 use crate::geom::Vec2;
 use crate::network::{Network, PathRef, WalkNodeId};
-use crate::ped_sim::{CLOSE, PED_LOOK, SQUEEZE_AFTER, SQUEEZE_SPEED};
+use crate::ped_sim::{CLOSE, PED_LOOK, SQUEEZE_AFTER, SQUEEZE_SPEED, TURN_SPEED};
 use crate::pedestrian::{weidmann_factor, Ped, PedState};
 use crate::rng::{keyed_u01, stream};
 use crate::sim::Simulation;
@@ -106,13 +106,22 @@ impl Simulation {
             if v > most {
                 p.vel = p.vel * (most / v);
             }
+            let start = p.pos;
             p.pos = p.pos + p.vel * dt;
-            // The body stays on the sidewalk.
+            // The body stays on the sidewalk (or walks there from a corner).
             let now = left.dot(p.pos - l.from);
             if now.abs() > half {
                 p.pos = p.pos - left * (now - now.clamp(-half, half));
+                let step = p.pos - start;
+                if step.length() > most * dt + 1e-9 {
+                    p.pos = start + step * (most * dt / step.length());
+                }
                 let out = left * now.signum();
                 p.vel = p.vel - out * p.vel.dot(out).max(0.0);
+            }
+            p.standing = false;
+            if p.vel.length() > TURN_SPEED {
+                p.facing = p.vel.angle();
             }
             let way = along.dot(p.pos - l.from) + if at.forward { 0.0 } else { l.length } - at.done;
             p.slow_time = if way > 0.2 * p.v_pref * dt { (p.slow_time - dt).max(0.0) } else { (p.slow_time + dt).min(2.0 * SQUEEZE_AFTER) };
