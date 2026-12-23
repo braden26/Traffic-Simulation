@@ -250,3 +250,60 @@ fn everybody_arrives_after_random_actions_of_a_player() {
 fn everybody_arrives_after_more_random_actions() {
     (7..=12).for_each(play);
 }
+
+/// Four roads meet without signs, and somebody stands at each line. The turn
+/// to go first is for a driver who can go: not for the one with the longest
+/// wait who stands behind another car.
+#[test]
+fn the_turn_goes_to_the_first_car_of_a_queue() {
+    let mut g =
+        scenarios::grid(1, 1, 120.0, NodeControl::Uncontrolled, vec![LaneSpec::road()], ControlMode::FixedTime, Params::default(), 1);
+    let straight_on = |sim: &Simulation, e: usize| {
+        let d = sim.net.links[e].reference.end_dir();
+        *g.exits.iter().find(|&&x| sim.net.links[x].reference.start_dir().dot(d) > 0.9).unwrap()
+    };
+    let routes: Vec<_> = g.entries.iter().map(|&e| vec![e, straight_on(&g.sim, e)]).collect();
+    let mut behind = Vec::new();
+    for r in &routes {
+        let lane = g.sim.net.links[r[0]].lanes[0];
+        let line = g.sim.net.lanes[lane].length - g.sim.net.lanes[lane].stop_back;
+        let first = g.sim.spawn_vehicle_at(VehicleClass::Car, r.clone(), lane, line - 0.5, 0.0);
+        let rear = line - 0.5 - g.sim.vehicles[first].driver.length;
+        behind.push(g.sim.spawn_vehicle_at(VehicleClass::Car, r.clone(), lane, rear - 1.0, 0.0));
+    }
+    for id in behind {
+        g.sim.vehicles[id].wait_time = 100.0;
+    }
+    g.sim.run_for(120.0);
+    assert_eq!(g.sim.stats.arrived, 8);
+}
+
+/// Two trucks have the right to go, and the path of each sweeps the end of
+/// the lane of the other: one of them goes first.
+#[test]
+fn two_trucks_do_not_wait_for_each_other() {
+    let new =
+        || scenarios::grid(1, 1, 120.0, NodeControl::Uncontrolled, vec![LaneSpec::road()], ControlMode::FixedTime, Params::default(), 1);
+    let net = new().sim.net;
+    let from = |c: usize| net.lanes[c].from_lane.unwrap();
+    let sweeps = |c: usize, lane: usize| net.lanes[c].swept.iter().any(|z| z.other == lane);
+    let turns: Vec<usize> = (0..net.lanes.len()).filter(|&c| net.lanes[c].is_connector()).collect();
+    let mut pairs = 0;
+    for &a in &turns {
+        for &b in turns.iter().filter(|&&b| b > a && sweeps(a, from(b)) && sweeps(b, from(a))) {
+            let mut g = new();
+            for c in [a, b] {
+                let l = &net.lanes[from(c)];
+                let to = net.lanes[net.lanes[c].to_lane.unwrap()].link.unwrap();
+                let id = g.sim.spawn_vehicle_at(VehicleClass::Truck, vec![l.link.unwrap(), to], from(c), l.length - l.stop_back - 0.5, 0.0);
+                g.sim.vehicles[id].plan_next = Some(c);
+                g.sim.vehicles[id].committed = Some(c);
+            }
+            g.sim.run_for(90.0);
+            assert_eq!(g.sim.stats.arrived, 2, "turns {a} and {b}");
+            assert_eq!(g.sim.stats.overlaps + g.sim.stats.conflict_overlaps, 0);
+            pairs += 1;
+        }
+    }
+    assert!(pairs > 0, "no such pair of turns");
+}

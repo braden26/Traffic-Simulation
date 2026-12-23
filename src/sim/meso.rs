@@ -502,9 +502,7 @@ impl Simulation {
         let dest = *v.route.last().unwrap();
         let key = hash_words(&[v.agent_key, self.tick, 0x3E50]);
         if let Some(r) = self.route_over(v.class.mask(), link, v.stop_ahead().filter(|&l| !self.link_closed(l)), dest, key) {
-            let v = &mut self.meso.links[link].queue[i].veh;
-            v.route = r;
-            v.route_idx = 0;
+            self.meso.links[link].queue[i].veh.set_route(r);
         }
     }
 
@@ -601,7 +599,7 @@ impl Simulation {
             if !l.allows(v.class.mask()) || used_lanes.contains(&q) {
                 continue;
             }
-            if self.lane_cost_for(v.class, &v.route, v.route_idx, q, None, 0).0 != 0 {
+            if self.lane_cost_for(v.class, &v.route, v.route_idx, q, None, 0, None).0 != 0 {
                 continue;
             }
             let s = (l.length - MESO_TAIL).max(v.driver.length + 0.5).min(l.length);
@@ -740,7 +738,7 @@ impl Simulation {
             let mut order: Vec<(i32, LaneId)> = lanes
                 .iter()
                 .filter(|&&q| self.net.lanes[q].allows(m.veh.class.mask()))
-                .map(|&q| (self.lane_cost_for(m.veh.class, &m.veh.route, m.veh.route_idx, q, None, 0).0, q))
+                .map(|&q| (self.lane_cost_for(m.veh.class, &m.veh.route, m.veh.route_idx, q, None, 0, None).0, q))
                 .collect();
             order.sort();
             'lanes: for (_, q) in order {

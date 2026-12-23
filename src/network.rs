@@ -693,17 +693,18 @@ impl Design {
     fn new(net: &Network, params: &Params) -> Design {
         let (tp, bp) = (&params.truck, &params.bus);
         let (len, width) = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
-        let poses =
-            net.lanes
-                .iter()
-                .map(|l| {
-                    if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
-                        swept_poses(&l.geom, len)
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect();
+        let poses = net
+            .lanes
+            .iter()
+            .map(|l| {
+                if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
+                    let lane = |q: Option<LaneId>| q.map(|q| &net.lanes[q].geom);
+                    swept_poses(&l.geom, lane(l.from_lane), lane(l.to_lane), len)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         Design { len, width, poses }
     }
 
@@ -718,15 +719,21 @@ impl Design {
 /// along `path`, front every 0.5 m or less from the start of the path to a
 /// length past its end. The body lies along the chord from the path point a
 /// length behind the front to the front (as drawn, see
-/// snapshot::vehicle_pose); the path is extended straight at both ends.
-fn swept_poses(path: &Polyline, len: f64) -> Vec<(Vec2, Vec2)> {
+/// snapshot::vehicle_pose). Before and after the path the ends of the body
+/// are on the lanes `before` and `after` (straight on past the far end of a
+/// short one). Not on the line through the last two points of the path: it
+/// is several degrees off the end of a curve, 1 m at the end of a long body.
+fn swept_poses(path: &Polyline, before: Option<&Polyline>, after: Option<&Polyline>, len: f64) -> Vec<(Vec2, Vec2)> {
     let total = path.length();
     let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
+    let (before, after) = (before.unwrap_or(path), after.unwrap_or(path));
     let at = |s: f64| -> Vec2 {
         if s < 0.0 {
-            path.point_at(0.0) + path.start_dir() * s
+            let t = before.length() + s;
+            before.point_at(t.max(0.0)) + before.start_dir() * t.min(0.0)
         } else if s > total {
-            path.point_at(total) + path.end_dir() * (s - total)
+            let (t, l) = (s - total, after.length());
+            after.point_at(t.min(l)) + after.end_dir() * (t - l).max(0.0)
         } else {
             path.point_at(s)
         }
@@ -743,7 +750,7 @@ fn swept_poses(path: &Polyline, len: f64) -> Vec<(Vec2, Vec2)> {
 /// True if two boxes (centre, unit axis, length, width) overlap (separating
 /// axis test; touching edges do not count).
 #[allow(clippy::too_many_arguments)]
-fn boxes_overlap(m1: Vec2, a1: Vec2, l1: f64, w1: f64, m2: Vec2, a2: Vec2, l2: f64, w2: f64) -> bool {
+pub(crate) fn boxes_overlap(m1: Vec2, a1: Vec2, l1: f64, w1: f64, m2: Vec2, a2: Vec2, l2: f64, w2: f64) -> bool {
     let d = m2 - m1;
     for axis in [a1, a1.perp_left(), a2, a2.perp_left()] {
         let r1 = (l1 / 2.0) * a1.dot(axis).abs() + (w1 / 2.0) * a1.perp_left().dot(axis).abs();

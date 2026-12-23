@@ -366,11 +366,13 @@ pub fn webster(lost_time: f64, flow_ratios: &[f64]) -> Option<(f64, Vec<f64>)> {
 pub struct Signals {
     pub controllers: Vec<Controller>,
     pub aspects: Vec<Aspect>,
+    /// Time (s) since the start of the green, by group (0 if not green).
+    green_for: Vec<f64>,
 }
 
 impl Signals {
     pub fn new(net: &Network) -> Self {
-        Self { controllers: Vec::new(), aspects: vec![Aspect::Red; net.signal_groups.len()] }
+        Self { controllers: Vec::new(), aspects: vec![Aspect::Red; net.signal_groups.len()], green_for: vec![0.0; net.signal_groups.len()] }
     }
 
     pub fn aspect(&self, g: GroupId) -> Aspect {
@@ -381,11 +383,20 @@ impl Signals {
         for c in &mut self.controllers {
             c.step(dt, demand, &mut self.aspects);
         }
+        for (t, a) in self.green_for.iter_mut().zip(&self.aspects) {
+            *t = if *a == Aspect::Green { *t + dt } else { 0.0 };
+        }
+    }
+
+    /// Time (s) since the start of the green of group `g` (0 if not green).
+    pub fn green_for(&self, g: GroupId) -> f64 {
+        self.green_for.get(g).copied().unwrap_or(0.0)
     }
 
     /// Ensure the aspect table covers all groups of the network.
     pub fn sync_groups(&mut self, net: &Network) {
         self.aspects.resize(net.signal_groups.len(), Aspect::Red);
+        self.green_for.resize(net.signal_groups.len(), 0.0);
     }
 }
 

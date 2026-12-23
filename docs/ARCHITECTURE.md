@@ -498,8 +498,8 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
   Demand 1.0 is 0.6 of the volume of a weekday midday of today
   (`VOLUME_CARRIED`, research doc 12), with the measured number of people on
-  foot. The network then holds about 4,700 vehicles after one hour and 5,900
-  after two hours (mean car speed 6 mph); at the full volume the queues grow
+  foot. The network then holds about 4,700 vehicles after one hour and 5,800
+  after two hours (mean car speed 5 mph); at the full volume the queues grow
   from the start.
   `examples/midtown_check.rs` compares a run with
   `data/midtown_targets.json`. Turn signs (`NetworkBuilder::ban_turn`): the

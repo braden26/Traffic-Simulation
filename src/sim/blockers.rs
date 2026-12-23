@@ -288,7 +288,7 @@ impl Simulation {
         let usual: Vec<(LaneId, i32)> = st
             .iter()
             .filter(|x| x.open)
-            .map(|x| (x.lane, self.lane_cost_for(v.class, &v.route, v.route_idx, x.lane, line, ns).0))
+            .map(|x| (x.lane, self.lane_cost_for(v.class, &v.route, v.route_idx, x.lane, line, ns, None).0))
             .filter(|u| u.1 < NO_WAY)
             .collect();
         // A driver that ends in a wrong lane takes another route from there.
@@ -412,9 +412,7 @@ impl Simulation {
         let Some(r) = self.route_over(v.class.mask(), cur, v.stop_ahead().filter(|&l| !self.link_closed(l)), dest, key) else {
             return false;
         };
-        let v = &mut self.vehicles[id];
-        v.route = r;
-        v.route_idx = 0;
+        self.vehicles[id].set_route(r);
         true
     }
 

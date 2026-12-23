@@ -42,13 +42,14 @@ passenger stops.
 
 | | First step | Now (demand 1.0) | Data |
 |---|---|---|---|
-| Mean speed of all cars, junctions included | 9.3 mph | 6.0 mph | 5.7 mph (taxi trips 11:00-14:00, doc 13) |
-| Median speed on the avenue parts | 11.0 mph | 7.0-7.2 mph | 4.9 mph |
-| Cars, trucks and buses per lane-km | 14.9 | 17.5 | - |
-| Avenue volumes / old counts | 0.83 | 0.50 | 0.77 |
-| Cross street volumes / old counts | 0.48 | 0.50 | 0.77 |
+| Mean speed of all cars, junctions included | 9.3 mph | 5.1 mph | 5.7 mph (taxi trips 11:00-14:00, doc 13) |
+| Median speed on the avenue parts | 11.0 mph | 5.2-5.5 mph | 4.9 mph |
+| Cars, trucks and buses per lane-km | 14.9 | 18.7 | - |
+| Avenue volumes / old counts | 0.83 | 0.40 | 0.77 |
+| Cross street volumes / old counts | 0.48 | 0.48 | 0.77 |
 
-What changed:
+What changed (with the lane choice of PR 37, which took the avenues from about
+7.1 to 5.4 mph and their volumes from 0.50 to 0.40):
 
 - **People on foot**: each avenue and street has its measured number of
   people (doc 13): about 45,000 people are on the streets at one time.
@@ -61,11 +62,11 @@ What changed:
 
 Open:
 
-- The speeds are near the data, but the streets carry only about two thirds of
-  the volume of today at these speeds. Probable causes: too few cars per green
+- The speeds are near the data, but the streets carry only 50-60 % of the
+  volume of today at these speeds. Probable causes: too few cars per green
   light where many turn, no bus lanes, no early walk signal (LPI).
 - At demand 1.0 the number of vehicles still grows slowly: about 4,700 after
-  one hour and 5,900 after two hours (fast model).
+  one hour and 5,800 after two hours (fast model).
 
 ## 4. Faults of the model that heavy traffic showed (corrected)
 

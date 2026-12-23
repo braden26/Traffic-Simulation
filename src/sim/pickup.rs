@@ -256,7 +256,7 @@ impl Simulation {
         let mut v = Vehicle::at_rest(class, driver, key, self.time);
         let mut last = Err("there is no destination".into());
         for d in dest_order(dests, &[self.seed, key, 0xADD0]) {
-            v.route = vec![d];
+            v.set_route(vec![d]);
             last = self.plan_vehicle(&v, at, false);
             match &last {
                 Ok(_) => break,
@@ -424,8 +424,7 @@ impl Simulation {
                 return Err(NO_ROOM.into());
             }
         }
-        v.route = route;
-        v.route_idx = 0;
+        v.set_route(route);
         // A truck lifted from its delivery (or before it) gives it up: it
         // would stand where it is put down, or plan a stop off its new route.
         v.delivery = None;
