@@ -472,9 +472,14 @@ fn rounded_corners(pts: &[Vec2], r: f64, step_deg: f64) -> Vec<Vec2> {
 ///   37th, 45th, 46th, 49th, 50th, 53rd and 54th St no turns between Third
 ///   and Sixth Avenue, except into Park Avenue. [V]
 /// - No left turn across oncoming traffic from the wide two-way streets
-///   (34th, 42nd, 57th); from 12th Avenue only at these three, with an own
-///   signal phase (`lead_left_phase`). [D: without a turn lane one waiting
-///   car blocks a through lane]
+///   (34th, 42nd, 57th). [D: without a turn lane one waiting car blocks a
+///   through lane]
+/// - From 12th Avenue left turns only southbound at 34th and 42nd Street,
+///   with an own lane and signal phase (`lead_left_phase`). [D: there are
+///   more (770 Eleventh Avenue FEIS, chapter 13), but the cars that turn
+///   from the street before into the left lane of the avenue fill it]
+/// - 57th Street at 12th Avenue: no left turn, either way (the same FEIS
+///   lists only right turns from 57th Street). [V]
 fn turn_bans(m: &mut Builder) {
     const THRU: [u32; 8] = [36, 37, 45, 46, 49, 50, 53, 54];
     let links: Vec<(NodeId, NodeId, LinkId)> = m.link_of.iter().map(|(&(a, c), &l)| (a, c, l)).collect();
@@ -498,7 +503,9 @@ fn turn_bans(m: &mut Builder) {
                 && ["5th Ave", "Madison Ave", "Lexington Ave"].iter().any(|v| is_ave(at.x, v));
             let wide = street.is_some_and(|s| matches!(s, 34 | 42 | 57));
             let on_twelfth = at.x < -1290.0 && d.y.abs() > 0.9;
-            let across = side > 0.0 && oncoming && ((d.x.abs() > 0.9 && wide) || (on_twelfth && (!wide || d.y > 0.0)));
+            let twelfth_left = d.y < 0.0 && matches!(street, Some(34 | 42));
+            let end_of_57th = at.x < -1290.0 && d.x < -0.9 && street == Some(57);
+            let across = side > 0.0 && (end_of_57th || oncoming && ((d.x.abs() > 0.9 && wide) || (on_twelfth && !twelfth_left)));
             if thru || across {
                 bans.push((l, out, across));
             }
@@ -515,8 +522,8 @@ fn turn_bans(m: &mut Builder) {
     // The left turns from 12th Avenue have their own lane.
     for &(a, n, l) in &links {
         let (from, at) = (m.b.node_pos(a), m.b.node_pos(n));
-        let wide = STREETS.iter().any(|s| matches!(s.0, 34 | 42 | 57) && (s.1 - at.y).abs() < 1.0);
-        if at.x < -1290.0 && wide && (at - from).normalized().y < -0.9 {
+        let turns = STREETS.iter().any(|s| matches!(s.0, 34 | 42) && (s.1 - at.y).abs() < 1.0);
+        if at.x < -1290.0 && turns && (at - from).normalized().y < -0.9 {
             m.b.far_turn_lane(l);
         }
     }
@@ -959,10 +966,14 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         first: 360.0,
         select: false,
     });
-    // M57: 12th Ave (from the north) - 57th St - east end, and back.
+    // M57: 11th Ave (from the north, West End Ave) - 57th St - east end, and
+    // back to 12th Ave.
     plans.push(BusPlan {
         name: "M57 east".into(),
-        nodes: along(vec![stub_node(north_stub[0].0, true)], along(street_chain(j57, true), vec![stub_node(e57.1, false)])),
+        nodes: along(
+            vec![stub_node(north_stub[1].0, true)],
+            along(street_chain(j57, true).into_iter().skip_while(|&n| Some(n) != grid[1][j57]).collect(), vec![stub_node(e57.1, false)]),
+        ),
         headway: 600.0,
         first: 90.0,
         select: false,
@@ -1210,17 +1221,18 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     // its measured number of people (`AVENUE_WALKERS`, `street_walkers`).
     let corners = CornerIndex::new(&sim.net, &corner_walk_nodes);
     let mut walks: Vec<(usize, usize, f64)> = Vec::new();
+    // Each point: place, people per hour, and whether the block after it exists.
     for i in 0..ni {
-        let line: Vec<(Vec2, f64)> =
-            (0..nj).filter(|&j| grid[i][j].is_some()).map(|j| (Vec2::new(avenue_x(i, j), y(j)), AVENUE_WALKERS[i])).collect();
-        corners.straight_walks(&line, WALK_BLOCKS_AVENUE, &mut walks);
+        let goes_on = |j: usize| ave_blocks[i].get(j).is_some_and(|b| b.is_some());
+        let point = |j: usize| grid[i][j].map(|_| (Vec2::new(avenue_x(i, j), y(j)), AVENUE_WALKERS[i], goes_on(j)));
+        corners.straight_walks(&(0..nj).filter_map(point).collect::<Vec<_>>(), WALK_BLOCKS_AVENUE, &mut walks);
     }
-    let broadway = |num: u32, x: f64| (Vec2::new(x, y(street_index(num))), BROADWAY_WALKERS);
-    corners.straight_walks(&BROADWAY_NORTH.map(|(s, x)| broadway(s, x)), WALK_BLOCKS_AVENUE, &mut walks);
+    let broadway = |(num, x): (u32, f64)| (Vec2::new(x, y(street_index(num))), BROADWAY_WALKERS, true);
+    corners.straight_walks(&BROADWAY_NORTH.map(broadway), WALK_BLOCKS_AVENUE, &mut walks);
     for (j, st) in STREETS.iter().enumerate() {
-        let line: Vec<(Vec2, f64)> =
-            (0..ni).filter(|&i| grid[i][j].is_some()).map(|i| (Vec2::new(avenue_x(i, j), y(j)), street_walkers(st.0, i))).collect();
-        corners.straight_walks(&line, WALK_BLOCKS_STREET, &mut walks);
+        let goes_on = |i: usize| st_blocks[j].get(i).is_some_and(|b| b.is_some());
+        let point = |i: usize| grid[i][j].map(|_| (Vec2::new(avenue_x(i, j), y(j)), street_walkers(st.0, i), goes_on(i)));
+        corners.straight_walks(&(0..ni).filter_map(point).collect::<Vec<_>>(), WALK_BLOCKS_STREET, &mut walks);
     }
     for (a, c, per_hour) in walks {
         sim.add_ped_flow(a, c, k * per_hour, 0.0, until);
@@ -1253,10 +1265,18 @@ impl<'a> CornerIndex<'a> {
     }
 
     /// Adds walks (from, to, per hour) along a line of junctions, each with
-    /// the people per hour of the block after it: both sidewalks, both ways,
-    /// `blocks` blocks long, one start at each junction. Walks that start or
-    /// end outside the line are cut at its ends.
-    fn straight_walks(&self, line: &[(Vec2, f64)], blocks: usize, out: &mut Vec<(usize, usize, f64)>) {
+    /// the people per hour of the block after it and whether that block
+    /// exists: both sidewalks, both ways, `blocks` blocks long, one start at
+    /// each junction. Walks that start or end outside the line are cut at its
+    /// ends. So are those at a missing block (the Park Avenue Viaduct, Grand
+    /// Central Terminal): else they lead around it, over the next avenue.
+    fn straight_walks(&self, line: &[(Vec2, f64, bool)], blocks: usize, out: &mut Vec<(usize, usize, f64)>) {
+        for part in line.split_inclusive(|p| !p.2) {
+            self.unbroken_walks(part, blocks, out);
+        }
+    }
+
+    fn unbroken_walks(&self, line: &[(Vec2, f64, bool)], blocks: usize, out: &mut Vec<(usize, usize, f64)>) {
         let n = line.len();
         if n < 2 {
             return;
@@ -1348,4 +1368,36 @@ fn lead_left_phase(net: &mut crate::network::Network, c: &mut Controller, main: 
 /// Midtown Manhattan at normal demand.
 pub fn midtown(params: Params, seed: u64, until: f64) -> DemoCity {
     midtown_scaled(params, seed, until, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::walk_path;
+
+    #[test]
+    fn walks_lead_straight_along_their_street() {
+        // A walk around a missing block, or around a road that nobody can
+        // cross, puts its people on the crossings of the next avenue.
+        let sim = midtown(Params::default(), 1, 1.0).sim;
+        let net = &sim.net;
+        let along_a_street = sim.ped_flows.iter().filter(|f| f.2 * 3600.0 > 10.5);
+        let mut walks = 0;
+        for &(a, b, ..) in along_a_street {
+            let way = walk_path(net, a, b).expect("a walk along a street has a way");
+            let length: f64 = way.iter().map(|&e| net.walk_edges[e].geom.length()).sum();
+            let (from, to) = (net.walk_nodes[a].pos, net.walk_nodes[b].pos);
+            let straight = from.distance(to);
+            assert!(length < 1.2 * straight + 30.0, "{length:.0} m for {straight:.0} m, from {from:?} to {to:?}");
+            walks += 1;
+        }
+        assert!(walks > 1000, "{walks} walks");
+        // Every crossing is joined to the sidewalks.
+        for cr in &net.crossings {
+            let e = &net.walk_edges[cr.walk_edge];
+            for end in [e.a, e.b] {
+                assert!(net.walk_nodes[end].edges.len() > 1, "crossing {} ends nowhere", cr.id);
+            }
+        }
+    }
 }
