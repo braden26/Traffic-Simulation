@@ -20,11 +20,19 @@
 
 use crate::car_following::time_to_cover;
 use crate::lane_sim::QUEUE_SPEED;
-use crate::network::{ConflictKind, CrossingControl, LaneId, NodeControl, PathRef, Sign, Turn};
+use crate::network::{modes, Conflict, ConflictKind, CrossingControl, LaneId, NodeControl, PathRef, Sign, Turn};
 use crate::rng::{keyed_u01, stream};
 use crate::signals::Aspect;
 use crate::sim::{Occ, Simulation};
-use crate::vehicle::VehicleId;
+use crate::vehicle::{VehicleClass, VehicleId};
+
+/// A turning car that waits for people on the crosswalk of its exit road
+/// stops this far (m) before it [D].
+const WAIT_BEFORE_CROSSING: f64 = 1.0;
+/// Slower than this (m/s) a car in the junction after its green has waited.
+const SLOW_IN_JUNCTION: f64 = 3.0;
+/// Least way (m) into the junction for that: with less it waits at the line.
+const LEAST_ADVANCE: f64 = 2.0;
 
 /// Distance (m) up to which a stopped priority vehicle before a merge
 /// counts as queued for the shared lane.
@@ -116,7 +124,7 @@ impl Simulation {
         if d_out <= 0.0 {
             return None; // already past the zone
         }
-        let vmax = v.driver.desired_speed(self.net.lanes[c].speed_limit).max(v.v);
+        let vmax = v.driver.desired_speed(self.net.lanes[c].limit_for(v.class)).max(v.v);
         let a = v.driver.idm_a;
         let t_in = if d_in <= 0.0 { 0.0 } else { time_to_cover(d_in, v.v, if fast { a } else { 0.5 * a }, vmax) };
         // The exit time is always the slow estimate (conservative).
@@ -668,7 +676,7 @@ impl Simulation {
         // own entry time (now + time to the line), not on the commit time.
         let yields_vehicles = conn.gap.is_some() || yield_all;
         let gap = conn.gap.unwrap_or(jp.minor_near_turn);
-        let t_line = time_to_cover(d.max(0.0), v.v, v.driver.idm_a, v.driver.desired_speed(conn.speed_limit).max(v.v));
+        let t_line = time_to_cover(d.max(0.0), v.v, v.driver.idm_a, v.driver.desired_speed(conn.limit_for(v.class)).max(v.v));
         if yields_vehicles && self.time + t_line - self.conn_last_entry[c] < gap.t_f * v.driver.tc_factor {
             return false;
         }
@@ -738,6 +746,15 @@ impl Simulation {
                             && !other_group.is_some_and(|g| self.signals.aspect(g) != Aspect::Green)
                             && self.dist_to_connector(u, o).is_some_and(|d| d > 0.0 && d < 3.0 + self.net.lanes[w.lane].stop_back)
                             && self.exit_room(u, o).is_some()
+                        {
+                            return false;
+                        }
+                        // One that waited in the junction for people until the
+                        // end of its green leaves first.
+                        if other_group.is_some_and(|g| self.signals.aspect(g).is_red())
+                            && w.v < SLOW_IN_JUNCTION
+                            && w.lane == o
+                            && self.vehicle_window(u, o, k.other_begin, k.other_end, true).is_some()
                         {
                             return false;
                         }
@@ -816,7 +833,7 @@ impl Simulation {
                     }
                 }
                 PathRef::Crossing(x) => {
-                    if !self.crossing_clear_for_vehicle(id, x, k.other_begin, k.other_end, &mine, k.i_yield) {
+                    if !self.crossing_clear_for_vehicle(id, x, k, &mine, k.i_yield) && !self.can_wait_at_crossing(id, c, k) {
                         return false;
                     }
                 }
@@ -835,8 +852,50 @@ impl Simulation {
         self.net.lanes[a].conflicts.iter().any(|k| k.other == PathRef::Lane(b))
     }
 
+    /// A driver who turns may go up to the crosswalk of the exit road and wait
+    /// there for a gap between the people: the car is clear of them, no other
+    /// car waits there, and it is in nobody's way.
+    fn can_wait_at_crossing(&self, id: VehicleId, c: LaneId, k: &Conflict) -> bool {
+        let v = &self.vehicles[id];
+        let conn = &self.net.lanes[c];
+        let front = k.my_begin - WAIT_BEFORE_CROSSING;
+        if v.class != VehicleClass::Car || !k.i_yield || conn.signal_group.is_none() || conn.turn == Turn::Straight || front < LEAST_ADVANCE
+        {
+            return false;
+        }
+        if self.occ[c].iter().any(|o| o.veh != id && !o.diverge) {
+            return false;
+        }
+        conn.conflicts.iter().all(|q| {
+            let PathRef::Lane(o) = q.other else { return true };
+            let l = &self.net.lanes[o];
+            q.my_begin > front
+                || l.signal_group.is_some_and(|g| self.signals.aspect(g).is_red())
+                || (l.modes & modes::MOTOR == 0 && self.users_of_connector(o).is_empty())
+        })
+    }
+
+    /// Vehicle `id` on its way through connector `c`, with the crosswalk of
+    /// conflict `k` still `dist` metres ahead: must it wait for people there?
+    pub(crate) fn waits_for_people(&self, id: VehicleId, k: &Conflict, dist: f64) -> bool {
+        let PathRef::Crossing(x) = k.other else { return false };
+        let v = &self.vehicles[id];
+        if !k.i_yield || v.emergency || self.net.crossings[x].control != CrossingControl::Signal || dist <= 0.0 {
+            return false;
+        }
+        // Too late to stop.
+        if v.v * v.v / (2.0 * dist) > v.driver.idm_b {
+            return false;
+        }
+        let vmax = v.driver.desired_speed(self.net.lanes[v.lane].limit_for(v.class)).max(v.v);
+        let time = |d: f64| time_to_cover(d, v.v, v.driver.idm_a, vmax);
+        let mine = Window { t_in: time(dist), t_out: time(dist + k.my_end - k.my_begin + v.driver.length) };
+        !self.crossing_clear_for_vehicle(id, x, k, &mine, true)
+    }
+
     /// Vehicle permission with respect to pedestrians on one crossing.
-    pub(crate) fn crossing_clear_for_vehicle(&self, id: VehicleId, x: usize, b: f64, e: f64, mine: &Window, veh_yields: bool) -> bool {
+    pub(crate) fn crossing_clear_for_vehicle(&self, id: VehicleId, x: usize, k: &Conflict, mine: &Window, veh_yields: bool) -> bool {
+        let (b, e) = k.crossing_part(self.vehicles[id].class);
         let h = self.params.junction.conflict_headway;
         let cr = &self.net.crossings[x];
         let walk_green = cr.signal_group.is_some_and(|g| self.signals.aspect(g) == Aspect::Green);

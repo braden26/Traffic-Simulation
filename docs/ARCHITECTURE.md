@@ -291,6 +291,20 @@ A vehicle stopped behind a courtesy gap of 1 m or less is not held by it.
 Safety nets in `path_accel` stop a vehicle before any conflict area that is
 occupied, or that a committed user of the other path reaches first.
 
+Turns through people: on a crossing, a car has its own, smaller part
+(`Conflict::car_zone`); trucks, buses and trams use the part of the longest
+body. At a signal a turning car may go up to the crosswalk of the exit road
+and wait there for a gap (`Simulation::can_wait_at_crossing`), if it is alone
+on its connector and in nobody's way. People with WALK do not wait for a
+turning vehicle that can still stop. The side street waits until such a car
+has left. Cars turn at 3.4 (tight) to 2.0 m/s2 (wide) (`JunctionParams::turn_speed`),
+long vehicles at the lower value (`Lane::limit_for`).
+
+Turn lanes (`LaneSpec::with_bay`): a lane that is open only for its last
+metres before the junction (`Lane::opens`) and only for turns. No connector
+leads into it, and drivers change into it. Without a turn it is a parking
+lane. The views draw it as a lane along the whole road.
+
 Swept paths (`Lane::swept`, `src/sim/swept.rs`): on a tight turn the middle
 of a long body cuts the inside of the curve, into the opposite lane or over
 a stop line, further than the conflict areas (lane widths) reach. At build

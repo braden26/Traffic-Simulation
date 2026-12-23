@@ -493,7 +493,7 @@ impl Simulation {
                 continue;
             }
             let lanes = &self.net.links[link].lanes;
-            let total: f64 = lanes.iter().map(|&q| self.net.lanes[q].length).sum();
+            let total: f64 = lanes.iter().map(|&q| self.net.lanes[q].length - self.net.lanes[q].opens).sum();
             let micro: f64 =
                 lanes.iter().flat_map(|&q| self.occ[q].iter()).filter(|o| o.main).map(|o| o.len + self.vehicles[o.veh].driver.idm_s0).sum();
             let ml = &self.meso.links[link];
@@ -614,7 +614,7 @@ impl Simulation {
             if self.lane_cost_for(v.class, &v.route, v.route_idx, q, None, 0, None).0 != 0 {
                 continue;
             }
-            let s = (l.length - MESO_TAIL).max(v.driver.length + 0.5).min(l.length);
+            let s = (l.length - MESO_TAIL).max(l.opens + v.driver.length + 0.5).min(l.length);
             if let Some((speed, gap)) = self.meso_gap(v, q, s) {
                 if best.is_none_or(|b| gap > b.0) {
                     best = Some((gap, q, s, speed));
@@ -758,7 +758,10 @@ impl Simulation {
             order.sort();
             'lanes: for (_, q) in order {
                 let len = self.net.lanes[q].length;
-                let lo = m.veh.driver.length + 0.5;
+                let lo = self.net.lanes[q].opens + m.veh.driver.length + 0.5;
+                if lo > len {
+                    continue;
+                }
                 // (At the stop line: past it, a long truck that turns can
                 // need the room.)
                 let hi = (len - self.net.lanes[q].stop_back.max(1.0)).max(lo);

@@ -169,7 +169,7 @@ impl Simulation {
         let side = self.lane_cost(id, lane).1;
         let fits = |n: &LaneId| {
             let n = &self.net.lanes[*n];
-            n.allows(modes::CAR) && l.width + n.width >= 2.0 * CAR_WIDTH + WIDTH + 2.0 * SIDE_ROOM
+            n.allows(modes::CAR) && n.is_full() && l.width + n.width >= 2.0 * CAR_WIDTH + WIDTH + 2.0 * SIDE_ROOM
         };
         let order = if side < 0 { [l.outer, l.inner] } else { [l.inner, l.outer] };
         order.into_iter().flatten().find(fits)
@@ -491,7 +491,7 @@ impl Simulation {
         conn.conflicts.iter().all(|k| {
             let Some(mine) = self.vehicle_window(id, c, k.my_begin, k.my_end, true) else { return true };
             match k.other {
-                PathRef::Crossing(x) => self.crossing_clear_for_vehicle(id, x, k.other_begin, k.other_end, &mine, false),
+                PathRef::Crossing(x) => self.crossing_clear_for_vehicle(id, x, k, &mine, false),
                 PathRef::Lane(o) => self.users_of_connector(o).into_iter().filter(|&u| u != id).all(|u| {
                     let w = &self.vehicles[u];
                     // Behind me in the other lane of the gap: it waits for me.

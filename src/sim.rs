@@ -680,7 +680,7 @@ impl Simulation {
         let mut best: Option<(i32, LaneId, f64)> = None;
         for &lane in &self.net.links[link].lanes {
             let l = &self.net.lanes[lane];
-            if !l.allows(m) || used.contains(&lane) {
+            if !l.allows(m) || !l.is_full() || used.contains(&lane) {
                 continue;
             }
             // Free space at the lane start.
@@ -1177,7 +1177,7 @@ impl Simulation {
         let d = &v.driver;
         let mut p: Idm = d.idm();
         let speed = v.v;
-        let mut v0 = d.desired_speed(self.net.lanes[lane0].speed_limit);
+        let mut v0 = d.desired_speed(self.net.lanes[lane0].limit_for(v.class));
         // Grade and tunnel (doc 09 Section 2): a longer time gap for drivers;
         // on an upgrade, less power for acceleration (motor vehicles) or a
         // lower speed (riders).
@@ -1267,7 +1267,7 @@ impl Simulation {
             let l = &self.net.lanes[lane];
             // Lower speed limit ahead (e.g. a turn): brake in time with about 0.6 b.
             if !first {
-                slow_to(d.desired_speed(l.speed_limit), base, &mut acc);
+                slow_to(d.desired_speed(l.limit_for(v.class)), base, &mut acc);
             }
             // Vehicle leader in this lane.
             if !found {
@@ -1349,7 +1349,11 @@ impl Simulation {
                     if first && pos0 > c.my_begin {
                         continue;
                     }
-                    if self.path_occupied(c.other, c.other_begin, c.other_end, id) || self.conflict_first_user_other(id, lane, c) {
+                    let (from, to) = match c.other {
+                        PathRef::Lane(_) => (c.other_begin, c.other_end),
+                        PathRef::Crossing(_) => c.crossing_part(v.class),
+                    };
+                    if self.path_occupied(c.other, from, to, id) || self.conflict_first_user_other(id, lane, c) {
                         // A rider beside the lane centre reaches the zone
                         // earlier in a turn than the centre line does.
                         let margin = 0.5 + if v.class.is_micro() { 0.5 * lat.abs() } else { 0.0 };
@@ -1366,6 +1370,8 @@ impl Simulation {
                             }
                         }
                         emit_stop(base + stop, margin, &mut acc);
+                    } else if lane == lane0 && self.waits_for_people(id, c, base + c.my_begin - 0.5) {
+                        emit_stop(base + c.my_begin, 1.0, &mut acc);
                     }
                 }
             }
@@ -1389,7 +1395,10 @@ impl Simulation {
                 }
                 match next {
                     None => {
-                        emit_stop(base + l.length, 0.5, &mut acc);
+                        // (No lane from here leads on.)
+                        let line = l.length - l.stop_back;
+                        let line = if first && pos0 > line { l.length.min(pos0 + 0.5 + speed * speed / (2.0 * p.b)) } else { line };
+                        emit_stop(base + line, 0.5, &mut acc);
                         break;
                     }
                     Some(c) => {

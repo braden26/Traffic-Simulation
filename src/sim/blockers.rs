@@ -191,7 +191,8 @@ impl Simulation {
                 .collect();
             on.sort_by(|a, b| a.0.total_cmp(&b.0));
             any |= !on.is_empty();
-            let mut start = from;
+            let opens = self.net.lanes[q].opens;
+            let mut start = if opens > 0.0 { from.max(self.net.map_pos(q, opens, reference)) } else { from };
             for (rear, front) in on {
                 if rear > start {
                     out.push(Stretch { lane: q, start, end: rear, open: false });
@@ -306,7 +307,11 @@ impl Simulation {
         let l = &self.net.lanes[v.lane];
         let own = self.way_cost(st, v.lane, v.s, room, &goal)?;
         let mut out = vec![(v.lane, own)];
-        for n in [l.inner, l.outer].into_iter().flatten().filter(|&n| self.net.lanes[n].allows(v.class.mask())) {
+        for n in [l.inner, l.outer]
+            .into_iter()
+            .flatten()
+            .filter(|&n| self.net.lanes[n].allows(v.class.mask()) && self.net.lanes[n].opens <= v.s - v.driver.length)
+        {
             let cost = self.way_cost(st, n, v.s, room, &goal).unwrap_or(NO_WAY);
             // Into a lane that is blocked further on only as a step on the way.
             let through = st.iter().any(|x| x.lane == n && x.start <= v.s && goal(x, v.s).is_some());

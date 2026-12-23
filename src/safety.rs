@@ -85,9 +85,11 @@ impl Simulation {
                         }
                     }
                     PathRef::Crossing(x) => {
-                        if let Some(p) = self.crossing_occ[x]
-                            .iter()
-                            .find(|p| p.on && p.s + p.radius > k.other_begin + 0.1 && p.s - p.radius < k.other_end - 0.1)
+                        // (The largest of the zones of those inside.)
+                        let zones = inside.iter().map(|&u| k.crossing_part(self.vehicles[u].class));
+                        let (from, to) = zones.fold((f64::INFINITY, f64::NEG_INFINITY), |z, q| (z.0.min(q.0), z.1.max(q.1)));
+                        if let Some(p) =
+                            self.crossing_occ[x].iter().find(|p| p.on && p.s + p.radius > from + 0.1 && p.s - p.radius < to - 0.1)
                         {
                             pc += 1;
                             if std::env::var_os("TS_DEBUG").is_some() {
