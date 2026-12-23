@@ -40,8 +40,8 @@ fn run(people: f64, in_lanes: usize, out_lanes: usize, green: f64) -> (f64, f64,
         })
         .unwrap();
     let clear: Vec<f64> = (0..c.phases.len()).map(|i| c.phase_clearance(i)).collect();
-    for i in 0..c.phases.len() {
-        c.phases[i].green = if i == main { green } else { 80.0 - green } - clear[i];
+    for (i, (phase, clear)) in c.phases.iter_mut().zip(&clear).enumerate() {
+        phase.green = if i == main { green } else { 80.0 - green } - clear;
     }
     let g: Vec<(f64, f64)> = c.phases.iter().enumerate().map(|(i, p)| (p.green, c.phase_clearance(i))).collect();
     let cycle = c.cycle_time();
@@ -70,7 +70,7 @@ fn run(people: f64, in_lanes: usize, out_lanes: usize, green: f64) -> (f64, f64,
 
 fn main() {
     let only = std::env::args().nth(1).and_then(|a| a.parse::<f64>().ok());
-    // (road, entry lanes, exit lanes, green with its clearance, HCM range)
+    // (road, entry lanes, exit lanes, green with its clearance)
     let cases = [("avenue into street", 4, 1, 47.0), ("avenue into street", 4, 2, 47.0), ("street into avenue", 1, 4, 33.0)];
     for people in [0.0, 500.0, 1000.0, 1500.0, 2500.0, 4000.0] {
         if only.is_some_and(|o| o != people) {

@@ -38,6 +38,18 @@ const ADDRESS_STREAM: u64 = 0x4144_4452;
 /// Midtown East) [D].
 const STOPS_IN_LANE: f64 = 0.6;
 
+/// Distance (m) to the next point that a driver tries for a passenger stop.
+const NEXT_SPOT: f64 = 10.0;
+
+/// Where on a lane of length `len` the front of a vehicle of length `own`
+/// stops (first and last point): a bus or truck that comes behind has room on
+/// the link (else it stands in the junction and cannot change lanes), and a
+/// driver who turns at the end of the street has room to come back into the
+/// kerb lane. [D]
+fn spots(len: f64, own: f64) -> (f64, f64) {
+    ((0.3 * len).max(own + ENTRY_ROOM), (0.7 * len).min(len - ROOM_AFTER))
+}
+
 impl Simulation {
     /// Share (0-1) of trucks that double-park once for a delivery.
     pub fn set_kerb_deliveries(&mut self, share: f64) {
@@ -120,12 +132,7 @@ impl Simulation {
         if rng.unit() >= if by_address { STOPS_IN_LANE } else { share } || (by_address && via.is_none()) {
             return;
         }
-        // Where on a lane of length `len` the front stops: a bus or truck
-        // that comes behind has room on the link (else it stands in the
-        // junction and cannot change lanes), and a driver who turns at the
-        // end of the street has room to come back into the kerb lane. [D]
         let own = v.driver.length;
-        let spots = |len: f64| ((0.3 * len).max(own + ENTRY_ROOM), (0.7 * len).min(len - ROOM_AFTER));
         // Links of the route, not the first or the last, with room (none
         // for a route of one or two links).
         let inner = v.route.get(1..v.route.len().saturating_sub(1)).unwrap_or(&[]);
@@ -136,7 +143,7 @@ impl Simulation {
             .filter(|&l| {
                 let lanes = &self.net.links[l].lanes;
                 lanes.iter().filter(|&&q| self.net.lanes[q].allows(mask)).count() >= min_lanes && self.net.lanes[lanes[0]].allows(mask) && {
-                    let (from, to) = spots(self.net.lanes[lanes[0]].length);
+                    let (from, to) = spots(self.net.lanes[lanes[0]].length, own);
                     from <= to
                 }
             })
@@ -146,7 +153,7 @@ impl Simulation {
         }
         let link = cands[(rng.unit() * cands.len() as f64) as usize % cands.len()];
         let len = self.net.lanes[self.net.links[link].lanes[0]].length;
-        let (from, to) = spots(len);
+        let (from, to) = spots(len, own);
         let s = rng.uniform(from, to);
         let z = rng.normal();
         let (median, sigma, max) = match self.vehicles[id].class {
@@ -193,6 +200,13 @@ impl Simulation {
                         continue;
                     }
                     if (v.lane != kerb && v.s > d.s - 15.0) || v.s > d.s + 2.0 {
+                        // A car that is not in the kerb lane in time takes a
+                        // point further on, while there is room.
+                        let to = spots(self.net.lanes[kerb].length, v.driver.length).1;
+                        if v.class == VehicleClass::Car && v.lc_from.is_none() && d.s + NEXT_SPOT <= to {
+                            self.vehicles[id].delivery.as_mut().unwrap().s += NEXT_SPOT;
+                            continue;
+                        }
                         // Not in the kerb lane 15 m before the point (it
                         // changes lanes towards it until then), or past the
                         // point: no stop.

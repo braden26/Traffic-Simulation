@@ -2,7 +2,10 @@
 //! (`data/midtown_targets.json`): vehicles per hour at 44 count places and
 //! speeds on the avenues, and prints the density and the speed spread.
 //!
-//! cargo run --release --example midtown_check -- [demand_scale] [warm_up_s] [seconds] [seed]
+//! cargo run --release --example midtown_check -- [demand_scale] [warm_up_s] [seconds] [seed] [passenger_stop_share] [meso]
+//!
+//! With `meso`, all but one block runs in the fast model. The volumes and
+//! speeds are then those of that block only; compare the trips.
 
 use std::collections::HashMap;
 use traffic_sim::geom::Vec2;

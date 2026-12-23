@@ -11,7 +11,6 @@
 use super::Simulation;
 use crate::network::{modes, LaneId, LinkId, ModeMask};
 use crate::rng::hash_words;
-use crate::routing::route;
 use crate::vehicle::{VehicleClass, VehicleId};
 
 /// Room (m) a driver needs to change lanes between two blockers in different
@@ -410,7 +409,7 @@ impl Simulation {
         let cur = v.current_link();
         let dest = *v.route.last().unwrap();
         let key = hash_words(&[v.agent_key, self.tick, salt]);
-        let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), cur, dest, self.seed, key) else {
+        let Some(r) = self.route_over(v.class.mask(), cur, v.stop_ahead().filter(|&l| !self.link_closed(l)), dest, key) else {
             return false;
         };
         let v = &mut self.vehicles[id];

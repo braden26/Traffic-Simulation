@@ -35,7 +35,6 @@ use super::{Simulation, SPAWN_MIN_GAP, SPAWN_TIME_GAP};
 use crate::geom::Vec2;
 use crate::network::{LaneId, LinkId, PathRef, Sign, Turn};
 use crate::rng::hash_words;
-use crate::routing::route;
 use crate::vehicle::{Vehicle, VehicleId};
 use std::collections::VecDeque;
 
@@ -502,7 +501,7 @@ impl Simulation {
         }
         let dest = *v.route.last().unwrap();
         let key = hash_words(&[v.agent_key, self.tick, 0x3E50]);
-        if let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), link, dest, self.seed, key) {
+        if let Some(r) = self.route_over(v.class.mask(), link, v.stop_ahead().filter(|&l| !self.link_closed(l)), dest, key) {
             let v = &mut self.meso.links[link].queue[i].veh;
             v.route = r;
             v.route_idx = 0;

@@ -324,6 +324,12 @@ impl Vehicle {
     pub fn is_last_link(&self) -> bool {
         self.route_idx + 1 >= self.route.len()
     }
+    /// The link of a planned stop (delivery or passengers) that is still
+    /// ahead: a new route leads over it.
+    pub fn stop_ahead(&self) -> Option<LinkId> {
+        self.delivery.as_ref().filter(|d| d.until.is_none() && self.route[self.route_idx + 1..].contains(&d.link)).map(|d| d.link)
+    }
+
     /// Stopped for a kerb delivery.
     pub fn delivering(&self) -> bool {
         self.delivery.as_ref().is_some_and(|d| d.until.is_some())

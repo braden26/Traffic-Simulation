@@ -567,6 +567,11 @@ const QMT_VOLUME: [f64; 2] = [1350.0, 1050.0];
 /// 11 % off (MTA, January 2026): x 0.76. The volumes at the north edge and of
 /// the tunnels are of 2024: x 0.89. [V, one value for all is D]
 const VOLUME_OF_TODAY: f64 = 0.77;
+/// Part of that volume that the streets of the model carry for two hours or
+/// more. With the full volume and the real number of people on foot, the
+/// queues grow without end [open: why real streets carry more; see
+/// docs/research/12-midtown-traffic-calibration.md].
+const VOLUME_CARRIED: f64 = 0.6;
 /// Weight of a trip that stays on its avenue, against 1 for other trips
 /// ahead (fitted to the counts on avenues and cross streets). [D]
 const SAME_AVENUE_WEIGHT: f64 = 6.0;
@@ -604,8 +609,8 @@ const PASSENGER_STOP_SHARE: f64 = 0.7;
 pub const DOUBLE_PARK_SHARE: f64 = 0.4;
 
 /// Midtown Manhattan with all road and pedestrian demand multiplied by
-/// `demand_scale` (1.0 = normal weekday midday, about 16,000 vehicles
-/// per hour into the area). Transit timetables do not change.
+/// `demand_scale` (1.0 = normal weekday midday: the most traffic that
+/// does not make queues that grow, see `VOLUME_CARRIED`). Transit timetables do not change.
 pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
     assert!(demand_scale >= 0.0, "demand_scale must not be negative");
     // New York City: no turn on red (NYC Traffic Rules 4-03(a)(2)).
@@ -614,6 +619,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     // trailers keep to through truck routes) [D]: 6.5-10 m, mean 8 m.
     params.truck.length = crate::params::Normal::new(8.0, 1.0, 6.5, 10.0);
     let k = demand_scale;
+    let kv = k * VOLUME_OF_TODAY * VOLUME_CARRIED;
     let (ni, nj) = (AVENUES.len(), STREETS.len());
     let ave_blocks: Vec<Vec<Option<Block>>> = AVENUES.iter().map(|a| expand(a.blocks)).collect();
     let st_blocks: Vec<Vec<Option<Block>>> = STREET_BLOCKS.iter().map(|s| expand(s)).collect();
@@ -1160,8 +1166,8 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         // pickups and vans 57 %, taxis and for-hire vehicles 36 % of entries,
         // so trucks, buses and motorcycles share the other 7 % [D].
         for (&x, &rate) in exits.iter().zip(row) {
-            flows.push((VehicleClass::Car, e, x, (1.0 - TRUCK_SHARE) * k * VOLUME_OF_TODAY * rate));
-            flows.push((VehicleClass::Truck, e, x, TRUCK_SHARE * k * VOLUME_OF_TODAY * rate));
+            flows.push((VehicleClass::Car, e, x, (1.0 - TRUCK_SHARE) * kv * rate));
+            flows.push((VehicleClass::Truck, e, x, TRUCK_SHARE * kv * rate));
         }
     }
     // Bicycles: from avenue and street entries with bike access to exits with
@@ -1196,7 +1202,6 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
     // avenues and streets, both sides and both ways, so that each block has
     // its measured number of people (`AVENUE_WALKERS`, `street_walkers`).
     let corners = CornerIndex::new(&sim.net, &corner_walk_nodes);
-    let kp = k * std::env::var("XPED").map_or(1.0, |s| s.parse::<f64>().unwrap());
     let mut walks: Vec<(usize, usize, f64)> = Vec::new();
     for i in 0..ni {
         let line: Vec<(Vec2, f64)> =
@@ -1211,7 +1216,7 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
         corners.straight_walks(&line, WALK_BLOCKS_STREET, &mut walks);
     }
     for (a, c, per_hour) in walks {
-        sim.add_ped_flow(a, c, kp * per_hour, 0.0, until);
+        sim.add_ped_flow(a, c, k * per_hour, 0.0, until);
     }
     let w = walk_nodes.len();
     for q in 0..w {

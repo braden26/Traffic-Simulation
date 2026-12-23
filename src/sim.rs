@@ -577,18 +577,22 @@ impl Simulation {
         }
     }
 
+    /// Route from one link to another, by way of link `via` if any.
+    pub(crate) fn route_over(&self, m: ModeMask, from: LinkId, via: Option<LinkId>, to: LinkId, key: u64) -> Option<Vec<LinkId>> {
+        let find = |a: LinkId, b: LinkId| route(&self.net, &self.travel_times, &self.params.routing, m, a, b, self.seed, key);
+        let Some(via) = via.filter(|&w| w != from && w != to) else { return find(from, to) };
+        let mut r = find(from, via)?;
+        r.extend(&find(via, to)?[1..]);
+        Some(r)
+    }
+
     fn queue_trip(&mut self, class: VehicleClass, origin: LinkId, dest: LinkId) {
         let key = self.next_key;
-        let find = |a: LinkId, b: LinkId| route(&self.net, &self.travel_times, &self.params.routing, class.mask(), a, b, self.seed, key);
         // Some cars go to an address on the way (see `kerb`).
         let via = self.address_for(class, key).filter(|&a| a != origin && a != dest);
-        let by_address = via.and_then(|a| {
-            let (mut r, on) = (find(origin, a)?, find(a, dest)?);
-            r.extend(&on[1..]);
-            Some(r)
-        });
+        let by_address = via.and_then(|_| self.route_over(class.mask(), origin, via, dest, key));
         let via = via.filter(|_| by_address.is_some());
-        match by_address.or_else(|| find(origin, dest)) {
+        match by_address.or_else(|| self.route_over(class.mask(), origin, None, dest, key)) {
             Some(r) => self.spawn_queue[origin].push_back(SpawnReq { class, route: r, line: None, via }),
             None => self.stats.unroutable += 1,
         }
@@ -1733,10 +1737,13 @@ impl Simulation {
         let v = &self.vehicles[id];
         let m = v.class.mask();
         let dest = *v.route.last().unwrap();
+        let stop = v.stop_ahead();
         let key = hash_words(&[v.agent_key, self.tick, 0x5752]);
         let mut best: Option<(f64, Vec<LinkId>)> = None;
         for &nl in links {
-            let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, m, nl, dest, self.seed, key) else { continue };
+            // Still by way of its stop, if there is a way.
+            let by_stop = stop.and_then(|_| self.route_over(m, nl, stop, dest, key));
+            let Some(r) = by_stop.or_else(|| self.route_over(m, nl, None, dest, key)) else { continue };
             let cost: f64 = r.iter().map(|&l| self.travel_times.ema[l]).sum();
             if best.as_ref().is_none_or(|(c, _)| cost < *c) {
                 best = Some((cost, r));
@@ -1769,7 +1776,7 @@ impl Simulation {
         let cur = v.current_link();
         let dest = *v.route.last().unwrap();
         let key = hash_words(&[v.agent_key, self.tick]);
-        if let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), cur, dest, self.seed, key) {
+        if let Some(r) = self.route_over(v.class.mask(), cur, v.stop_ahead(), dest, key) {
             let v = &mut self.vehicles[id];
             v.route = r;
             v.route_idx = 0;
