@@ -381,8 +381,9 @@ impl Simulation {
             let step = rate * dt;
             let new_lat = if dl.abs() <= step { target } else { v.lat + step * dl.signum() };
             // Micro-vehicles never move sideways into another road user.
-            // Nor does a driver who makes room for an emergency vehicle.
-            let makes_room = !micro && new_lat != v.lat && !self.sirens.is_empty();
+            // Nor does a driver who makes room for an emergency vehicle, or who
+            // goes back after that (also when its trip has ended).
+            let makes_room = !micro && new_lat != v.lat && (!self.sirens.is_empty() || v.lat.abs() > 0.1);
             if (micro || makes_room) && v.lc_from.is_none() && !self.lat_free(id, new_lat) {
                 continue;
             }

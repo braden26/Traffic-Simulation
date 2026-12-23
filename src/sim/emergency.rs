@@ -303,7 +303,9 @@ impl Simulation {
                     let ((p, _), (q, g)) = (vehicle_pose(self, v), vehicle_pose(self, e));
                     let behind = (q - p).dot(Vec2::new(g.cos(), g.sin()));
                     let here = [Some(v.lane), self.net.lanes[v.lane].to_lane];
-                    return e.oncoming.is_none() || !here.contains(&e.oncoming) || behind > (v.driver.length + e.driver.length) / 2.0 + 1.0;
+                    // (At the start of the junction its body is still beside them.)
+                    let beside = here.contains(&e.oncoming) || self.net.lanes[e.lane].is_connector() && e.lat.abs() > 0.3;
+                    return !beside || q.distance(p) > FAR || behind > (v.driver.length + e.driver.length) / 2.0 + 1.0;
                 }
                 let ((p, h), (q, g)) = (vehicle_pose(self, v), vehicle_pose(self, e));
                 let ahead = Vec2::new(h.cos(), h.sin());

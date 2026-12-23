@@ -1720,7 +1720,7 @@ impl Simulation {
                 v.lc_aborted = false;
                 self.vehicles[id].oncoming = None;
                 let v = &mut self.vehicles[id];
-                if v.emergency || v.aside.is_some() {
+                if v.emergency || v.aside.is_some() || !v.class.is_micro() && !was_changing && v.lat.abs() > 0.1 {
                     // It moves back to its lane on the way (`lateral_update`).
                 } else if !v.class.is_micro() {
                     v.lat = 0.0;
