@@ -54,6 +54,11 @@
 //!    signal at junction `node`. `tl_signal_green(node, phase, seconds)`: set
 //!    one green time; `tl_signal_reset(node)`: as built; output = the new
 //!    plan. All return 0, or 1 (output = the reason as JSON text).
+//!    Junctions: `tl_junction_at(x, y)`: output = the junction nearest to
+//!    (x, y) m that can change ([`JunctionInfo`] JSON).
+//!    `tl_junction_set(node, kind)`: stop signs (0), traffic lights (1), or
+//!    as built (2); then call `tl_network` again. A roundabout needs a new
+//!    run: `tl_start_demo(seed, places)` in place of `tl_start`.
 //!    `tl_charge(dollars)`: the congestion charge of Midtown (0 = done).
 //!    Delay map: `tl_link_lanes()`: output = the lane ids of each link (JSON
 //!    list of lists, by link id); `tl_heat()`: output = per link the mean
@@ -79,6 +84,7 @@ use std::sync::Once;
 
 use traffic_sim::demand::DemandProfile;
 use traffic_sim::geom::Vec2;
+use traffic_sim::network::NodeControl;
 use traffic_sim::params::WeatherParams;
 use traffic_sim::scenarios::DemoCity;
 use traffic_sim::sim::NewUser;
@@ -106,6 +112,33 @@ pub struct SignalInfo {
     pub headings: Vec<Vec<[f64; 2]>>,
     #[serde(flatten)]
     pub plan: traffic_sim::sim::SignalPlan,
+}
+
+/// How a junction is controlled, for the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JunctionKind {
+    /// Stop signs for everyone.
+    Stop,
+    /// Traffic lights.
+    Signal,
+    /// Signs on the smaller streets, or no signs.
+    Signs,
+    Roundabout,
+}
+
+/// A junction that the player can change.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct JunctionInfo {
+    /// Its number in the network (none for a roundabout, which has many).
+    pub node: Option<usize>,
+    pub x: f64,
+    pub y: f64,
+    pub kind: JunctionKind,
+    pub changed: bool,
+    /// Its bit in the list of roundabouts of `tl_start_demo`, if there is
+    /// room for one.
+    pub place: Option<usize>,
 }
 
 /// People this far (m) outside the view still go to the page, and still
@@ -147,6 +180,9 @@ impl Scenario {
 pub struct LiveRun {
     pub city: DemoCity,
     pub bridge: ViewBridge,
+    scenario: Scenario,
+    /// Bits of the places with a roundabout (demo city).
+    roundabouts: u32,
     /// Fast queue model outside the view.
     pub fast_model: bool,
     /// The view: lower-left and upper-right corners (m).
@@ -226,6 +262,8 @@ pub struct LiveStats {
     pub speed_zones: Vec<ZoneView>,
     /// Places (m) of the junctions whose green times the player changed.
     pub changed_signals: Vec<[f64; 2]>,
+    /// Places (m) of the junctions with another control than as built.
+    pub changed_junctions: Vec<[f64; 2]>,
     /// Ambulances on a call now (agent ids).
     pub ambulances: Vec<u64>,
     /// Incidents now (broken-down cars).
@@ -244,10 +282,28 @@ impl LiveRun {
             Scenario::DemoCity => scenarios::demo_city(p, seed, DEMAND_UNTIL),
             Scenario::Midtown => manhattan::midtown(p, seed, DEMAND_UNTIL),
         };
+        Self::of(city, scenario, 1)
+    }
+
+    /// The demo city with roundabouts at the junctions of `places` (bit `k`:
+    /// `scenarios::DEMO_ROUNDABOUTS[k]`).
+    pub fn demo_with(seed: u64, places: u32) -> Self {
+        let all = scenarios::DEMO_ROUNDABOUTS.iter().enumerate();
+        let at: Vec<_> = all
+            .filter(|(k, _)| places >> k & 1 == 1)
+            .map(|(_, &r)| r)
+            .collect();
+        let city = scenarios::demo_city_with(Params::default(), seed, DEMAND_UNTIL, 1.0, &at);
+        Self::of(city, Scenario::DemoCity, places)
+    }
+
+    fn of(city: scenarios::DemoCity, scenario: Scenario, roundabouts: u32) -> Self {
         let bridge = ViewBridge::new(&city.sim);
         LiveRun {
             city,
             bridge,
+            scenario,
+            roundabouts,
             fast_model: true,
             view: None,
         }
@@ -367,6 +423,64 @@ impl LiveRun {
             sim.set_speed_limit(l, limit)?;
         }
         Ok(links)
+    }
+
+    /// The junction nearest to a point that the player can change.
+    pub fn junction_at(&self, p: Vec2) -> Result<JunctionInfo, String> {
+        if self.scenario == Scenario::DemoCity {
+            for (k, &r) in scenarios::DEMO_ROUNDABOUTS.iter().enumerate() {
+                let at = scenarios::demo_junction(r);
+                if self.roundabouts >> k & 1 == 1 && at.distance(p) <= SIGNAL_REACH {
+                    return Ok(JunctionInfo {
+                        node: None,
+                        x: at.x,
+                        y: at.y,
+                        kind: JunctionKind::Roundabout,
+                        changed: k != 0,
+                        place: Some(k),
+                    });
+                }
+            }
+        }
+        let n = self.city.sim.junction_at(p, SIGNAL_REACH);
+        self.junction(n.ok_or("no junction here that can change")?)
+    }
+
+    pub fn junction(&self, node: usize) -> Result<JunctionInfo, String> {
+        let sim = &self.city.sim;
+        if !sim.can_change_junction(node) {
+            return Err("this junction cannot change".into());
+        }
+        let n = &sim.net.nodes[node];
+        let place = scenarios::DEMO_ROUNDABOUTS
+            .iter()
+            .position(|&r| scenarios::demo_junction(r).distance(n.pos) < 1.0);
+        let place = place.filter(|_| self.scenario == Scenario::DemoCity);
+        Ok(JunctionInfo {
+            node: Some(node),
+            x: n.pos.x,
+            y: n.pos.y,
+            kind: match n.control {
+                NodeControl::AllWayStop => JunctionKind::Stop,
+                NodeControl::Signal => JunctionKind::Signal,
+                _ => JunctionKind::Signs,
+            },
+            changed: sim.changed_junctions().contains(&node) || place == Some(0),
+            place,
+        })
+    }
+
+    /// Give junction `node` stop signs (0), traffic lights (1), or its
+    /// control as built (2). The network of the page changes.
+    pub fn set_junction(&mut self, node: usize, kind: u32) -> Result<(), String> {
+        let sim = &mut self.city.sim;
+        match kind {
+            0 => sim.set_junction_control(node, NodeControl::AllWayStop)?,
+            1 => sim.set_junction_control(node, NodeControl::Signal)?,
+            _ => sim.reset_junction(node)?,
+        }
+        self.bridge = ViewBridge::new(&self.city.sim);
+        Ok(())
     }
 
     /// The green times and queues of the signal at junction `node`.
@@ -501,6 +615,11 @@ impl LiveRun {
             deliveries_now: sim.deliveries_now().len(),
             deliveries: sim.stats.deliveries,
             ambulances: sim.emergency_vehicles().iter().map(|v| v.0).collect(),
+            changed_junctions: sim
+                .changed_junctions()
+                .iter()
+                .map(|&n| [sim.net.nodes[n].pos.x, sim.net.nodes[n].pos.y])
+                .collect(),
             changed_signals: sim
                 .changed_signals()
                 .iter()
@@ -607,6 +726,15 @@ pub extern "C" fn tl_start(scenario: u32, seed: u32) -> u32 {
         return 1;
     };
     let run = LiveRun::new(sc, seed as u64);
+    STATE.with(|s| s.borrow_mut().run = Some(run));
+    0
+}
+
+/// The demo city with roundabouts at the places of the bits of `places`.
+#[no_mangle]
+pub extern "C" fn tl_start_demo(seed: u32, places: u32) -> u32 {
+    keep_panics();
+    let run = LiveRun::demo_with(seed as u64, places);
     STATE.with(|s| s.borrow_mut().run = Some(run));
     0
 }
@@ -887,6 +1015,32 @@ pub extern "C" fn tl_signal_green(node: u32, phase: u32, seconds: f64) -> u32 {
 #[no_mangle]
 pub extern "C" fn tl_signal_reset(node: u32) -> u32 {
     signal_reply(|_| Ok(node as usize), |r, n| r.city.sim.reset_signal(n))
+}
+
+fn junction_reply(info: impl FnOnce(&mut LiveRun) -> Result<JunctionInfo, String>) -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 2 };
+        let (code, out) = match &info(run) {
+            Ok(i) => (0, serde_json::to_vec(i)),
+            Err(e) => (1, serde_json::to_vec(e)),
+        };
+        s.out = out.unwrap();
+        code
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_junction_at(x: f64, y: f64) -> u32 {
+    junction_reply(|r| r.junction_at(Vec2::new(x, y)))
+}
+
+#[no_mangle]
+pub extern "C" fn tl_junction_set(node: u32, kind: u32) -> u32 {
+    junction_reply(|r| {
+        r.set_junction(node as usize, kind)?;
+        r.junction(node as usize)
+    })
 }
 
 /// Lane ids of each link (JSON list of lists).

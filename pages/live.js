@@ -33,7 +33,9 @@
         if (m.cmd === "init") {
           const { instance } = await WebAssembly.instantiate(m.bytes, {});
           x = instance.exports;
-          if (x.tl_start(m.scenario, m.seed) !== 0) throw new Error("unknown scenario");
+          if ((m.round == null ? x.tl_start(m.scenario, m.seed) : x.tl_start_demo(m.seed, m.round)) !== 0) throw new Error("unknown scenario");
+          // Junctions that the player changed before.
+          for (const c of m.junctions) if (x.tl_junction_at(c.x, c.y) === 0) x.tl_junction_set(JSON.parse(text()).node, c.kind);
           x.tl_set_demand(m.scale);
           x.tl_time_of_day(m.tod.on, m.tod.clock, m.tod.rate);
           x.tl_weather(m.weather);
@@ -80,6 +82,13 @@
             : m.phase != null ? x.tl_signal_green(m.node, m.phase, m.green) : x.tl_signal(m.node);
           const out = JSON.parse(text());
           postMessage({ type: "signal", open: m.x != null, plan: r === 0 ? out : null, error: r === 0 ? "" : out });
+        } else if (m.cmd === "junction") {
+          // At a place: its type, or a new one (then the network changes).
+          let r = x.tl_junction_at(m.x, m.y), out = JSON.parse(text());
+          if (r === 0 && m.kind != null) { r = x.tl_junction_set(out.node, m.kind); out = JSON.parse(text()); }
+          const reply = { type: "junction", set: m.kind != null, info: r === 0 ? out : null, error: r === 0 ? "" : out };
+          if (r === 0 && reply.set) { x.tl_network(); reply.network = text(); reply.frame = frame(); }
+          postMessage(reply);
         } else if (m.cmd === "pick") {
           const r = x.tl_pick_up(m.id);
           postMessage({ type: "pick", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
@@ -137,6 +146,10 @@
   let lastStats = null;
   let hist = [];         // { t, veh, peds, speed, stopped, arrived, scale }
   let seed = 2026;
+  // Junction types that the player chose: places with a roundabout (bits, demo
+  // city; the first is as built), and the junctions with other signs or lights.
+  const ROUND_AS_BUILT = 1;
+  let round = ROUND_AS_BUILT, junctions = [], keepCam = null;
   let profile = null;    // 24 hourly factors of the time-of-day demand
 
   const slider = $("scale"), speedSel = $("liveRate"), playBtn = $("playBtn");
@@ -147,7 +160,7 @@
     started = false; inFlight = 0; lastT = 0; shownT = 0; hist = []; lastStats = null; behind = false;
     linkLanes = null; heat = null; heatPending = false; heatAt = -1e9;
     trip = null; tripId = null; tripPending = false; tripAt = -1e9; $("tripCard").classList.add("hidden");
-    closeSignal();
+    closeSignal(); closeJunction();
     // The new run has nothing in the hand (a reply that was pending is lost).
     held = null; landings = []; inHand.clear(); pickReq = null; pending = false; setTool(null);
     mark = null; checkBusy = false; dropLanes = {};
@@ -167,7 +180,7 @@
     // With time of day on, the warm-up ends at the chosen start time.
     const tod = todSetting();
     if (tod.on) tod.clock = (tod.clock - C.warmUp * tod.rate + 86400 * 1000) % 86400;
-    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0, weather: +$("weather").value }, [copy.buffer]);
+    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, round: round === ROUND_AS_BUILT ? null : round, junctions, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0, weather: +$("weather").value }, [copy.buffer]);
     sentView = null;
     $("seed").textContent = seed;
   }
@@ -191,7 +204,9 @@
           $("prog").textContent = "The simulation output could not be shown: " + e.message;
           return;
         }
-        if (C.view) TV.lookAt(C.view.x, C.view.y, C.view.scale);
+        const at = keepCam || C.view;
+        keepCam = null;
+        if (at) TV.lookAt(at.x, at.y, at.scale);
         started = true;
         shownT = f.t;
       } else {
@@ -211,6 +226,8 @@
         : `Not changed: ${m.error}.`;
     } else if (m.type === "signal") {
       onSignal(m);
+    } else if (m.type === "junction") {
+      onJunction(m);
     } else if (m.type === "pick" || m.type === "drop" || m.type === "place") {
       onHand(m);
     } else if (m.type === "check") {
@@ -327,7 +344,7 @@
     if (e.key !== "Escape") return;
     if (tool) setTool(null);
     else if (incMode) setIncMode(incMode);
-    else closeSignal();
+    else { closeSignal(); closeJunction(); }
   });
   // The road user under a world point in the frame on the screen.
   function agentAt(wx, wy) {
@@ -1024,8 +1041,9 @@
     $("incStreet").setAttribute("aria-pressed", String(incMode === "street"));
     $("zoneBtn").setAttribute("aria-pressed", String(incMode === "speed"));
     $("sigBtn").setAttribute("aria-pressed", String(incMode === "signal"));
+    $("junBtn").setAttribute("aria-pressed", String(incMode === "junction"));
     stage.classList.toggle("placing", !!incMode);
-    $("incHint").textContent = incMode === "signal" ? "Tap a junction with traffic lights." : incMode ? "Tap a street on the map." : "";
+    $("incHint").textContent = incMode === "signal" ? "Tap a junction with traffic lights." : incMode === "junction" ? "Tap a junction." : incMode ? "Tap a street on the map." : "";
   }
   function worldAt(e) {
     const r = $("view").getBoundingClientRect(), cam = TV.debugCam();
@@ -1033,13 +1051,14 @@
   }
   for (const type of ["pointerdown", "pointermove", "pointerup", "click", "wheel"]) {
     stage.addEventListener(type, (e) => {
-      if (!incMode || tool || e.target.closest("#zoom, #sigCard") || type === "wheel" || type === "pointermove") return;
+      if (!incMode || tool || e.target.closest("#zoom, #sigCard, #junCard") || type === "wheel" || type === "pointermove") return;
       e.stopPropagation();
       e.preventDefault();
       if (type === "pointerup" && started) {
         const [x, y] = worldAt(e);
         if (incMode === "speed") worker.postMessage({ cmd: "speed", x, y, limit: +$("zoneVal").value });
         else if (incMode === "signal") worker.postMessage({ cmd: "signal", x, y });
+        else if (incMode === "junction") worker.postMessage({ cmd: "junction", x, y });
         else worker.postMessage({ cmd: "incident", x, y, whole: incMode === "street" });
         setIncMode(incMode); // one placement per press: the mode goes off
       }
@@ -1059,6 +1078,7 @@
     if (!m.plan) { if (m.open) $("incHint").textContent = `Not opened: ${m.error}. Tap nearer to the middle of a junction.`; return; }
     const card = $("sigCard"), p = m.plan;
     if (m.open) {
+      closeJunction();
       $("incHint").textContent = "";
       card.innerHTML = "<b>Green times of this traffic light</b>"
         + p.phases.map((q, i) => `<div class="row"><label for="sig${i}"><span class="dot"></span>${phaseName(p.headings[i])}</label><span id="sigV${i}"></span></div>`
@@ -1089,6 +1109,56 @@
     worker.postMessage({ cmd: "signal", node: signal.node });
   }
 
+  // Junction type: stop signs and traffic lights change in the moving traffic.
+  // A roundabout has other roads: the city starts again with it.
+  let junction = null;
+  function closeJunction() { junction = null; $("junCard").classList.add("hidden"); }
+  function onJunction(m) {
+    if (!m.info) { $("incHint").textContent = `Not ${m.set ? "changed" : "opened"}: ${m.error}.`; return; }
+    if (m.set) {
+      // The same moment with the new junction; the replay starts here.
+      const cam = TV.debugCam(), f = JSON.parse(m.frame.frame);
+      network = JSON.parse(m.network);
+      lastStats = JSON.parse(m.frame.stats);
+      closeSignal();
+      TV.liveStart(network, f, C.name, { keep: 600 });
+      TV.lookAt(cam.x, cam.y, cam.scale);
+      lastT = f.t; shownT = Math.min(shownT, f.t);
+    }
+    closeSignal();
+    const j = junction = m.info, card = $("junCard");
+    const kinds = [["stop", "🛑 Stop signs"], ["signal", "🚦 Traffic lights"]];
+    if (j.place != null) kinds.push(["roundabout", "↻ Roundabout"]);
+    $("incHint").textContent = "";
+    card.innerHTML = "<b>Type of this junction</b>"
+      + `<div class="kinds">${kinds.map(([k, t]) => `<button data-kind="${k}" aria-pressed="${j.kind === k}">${t}</button>`).join("")}</div>`
+      + `<div class="muted">${j.kind === "signs" ? "Now: the smaller street waits, or there are no signs. " : ""}`
+      + `${j.place != null ? "A change to or from a roundabout builds the roads again: the traffic starts new." : "The traffic goes on."}</div>`
+      + `<div class="foot"><span></span><button id="junReset"${j.changed ? "" : " disabled"}>As built</button><button id="junClose">Close</button></div>`;
+    for (const b of card.querySelectorAll("[data-kind]")) b.onclick = () => setJunction(b.dataset.kind);
+    $("junReset").onclick = () => setJunction("built");
+    $("junClose").onclick = closeJunction;
+    card.classList.remove("hidden");
+  }
+  function setJunction(kind) {
+    const j = junction;
+    if (!j || kind === j.kind) return;
+    const bit = j.place != null ? 1 << j.place : 0;
+    const toRound = kind === "roundabout" || kind === "built" && (bit & ROUND_AS_BUILT) !== 0;
+    junctions = junctions.filter((c) => c.x !== j.x || c.y !== j.y);
+    const code = kind === "stop" ? 0 : kind === "signal" ? 1 : 2;
+    if (toRound !== (j.kind === "roundabout")) {
+      round = toRound ? round | bit : round & ~bit;
+      if (!toRound && code < 2) junctions.push({ x: j.x, y: j.y, kind: code });
+      const cam = TV.debugCam();
+      keepCam = { x: cam.x, y: cam.y, scale: cam.scale };
+      start();
+      return;
+    }
+    if (code < 2) junctions.push({ x: j.x, y: j.y, kind: code });
+    worker.postMessage({ cmd: "junction", x: j.x, y: j.y, kind: code });
+  }
+
   // Speed limits in the page's units; -1 = the limit as built.
   const MPH = 0.44704, KMH = 1 / 3.6;
   const ZONES = C.units === "mph" ? [10, 15, 20, 25, 30, 35, 40].map((v) => [v * MPH, `${v} mph`])
@@ -1097,6 +1167,7 @@
   $("zoneVal").innerHTML = ZONES.map(([v, t], i) => `<option value="${v}"${i === 1 ? " selected" : ""}>${t}</option>`).join("") + `<option value="-1">normal (as built)</option>`;
   $("zoneBtn").onclick = () => setIncMode("speed");
   $("sigBtn").onclick = () => setIncMode("signal");
+  $("junBtn").onclick = () => setIncMode("junction");
   // Congestion charge (Midtown).
   const toll = $("toll");
   let tollT = 0;
@@ -1161,6 +1232,8 @@
     };
     for (const [x, y] of (lastStats && lastStats.changed_signals) || []) ring(x, y, "rgba(255,176,0,0.8)", 2);
     if (signal) ring(signal.x, signal.y, "#ffb000", 4);
+    for (const [x, y] of (lastStats && lastStats.changed_junctions) || []) ring(x, y, "rgba(90,169,255,0.8)", 2);
+    if (junction) ring(junction.x, junction.y, "#5aa9ff", 4);
     drawAmbulances(g, r, cam);
     if (!list.length) return;
     for (const i of list) {
@@ -1213,7 +1286,7 @@
     if ((tag === "INPUT" && e.target.type !== "range") || tag === "TEXTAREA" || tag === "SELECT") return;
     if (e.key === "," || e.key === ".") playing = false;
   });
-  $("restart").onclick = () => { seed = (seed * 1103515245 + 12345) % 2147483648; start(); };
+  $("restart").onclick = () => { seed = (seed * 1103515245 + 12345) % 2147483648; round = ROUND_AS_BUILT; junctions = []; start(); };
   const canvas = $("view");
   const zoom = (dy) => {
     const r = canvas.getBoundingClientRect();

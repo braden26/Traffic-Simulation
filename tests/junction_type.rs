@@ -2,7 +2,7 @@
 
 use traffic_sim::manhattan::midtown_scaled;
 use traffic_sim::network::{CrossingControl, Network, NodeControl};
-use traffic_sim::scenarios::{demo_city_scaled, DemoCity};
+use traffic_sim::scenarios::{demo_city_scaled, demo_city_with, DemoCity, DEMO_ROUNDABOUTS};
 use traffic_sim::signals::Aspect;
 use traffic_sim::view::ViewBridge;
 use traffic_sim::Params;
@@ -38,10 +38,9 @@ fn run(city: &mut DemoCity, seconds: f64, what: &str) {
 
 #[test]
 fn as_built_again_after_a_change() {
-    for (name, mut city) in [
-        ("demo", demo_city_scaled(Params::default(), 1, 1e6, 1.0)),
-        ("midtown", midtown_scaled(Params::default(), 1, 1e6, 1.0)),
-    ] {
+    for (name, mut city) in
+        [("demo", demo_city_scaled(Params::default(), 1, 1e6, 1.0)), ("midtown", midtown_scaled(Params::default(), 1, 1e6, 1.0))]
+    {
         let sim = &mut city.sim;
         let before = text(&sim.net);
         let nodes: Vec<_> = (0..sim.net.nodes.len()).filter(|&n| sim.can_change_junction(n)).collect();
@@ -81,6 +80,10 @@ fn traffic_goes_on_with_the_new_control() {
             for &c in &sim.net.nodes[n].connectors {
                 assert_eq!(sim.net.lanes[c].signal_group.is_some(), lights);
             }
+            let at = sim.net.nodes[n].pos;
+            let view = ViewBridge::new(sim);
+            let heads = view.network().signals.iter().filter(|s| (s.position[0] - at.x).hypot(s.position[1] - at.y) < 25.0).count();
+            assert_eq!(heads > 0, lights, "lights on the map at {at:?}");
             run(&mut city, 10.0, "change");
         }
         let arrived = city.sim.stats.arrived;
@@ -111,4 +114,21 @@ fn new_lights_change_and_a_green_wave_comes_back() {
         greens += (a == Aspect::Green) as usize;
     }
     assert!((10..110).contains(&greens), "{greens} s of green");
+}
+
+#[test]
+fn the_demo_city_with_other_roundabouts() {
+    for round in
+        [&[][..], &DEMO_ROUNDABOUTS[..], &DEMO_ROUNDABOUTS[1..2], &DEMO_ROUNDABOUTS[2..3], &DEMO_ROUNDABOUTS[3..4], &DEMO_ROUNDABOUTS[4..]]
+    {
+        let mut city = demo_city_with(Params::default(), 1, 1e6, 1.0, round);
+        let rings = city.sim.net.nodes.iter().filter(|n| n.control == NodeControl::Roundabout).count();
+        let legs: usize = round.iter().map(|r| if [(3, 2), (0, 2)].contains(r) { 3 } else { 4 }).sum();
+        assert_eq!(rings, 2 * legs);
+        run(&mut city, 900.0, &format!("{round:?}"));
+        let s = &city.sim.stats;
+        println!("{round:?}: {} trips, {} end, {} without a route", s.spawned, s.arrived, s.unroutable);
+        assert_eq!(s.unroutable, 0);
+        assert!(s.arrived as f64 > 0.6 * s.spawned as f64, "{round:?}: {} of {} trips end", s.arrived, s.spawned);
+    }
 }

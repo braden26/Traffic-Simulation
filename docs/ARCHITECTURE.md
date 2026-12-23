@@ -320,6 +320,14 @@ amount. Private cars and trucks make fewer trips when the charge is higher;
 taxis and for-hire cars do not. Values and results: `docs/research/12`
 Section 5. Checks: `tests/road_charge.rs`.
 
+Junction type by the player (`src/sim/junction_type.rs`):
+`set_junction_control` gives a junction stop signs for everyone or traffic
+lights in moving traffic (signs, who yields, gaps, crossings, controller), and
+`reset_junction` its control as built. The lanes stay. A roundabout has other
+roads, so `scenarios::demo_city_with` builds the city again with roundabouts at
+the junctions that have room (`DEMO_ROUNDABOUTS`); Midtown has no room for one.
+Checks: `tests/junction_type.rs`.
+
 Emergency vehicles (`src/sim/emergency.rs`, `add_ambulance`): the ambulance
 drives between two lanes or on the centre line where the traffic is slow, goes
 past red lights slowly, and calls its green light

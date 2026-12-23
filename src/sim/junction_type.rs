@@ -22,8 +22,9 @@ pub(crate) struct BuiltJunction {
 }
 
 impl Simulation {
-    /// The player can change the control of `node`: streets cross there, it
-    /// is no part of a roundabout, and no road is a freeway.
+    /// The player can change the control of `node`: it has lights or stop
+    /// signs, or streets cross there; it is no part of a roundabout, and no
+    /// road is a freeway.
     pub fn can_change_junction(&self, node: NodeId) -> bool {
         let Some(n) = self.net.nodes.get(node) else { return false };
         let link_in = |c: usize| self.net.lanes[c].from_lane.and_then(|l| self.net.lanes[l].link);
@@ -35,7 +36,7 @@ impl Simulation {
         };
         n.control != NodeControl::Roundabout
             && n.in_links.iter().chain(&n.out_links).all(|&l| self.net.links[l].speed_limit <= FASTEST)
-            && n.connectors.iter().any(|&c| crosses(c))
+            && (matches!(n.control, NodeControl::Signal | NodeControl::AllWayStop) || n.connectors.iter().any(|&c| crosses(c)))
     }
 
     /// The junction nearest to a point that can change, within `reach` m.
@@ -64,12 +65,10 @@ impl Simulation {
             self.built_junctions.push(BuiltJunction { node, control: now, crossings, lights: None });
             self.built_junctions.len() - 1
         });
-        if now == NodeControl::Signal {
-            if self.signals.controllers.iter().any(|c| c.node == node) {
-                self.reset_signal(node)?;
-                let k = self.controller_of(node)?;
-                self.built_junctions[i].lights = Some((self.signals.controllers.remove(k), self.time));
-            }
+        if self.controller_of(node).is_ok() {
+            self.reset_signal(node)?;
+            let k = self.controller_of(node)?;
+            self.built_junctions[i].lights = Some((self.signals.controllers.remove(k), self.time));
         }
         let crossings: Vec<_> = self.built_junctions[i]
             .crossings
@@ -111,6 +110,14 @@ impl Simulation {
             self.built_junctions.remove(i);
         }
         Ok(())
+    }
+
+    /// Give `node` its control as built.
+    pub fn reset_junction(&mut self, node: NodeId) -> Result<(), String> {
+        match self.built_junctions.iter().find(|b| b.node == node).map(|b| b.control) {
+            Some(control) => self.set_junction_control(node, control),
+            None => Ok(()),
+        }
     }
 
     /// Junctions that the player changed.

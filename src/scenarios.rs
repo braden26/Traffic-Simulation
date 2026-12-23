@@ -238,33 +238,51 @@ pub fn demo_city(params: Params, seed: u64, until: f64) -> DemoCity {
 /// (deceleration lane) and an on-ramp (acceleration lane) each way. The
 /// ramps meet a street that crosses the freeway on a bridge (the freeway
 /// dips into a cut under it).
-pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
+pub fn demo_city_scaled(params: Params, seed: u64, until: f64, demand_scale: f64) -> DemoCity {
+    demo_city_with(params, seed, until, demand_scale, &[(3, 1)])
+}
+
+/// Size (m) of a block of the demonstration city, and its (column, row)
+/// junctions that have room for a roundabout: no signal, tram or arterial,
+/// and no street that meets the grid at 30 degrees.
+const DEMO_BLOCK: f64 = 160.0;
+pub const DEMO_ROUNDABOUTS: [(usize, usize); 5] = [(3, 1), (2, 1), (2, 2), (3, 2), (0, 2)];
+
+/// Centre of junction (column, row) of the demonstration city.
+pub fn demo_junction((i, j): (usize, usize)) -> Vec2 {
+    Vec2::new(i as f64 * DEMO_BLOCK, j as f64 * DEMO_BLOCK)
+}
+
+/// The demonstration city with roundabouts at these junctions (from
+/// [`DEMO_ROUNDABOUTS`]); the others of them have stop signs.
+pub fn demo_city_with(mut params: Params, seed: u64, until: f64, demand_scale: f64, roundabouts: &[(usize, usize)]) -> DemoCity {
     use crate::rail::{RailLine, Signalling, Station};
     use crate::transit::{Fare, Line};
     use crate::vehicle::VehicleClass;
     use std::f64::consts::FRAC_PI_2;
     assert!(demand_scale >= 0.0, "demand_scale must not be negative");
     params.truck.length = crate::params::Normal::new(8.0, 1.0, 6.5, 10.0);
+    assert!(roundabouts.iter().all(|r| DEMO_ROUNDABOUTS.contains(r)), "no room for a roundabout");
     let k = demand_scale;
 
-    let block = 160.0;
+    let block = DEMO_BLOCK;
     let stub = 120.0;
     let (cols, rows) = (4usize, 3usize);
     let mut b = NetworkBuilder::new();
     let p = |i: usize, j: usize| Vec2::new(i as f64 * block, j as f64 * block);
     // Row 0 = arterial (signals); column 1 = tram street (signals); node
-    // (0, 2) = T junction (priority, stop sign on the minor road); node
-    // (3, 1) = roundabout; others = all-way stops.
+    // (0, 2) = T junction (priority, stop sign on the minor road); some are
+    // roundabouts; others = all-way stops.
     let control = |i: usize, j: usize| match (i, j) {
         (_, 0) | (1, _) => NodeControl::Signal,
         (0, 2) => NodeControl::Priority,
         _ => NodeControl::AllWayStop,
     };
-    let rb_at = (3usize, 1usize);
+    let is_round = |i: usize, j: usize| roundabouts.contains(&(i, j));
     let mut nodes = vec![vec![usize::MAX; rows]; cols];
     for (i, col) in nodes.iter_mut().enumerate() {
         for (j, n) in col.iter_mut().enumerate() {
-            if (i, j) != rb_at {
+            if !is_round(i, j) {
                 *n = b.add_node(p(i, j), control(i, j));
             }
         }
@@ -272,17 +290,28 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
     let arterial = vec![LaneSpec::road(), LaneSpec::motor()];
     let street = vec![LaneSpec::road().with_speed(40.0 / 3.6)];
     let tram_street = vec![LaneSpec::road().with_speed(40.0 / 3.6), LaneSpec::tram().with_speed(40.0 / 3.6)];
-    // Roundabout: legs east, north, west, south.
-    let rb = add_roundabout(
-        &mut b,
-        p(rb_at.0, rb_at.1),
-        30.0,
-        &[0.0, FRAC_PI_2, 2.0 * FRAC_PI_2, 3.0 * FRAC_PI_2],
-        street.clone(),
-        street.clone(),
-        &params,
-    );
-    let node_or_leg = |i: usize, j: usize, leg: usize| if (i, j) == rb_at { rb.split_nodes[leg] } else { nodes[i][j] };
+    // Roundabouts: legs east, north, west, south, as the junction has them.
+    let legs_of = |at: (usize, usize)| -> Vec<(usize, f64)> {
+        let square = |k: usize| (k, k as f64 * FRAC_PI_2);
+        match at {
+            (0, 2) => [0, 2, 3].map(square).to_vec(),
+            // (The street from the north-east is its leg "north".)
+            (3, 2) => vec![(1, FRAC_PI_2 / 2.0), square(2), square(3)],
+            _ => [0, 1, 2, 3].map(square).to_vec(),
+        }
+    };
+    let mut splits = std::collections::BTreeMap::new();
+    for &(i, j) in roundabouts {
+        let legs = legs_of((i, j));
+        let angles: Vec<f64> = legs.iter().map(|l| l.1).collect();
+        let rb = add_roundabout(&mut b, p(i, j), 30.0, &angles, street.clone(), street.clone(), &params);
+        for ((leg, _), split) in legs.iter().zip(rb.split_nodes) {
+            splits.insert((i, j, *leg), split);
+        }
+    }
+    let node_or_leg = |i: usize, j: usize, leg: usize| splits.get(&(i, j, leg)).copied().unwrap_or(nodes[i][j]);
+    // Where a street from outside meets the junction.
+    let edge_of = |i: usize, j: usize, dir: Vec2| if is_round(i, j) { p(i, j) + dir * (30.0 + 30.0) } else { p(i, j) };
     let sidewalk = |j: usize| if j == 0 { 3.0 } else { 2.5 };
     // Horizontal roads (west to east).
     let mut art = Vec::new();
@@ -331,10 +360,11 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
     let art_e = add_stub(&mut b, nodes[3][0], p(3, 0), east, arterial.clone(), 3.0);
     // A street that meets the grid at 30 degrees.
     add_stub(&mut b, nodes[0][1], p(0, 1), Vec2::new(-(30f64.to_radians().cos()), 30f64.to_radians().sin()), street.clone(), 2.5);
-    let t_west = add_stub(&mut b, nodes[0][2], p(0, 2), west, street.clone(), 2.5);
+    let t_west = add_stub(&mut b, node_or_leg(0, 2, 2), edge_of(0, 2, west), west, street.clone(), 2.5);
+    let north_east = Vec2::new(1.0, 1.0).normalized();
     // A Y junction: the street from the north-east meets at 135 degrees.
-    add_stub(&mut b, nodes[3][2], p(3, 2), Vec2::new(1.0, 1.0).normalized(), street.clone(), 2.5);
-    add_stub(&mut b, rb.split_nodes[0], b_pos_of_leg(p(3, 1), 0.0), east, street.clone(), 2.5);
+    add_stub(&mut b, node_or_leg(3, 2, 1), edge_of(3, 2, north_east), north_east, street.clone(), 2.5);
+    add_stub(&mut b, node_or_leg(3, 1, 0), edge_of(3, 1, east), east, street.clone(), 2.5);
     let mut tram_s = (0, 0);
     let mut tram_n = (0, 0);
     for i in 0..cols {
@@ -347,10 +377,12 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
     }
     // T junction: the east-west road has priority, the road from the south
     // has a stop sign.
-    for l in [t_west.0, row2[0].1] {
-        b.link_spec_mut(l).priority = 1;
+    if !is_round(0, 2) {
+        for l in [t_west.0, row2[0].1] {
+            b.link_spec_mut(l).priority = 1;
+        }
+        b.link_spec_mut(col0[1].0).sign = Sign::Stop;
     }
-    b.link_spec_mut(col0[1].0).sign = Sign::Stop;
 
     // Freeway (90 km/h, 3.5 m lanes) in the north. Eastbound: a deceleration
     // lane before the off-ramp and an acceleration lane after the on-ramp,
@@ -399,7 +431,7 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
     b.connect(eb4, 1, eb5, 0);
     b.connect(eb4, 2, eb5, 1);
     // Street from the ramp junction to the grid (it has priority there).
-    let (to_rs, from_rs) = b.add_road(nodes[2][2], rs, street.clone(), 1, 2.5);
+    let (to_rs, from_rs) = b.add_road(node_or_leg(2, 2, 1), rs, street.clone(), 1, 2.5);
     let _ = (to_rs, from_rs);
     // Westbound: the mirror image (4 m median), with its ramps on the north
     // side: a deceleration lane and off-ramp at x 470, an on-ramp and
@@ -469,7 +501,7 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
 
     for (i, col) in nodes.iter().enumerate() {
         for (j, &n) in col.iter().enumerate() {
-            if (i, j) == rb_at {
+            if is_round(i, j) {
                 continue;
             }
             let ctl = if control(i, j) == NodeControl::Signal { CrossingControl::Signal } else { CrossingControl::Zebra };
@@ -480,7 +512,7 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
     let mut controllers = Vec::new();
     for (i, col) in nodes.iter().enumerate() {
         for (j, &n) in col.iter().enumerate() {
-            if (i, j) != rb_at && control(i, j) == NodeControl::Signal {
+            if !is_round(i, j) && control(i, j) == NodeControl::Signal {
                 controllers.push(auto_plan(&mut net, n, ControlMode::Actuated { passage_time: 3.0 }, &params));
             }
         }
@@ -639,12 +671,6 @@ pub fn demo_city_scaled(mut params: Params, seed: u64, until: f64, demand_scale:
     entries.extend([eb1, wb1]);
     exits.extend([eb5, wb5]);
     DemoCity { sim, entries, exits, walk_nodes, schedule }
-}
-
-/// Position of the outer end of a roundabout leg (the split node is at
-/// radius + 30 m from the centre).
-fn b_pos_of_leg(centre: Vec2, angle: f64) -> Vec2 {
-    centre + Vec2::new(angle.cos(), angle.sin()) * (30.0 + 30.0)
 }
 
 /// A roundabout added by [`add_roundabout`]: per leg, the entry link (into
