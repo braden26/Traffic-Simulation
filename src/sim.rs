@@ -202,6 +202,12 @@ pub struct Simulation {
     zone_limits: Vec<(LinkId, f64)>,
     /// Share of trucks that double-park for a delivery.
     kerb_share: f64,
+    /// No free pedestrian id is below this one.
+    pub(crate) free_ped_from: usize,
+    /// Paths of the walks so far, by (start, end); the walk graph is fixed.
+    pub(crate) walk_paths: crate::rng::FastMap<(usize, usize), Option<Vec<usize>>>,
+    /// Where people avoid each other (None: everywhere).
+    pub(crate) ped_detail: Option<(Vec2, Vec2)>,
     /// Share of cars that stop in the kerb lane for passengers.
     passenger_share: f64,
     /// Addresses of passengers: links with the sum of the weights up to each.
@@ -267,6 +273,9 @@ impl Simulation {
             base_link_limits: Vec::new(),
             zone_limits: Vec::new(),
             kerb_share: 0.0,
+            free_ped_from: 0,
+            walk_paths: Default::default(),
+            ped_detail: None,
             passenger_share: 0.0,
             addresses: Vec::new(),
             blockers: Vec::new(),

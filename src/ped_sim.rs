@@ -20,6 +20,8 @@ const SQUEEZE_SPEED: f64 = 0.4;
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
 
+/// Radius (m) for the local density.
+const CLOSE: f64 = 1.5;
 /// People step this far (m) onto a crossing in the step that leaves the kerb.
 const KERB_STEP: f64 = 0.4;
 
@@ -109,7 +111,7 @@ impl Simulation {
 
     /// Spawn one pedestrian now. Returns its id, or None if no path exists.
     pub fn spawn_ped(&mut self, from: WalkNodeId, to: WalkNodeId, dest_stop: Option<usize>) -> Option<usize> {
-        let mut path = walk_path(&self.net, from, to)?;
+        let mut path = self.walk_paths.entry((from, to)).or_insert_with(|| walk_path(&self.net, from, to)).clone()?;
         let mut from = from;
         // Nobody starts on a crossing (without a look at its signal and at
         // the traffic): they come to it over the shortest sidewalk piece.
@@ -136,7 +138,10 @@ impl Simulation {
         let start = self.net.walk_nodes[from].pos;
         let dir = (self.net.walk_nodes[e0.other(from)].pos - start).normalized();
         let pos = start + dir.perp_left() * lat;
-        let id = self.peds.iter().position(|p| !p.alive).unwrap_or(self.peds.len());
+        // The lowest free id.
+        let from_id = self.free_ped_from.min(self.peds.len());
+        let id = self.peds[from_id..].iter().position(|p| !p.alive).map_or(self.peds.len(), |q| from_id + q);
+        self.free_ped_from = id + 1;
         let ped = Ped {
             id,
             key,
@@ -386,6 +391,20 @@ impl Simulation {
             })
     }
 
+    /// Do people at `pos` see and avoid each other? Outside the detail area
+    /// they only walk along their path, stop at the kerbs and cross as
+    /// usual (`set_ped_detail`).
+    fn ped_in_detail(&self, pos: Vec2) -> bool {
+        self.ped_detail.is_none_or(|(lo, hi)| pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y)
+    }
+
+    /// Only people inside the rectangle `area` (corners `lo`, `hi`) avoid each
+    /// other; None (the default): all people. For a large crowd of which a
+    /// part is on screen: this is about half of the time of a step.
+    pub fn set_ped_detail(&mut self, area: Option<(Vec2, Vec2)>) {
+        self.ped_detail = area;
+    }
+
     /// Red-light crossing decision (pass 4 Section 3): early impatience in the
     /// first 10 s, then a hazard rate after 20 s of waiting.
     fn ped_red_violator(&self, pid: usize, wait: f64) -> bool {
@@ -467,6 +486,7 @@ impl Simulation {
         let ped_z: Vec<f64> = if self.net.has_levels { (0..n).map(|i| self.ped_z(i)).collect() } else { Vec::new() };
         // Forces.
         let near = PedGrid::new(&self.peds, pp.neighbour_radius.max(1.0));
+        let reach2 = pp.neighbour_radius * pp.neighbour_radius;
         let mut acc = vec![Vec2::ZERO; n];
         let mut hold: Vec<Option<f64>> = vec![None; n];
         for pid in 0..n {
@@ -480,21 +500,27 @@ impl Simulation {
             // Local density in a 1.5 m radius.
             let mut count = 0usize;
             let mut force = Vec2::ZERO;
-            for q in near.around(p.pos) {
+            let around = self.ped_in_detail(p.pos).then(|| near.around(p.pos)).into_iter().flatten();
+            for q in around {
+                let x = p.pos - q.pos;
+                let d2 = x.length_sq();
+                // Too far, or not close and not coming closer: no effect.
+                if d2 >= reach2 || (d2 >= CLOSE * CLOSE && x.dot(p.vel - q.vel) >= 0.0) {
+                    continue;
+                }
                 let j = q.id;
                 if j == pid || !ped_z.is_empty() && (ped_z[j] - ped_z[pid]).abs() >= crate::network::LEVEL_SEPARATION {
                     continue;
                 }
-                let dist = q.pos.distance(p.pos);
-                if dist < 1.5 {
+                if d2 < CLOSE * CLOSE {
                     count += 1;
                 }
-                if dist < 1e-9 {
+                if d2 < 1e-18 {
                     // Same point: push the two apart in opposite
                     // directions (by id), so they can separate.
                     let sgn = if pid < j { 1.0 } else { -1.0 };
                     force = force + Vec2::new(sgn * 50.0 * (p.radius + q.radius), 0.0);
-                } else if dist < pp.neighbour_radius {
+                } else {
                     force = force + ttc_force(p.pos, p.vel, p.radius, q.pos, q.vel, q.radius, &pp);
                 }
             }
@@ -506,7 +532,7 @@ impl Simulation {
             // squeezes through (else two crowds hold each other for ever).
             let squeeze = ((p.slow_time - SQUEEZE_AFTER) / SQUEEZE_AFTER).clamp(0.0, 1.0);
             force = force * (1.0 - squeeze * (1.0 - SQUEEZE_LEAST));
-            let density = (count as f64 + 1.0) / (std::f64::consts::PI * 1.5 * 1.5);
+            let density = (count as f64 + 1.0) / (std::f64::consts::PI * CLOSE * CLOSE);
             let v_des_mag = p.v_pref * weidmann_factor(density, &pp).max(SQUEEZE_SPEED * squeeze);
             // Target point: lookahead along the path; stop at the kerb if the
             // next edge is an uncommitted crossing.
@@ -729,6 +755,7 @@ impl Simulation {
                     // Arrived. (A pedestrian bound for a transit stop joins it
                     // through the stop's own passenger demand.)
                     self.peds[pid].alive = false;
+                    self.free_ped_from = self.free_ped_from.min(pid);
                     self.stats.ped_arrived += 1;
                     break;
                 }

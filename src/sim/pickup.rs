@@ -135,6 +135,7 @@ impl Simulation {
             };
             let ped = self.peds[pid].clone();
             self.peds[pid].alive = false;
+            self.free_ped_from = self.free_ped_from.min(pid);
             self.held.push(Held { id, from: ped.pos, body: HeldBody::Pedestrian(Box::new(ped)) });
             return Ok(());
         }

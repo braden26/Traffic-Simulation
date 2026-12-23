@@ -280,6 +280,13 @@ impl Polyline {
 
     /// Closest point: returns (arc length s, signed lateral offset, positive left).
     pub fn project(&self, p: Vec2) -> (f64, f64) {
+        // Most lines (sidewalks, crossings, straight lanes) are one segment.
+        if let [a, b] = self.pts[..] {
+            let ab = b - a;
+            let len2 = ab.length_sq();
+            let t = if len2 > 0.0 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            return (t * len2.sqrt(), ab.normalized().cross(p - a));
+        }
         self.project_in(p, 0.0, f64::INFINITY)
     }
 
