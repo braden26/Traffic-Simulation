@@ -87,6 +87,31 @@ pub struct ViewBridge {
     signal_groups: Vec<(usize, bool)>,
 }
 
+/// Road area in a junction where the line of a turn lane goes on straight: no
+/// connector is there, but the ground is road. One four-sided area for each
+/// straight connector of the lane beside the turn lane.
+fn areas_beside_turn_lanes(net: &crate::network::Network) -> Vec<v::JunctionView> {
+    let mut areas = Vec::new();
+    for bay in net.lanes.iter().filter(|l| !l.is_full()) {
+        let Some(link) = bay.link else { continue };
+        let beside = net.links[link].lanes.iter().map(|&q| &net.lanes[q]).filter(|l| l.is_full() && l.index.abs_diff(bay.index) == 1);
+        for lane in beside {
+            for c in net.lanes.iter().filter(|c| c.is_connector() && c.turn == crate::network::Turn::Straight) {
+                let side = match (c.from_lane == Some(lane.id), c.to_lane == Some(lane.id)) {
+                    (true, _) => bay.geom.last() - lane.geom.last(),
+                    (_, true) => bay.geom.first() - lane.geom.first(),
+                    _ => continue,
+                };
+                let half = side.normalized() * (bay.width / 2.0);
+                let (p, q) = (c.geom.first() + side, c.geom.last() + side);
+                let polygon = [p - half, p + half, q + half, q - half].map(|p| [p.x, p.y]).to_vec();
+                areas.push(v::JunctionView { id: areas.len() as u32, polygon });
+            }
+        }
+    }
+    areas
+}
+
 impl ViewBridge {
     pub fn new(sim: &Simulation) -> Self {
         let ns = snapshot::network_snapshot(sim);
@@ -157,6 +182,7 @@ impl ViewBridge {
                 structure: None,
             });
         }
+        net.junctions = areas_beside_turn_lanes(&sim.net);
         for (i, r) in ns.rail_lines.iter().enumerate() {
             if r.len() >= 2 {
                 net.lanes.push(v::LaneView {

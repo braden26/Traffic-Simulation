@@ -265,11 +265,17 @@ enum Kind {
     Viaduct,
 }
 
+/// Length (m) of the left turn lanes beside the bicycle lanes of the avenues
+/// (NYC DOT, 8th and 9th Avenue: approximately six parking spaces; upstream
+/// of them is parking).
+const TURN_BAY: f64 = 40.0;
+
 fn lanes(kind: Kind, n: usize) -> Vec<LaneSpec> {
     let v = 25.0 * MPH;
     match kind {
         Kind::Avenue { bike: true } | Kind::Broadway { bike: true } => {
             let mut l = vec![LaneSpec::motor().with_speed(v); n];
+            l.push(LaneSpec::motor().with_speed(v).with_bay(TURN_BAY));
             l.push(LaneSpec::bike().with_width(2.0));
             l
         }

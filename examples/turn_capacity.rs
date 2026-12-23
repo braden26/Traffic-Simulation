@@ -9,7 +9,9 @@ use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::{Params, Simulation};
 
 fn run(people: f64, in_lanes: usize, out_lanes: usize, green: f64) -> (f64, f64, f64) {
-    let params = Params::default();
+    let mut params = Params::default();
+    // As in New York City.
+    params.signal.turn_on_red = false;
     let mut b = NetworkBuilder::new();
     let v = 25.0 * 0.44704;
     let (o, s, n, e, w) = (
@@ -57,15 +59,24 @@ fn run(people: f64, in_lanes: usize, out_lanes: usize, green: f64) -> (f64, f64,
         sim.add_ped_flow(z, a, people / 2.0, 0.0, 1e6);
     }
     sim.run_for(600.0);
-    let (n0, p0) = (sim.stats.arrived, sim.stats.ped_arrived);
-    sim.run_for(1800.0);
+    // Count the turns: a driver who misses the turn arrives elsewhere.
+    let turns = sim.net.connectors_between(north_in, east_out);
+    let mut turned = std::collections::HashSet::new();
+    let p0 = sim.stats.ped_arrived;
+    let end = sim.time + 1800.0;
+    while sim.time < end {
+        sim.step();
+        for &q in &turns {
+            turned.extend(sim.lane_vehicles(q).iter().map(|x| sim.vehicles[x.0].agent_key));
+        }
+    }
     if sim.stats.ped_conflicts > 0 {
         println!("  {} steps with a person and a vehicle at one place", sim.stats.ped_conflicts);
     }
     if people == 0.0 {
         println!("phases (green, clearance) {g:?}, cycle {cycle:.0} s");
     }
-    (2.0 * (sim.stats.arrived - n0) as f64, 2.0 * (sim.stats.ped_arrived - p0) as f64, cycle)
+    (2.0 * turned.len() as f64, 2.0 * (sim.stats.ped_arrived - p0) as f64, cycle)
 }
 
 fn main() {

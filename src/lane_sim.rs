@@ -145,6 +145,10 @@ impl Simulation {
                     continue;
                 }
                 let pos_n = self.net.map_pos(v.lane, v.s, n);
+                // A turn bay that starts further on.
+                if pos_n - v.driver.length < nl.opens {
+                    continue;
+                }
                 let lat_n = if v.class.is_micro() { self.kerb_lat(n, v.driver.width) } else { 0.0 };
                 // Body must fit: no lateral+longitudinal overlap in the target lane.
                 let blocked = self.occ[n].iter().any(|o| {

@@ -16,6 +16,7 @@
 
 use crate::geom::{bezier_connector, intersect, signed_angle, Polyline, Vec2};
 use crate::params::{GapPair, Params};
+use crate::vehicle::VehicleClass;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -134,32 +135,37 @@ pub struct LaneSpec {
     pub width: f64,
     pub modes: ModeMask,
     pub speed_limit: f64,
+    /// Length (m) of a turn bay: a lane that is open only for this distance
+    /// before the junction and has parked vehicles before that. No lane
+    /// leads into it from the junction before; drivers change into it to
+    /// turn. Without a turn from it, it is a parking lane. 0: a full lane.
+    pub bay: f64,
 }
 
 impl LaneSpec {
     /// General traffic lane, cars and bicycles mixed, 50 km/h, 3.25 m.
     pub fn road() -> Self {
-        Self { width: 3.25, modes: modes::MOTOR | modes::MICRO, speed_limit: 50.0 / 3.6 }
+        Self { width: 3.25, modes: modes::MOTOR | modes::MICRO, speed_limit: 50.0 / 3.6, bay: 0.0 }
     }
     /// Motor traffic only.
     pub fn motor() -> Self {
-        Self { width: 3.25, modes: modes::MOTOR, speed_limit: 50.0 / 3.6 }
+        Self { width: 3.25, modes: modes::MOTOR, speed_limit: 50.0 / 3.6, bay: 0.0 }
     }
     /// Dedicated cycle lane (bicycles and e-scooters).
     pub fn bike() -> Self {
-        Self { width: 1.8, modes: modes::MICRO, speed_limit: 30.0 / 3.6 }
+        Self { width: 1.8, modes: modes::MICRO, speed_limit: 30.0 / 3.6, bay: 0.0 }
     }
     /// Bus lane (buses, bicycles and e-scooters).
     pub fn bus() -> Self {
-        Self { width: 3.25, modes: modes::BUS | modes::MICRO, speed_limit: 50.0 / 3.6 }
+        Self { width: 3.25, modes: modes::BUS | modes::MICRO, speed_limit: 50.0 / 3.6, bay: 0.0 }
     }
     /// Segregated tram track.
     pub fn tram() -> Self {
-        Self { width: 3.0, modes: modes::TRAM, speed_limit: 50.0 / 3.6 }
+        Self { width: 3.0, modes: modes::TRAM, speed_limit: 50.0 / 3.6, bay: 0.0 }
     }
     /// Shared lane with embedded tram track.
     pub fn road_tram() -> Self {
-        Self { width: 3.5, modes: modes::MOTOR | modes::TRAM, speed_limit: 50.0 / 3.6 }
+        Self { width: 3.5, modes: modes::MOTOR | modes::TRAM, speed_limit: 50.0 / 3.6, bay: 0.0 }
     }
     pub fn with_speed(mut self, v: f64) -> Self {
         self.speed_limit = v;
@@ -167,6 +173,11 @@ impl LaneSpec {
     }
     pub fn with_width(mut self, w: f64) -> Self {
         self.width = w;
+        self
+    }
+    /// A turn bay of `length` metres before the junction (see `bay`).
+    pub fn with_bay(mut self, length: f64) -> Self {
+        self.bay = length;
         self
     }
 }
@@ -316,6 +327,29 @@ pub struct Conflict {
     /// True if I must yield to users of the other path.
     pub i_yield: bool,
     pub kind: ConflictKind,
+    /// Lane and crossing: the part of the crossing that the body of a car
+    /// comes over. The zone itself also covers long trucks and buses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub car_zone: Option<(f64, f64)>,
+}
+
+impl Conflict {
+    /// The zone on the crossing for a vehicle of `class`, seen from the lane.
+    pub fn crossing_part(&self, class: VehicleClass) -> (f64, f64) {
+        self.car_zone.filter(|_| !is_long(class)).unwrap_or((self.other_begin, self.other_end))
+    }
+    /// The same, seen from the crossing.
+    pub fn my_part(&self, class: VehicleClass) -> (f64, f64) {
+        self.car_zone.filter(|_| !is_long(class)).unwrap_or((self.my_begin, self.my_end))
+    }
+}
+
+/// Half the width (m) of a person who walks on the edge of a crossing.
+const PERSON_ROOM: f64 = 0.3;
+
+/// Vehicles whose long body swings out in a turn.
+pub(crate) fn is_long(class: VehicleClass) -> bool {
+    matches!(class, VehicleClass::Truck | VehicleClass::Bus | VehicleClass::Tram)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -376,7 +410,22 @@ pub struct Lane {
     /// `MAX_STOP_BACK`; 0 for most lanes.
     #[serde(default)]
     pub stop_back: f64,
+    /// Position (m) from which vehicles can use the lane: the start of a turn
+    /// bay (see `LaneSpec::bay`), or the lane length for a parking lane. 0
+    /// for a full lane.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub opens: f64,
+    /// Turn in a junction: speed limit (m/s) of trucks, buses and trams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_limit: Option<f64>,
 }
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+
+/// A turn bay starts at least this far (m) into its road.
+const MIN_BAY_START: f64 = 8.0;
 
 /// Largest set-back (m) of a stop line for swept paths (see `Lane::stop_back`).
 pub const MAX_STOP_BACK: f64 = 8.0;
@@ -397,6 +446,15 @@ pub struct SweptZone {
 impl Lane {
     pub fn is_connector(&self) -> bool {
         self.kind == LaneKind::Connector
+    }
+    /// The lane is open along its whole length (not a turn bay or a parking
+    /// lane).
+    pub fn is_full(&self) -> bool {
+        self.opens == 0.0
+    }
+    /// Speed limit (m/s) for a vehicle of `class`: long ones turn slower.
+    pub fn limit_for(&self, class: VehicleClass) -> f64 {
+        self.long_limit.filter(|_| is_long(class)).map_or(self.speed_limit, |l| l.min(self.speed_limit))
     }
     pub fn allows(&self, m: ModeMask) -> bool {
         self.modes & m != 0
@@ -693,11 +751,15 @@ impl Design {
     fn new(net: &Network, params: &Params) -> Design {
         let (tp, bp) = (&params.truck, &params.bus);
         let (len, width) = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
+        Design::with_body(net, modes::TRUCK | modes::BUS, len, width)
+    }
+
+    fn with_body(net: &Network, m: ModeMask, len: f64, width: f64) -> Design {
         let poses = net
             .lanes
             .iter()
             .map(|l| {
-                if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
+                if len > 0.0 && l.is_connector() && l.allows(m) {
                     let lane = |q: Option<LaneId>| q.map(|q| &net.lanes[q].geom);
                     swept_poses(&l.geom, lane(l.from_lane), lane(l.to_lane), len)
                 } else {
@@ -706,6 +768,43 @@ impl Design {
             })
             .collect();
         Design { len, width, poses }
+    }
+
+    /// Position of the front on lane `lane` (length `total`) where a front
+    /// corner first comes over the strip of `width` along `line`.
+    fn first_contact(&self, lane: LaneId, total: f64, line: &Polyline, width: f64) -> Option<f64> {
+        let poses = &self.poses[lane];
+        let step = (total + self.len) / (poses.len().max(2) - 1) as f64;
+        let on = |p: Vec2| {
+            let (t, d) = line.project(p);
+            t > 0.0 && t < line.length() && d.abs() < width / 2.0 + PERSON_ROOM
+        };
+        let k = poses.iter().position(|&(mid, axis)| {
+            let (front, side) = (mid + axis * (self.len / 2.0), axis.perp_left() * (self.width / 2.0));
+            on(front + side) || on(front - side)
+        })?;
+        // (The place before it.)
+        Some(((k as f64 - 1.0) * step).max(0.0)).filter(|&s| s < total)
+    }
+
+    /// Position of the rear (front minus the body length) on lane `lane`
+    /// (length `total`) where the last part of the body leaves the strip of
+    /// `width` along `line`.
+    fn last_contact(&self, lane: LaneId, total: f64, line: &Polyline, width: f64) -> Option<f64> {
+        let poses = &self.poses[lane];
+        let step = (total + self.len) / (poses.len().max(2) - 1) as f64;
+        let k = poses.iter().rposition(|&(mid, axis)| {
+            let side = axis.perp_left() * (self.width / 2.0);
+            [-0.5, -0.25, 0.0, 0.25, 0.5].iter().any(|&part| {
+                let p = mid + axis * (self.len * part);
+                [p + side, p - side].iter().any(|&q| {
+                    let (t, d) = line.project(q);
+                    t > 0.0 && t < line.length() && d.abs() < width / 2.0 + PERSON_ROOM
+                })
+            })
+        })?;
+        // (The place after it.)
+        Some((k as f64 + 1.0) * step - self.len).filter(|&s| s < total)
     }
 
     /// Smallest distance from `p` to the swept body on lane `lane` (see
@@ -1078,6 +1177,8 @@ impl Network {
                     swept: vec![],
                     swept_by: vec![],
                     stop_back: 0.0,
+                    opens: 0.0,
+                    long_limit: None,
                     gap: None,
                     major_lanes: 0,
                     diverge: vec![],
@@ -1092,6 +1193,9 @@ impl Network {
                 if k + 1 < ids.len() {
                     net.lanes[ids[k]].inner = Some(ids[k + 1]);
                 }
+            }
+            for (&q, ls) in ids.iter().zip(&spec.lanes).filter(|(_, ls)| ls.bay > 0.0) {
+                net.lanes[q].opens = (net.lanes[q].length - ls.bay).max(MIN_BAY_START);
             }
             net.links[li].length = net.lanes[ids[0]].length;
             net.links[li].lanes = ids;
@@ -1139,6 +1243,10 @@ impl Network {
             }
             net.add_connector(a, c, m, params);
         }
+        // A bay that no turn starts from: parked vehicles to the end.
+        for l in net.lanes.iter_mut().filter(|l| l.opens > 0.0 && l.next.is_empty()) {
+            l.opens = l.length;
+        }
 
         // 5. Walk graph: user nodes/edges, sidewalks, crossings.
         for p in &b.walk_nodes {
@@ -1160,11 +1268,12 @@ impl Network {
             (0..net.nodes.len()).map(|n| b.crossing_requests.iter().rev().find(|&&(cn, _)| cn == n).map(|&(_, c)| c)).collect();
         // Design vehicle for corner clearance: the longest truck or bus.
         let design = Design::new(&net, params);
+        let car = Design::with_body(&net, modes::CAR, params.car.length.max, params.car.width);
         net.build_sidewalks_and_crossings(&road_ends, &trims, &crossing_ctl, b.crossing_width, &design);
 
         // 6. Conflicts.
         for n in 0..net.nodes.len() {
-            net.compute_conflicts(n, &design);
+            net.compute_conflicts(n, &design, &car);
             net.compute_swept(n, &design);
             net.stop_before_crossings(n);
         }
@@ -1335,7 +1444,12 @@ impl Network {
                         continue;
                     }
                     let ins: Vec<LaneId> = self.links[il].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
-                    let outs: Vec<LaneId> = self.links[ol].lanes.iter().copied().filter(|&l| self.lanes[l].modes & cat != 0).collect();
+                    let outs: Vec<LaneId> = self.links[ol]
+                        .lanes
+                        .iter()
+                        .copied()
+                        .filter(|&l| self.lanes[l].modes & cat != 0 && self.lanes[l].opens == 0.0)
+                        .collect();
                     if ins.is_empty() || outs.is_empty() {
                         continue;
                     }
@@ -1391,7 +1505,8 @@ impl Network {
                         // A hairpin (only reached at a plain joint): lane to lane, as straight on.
                         Turn::Straight | Turn::UTurn => {
                             let turn_lane = cat == modes::MOTOR && ins.len() > 1 && far_turn_lanes.contains(&il);
-                            for (i, &a) in ins[..ins.len() - turn_lane as usize].iter().enumerate() {
+                            let through = ins[..ins.len() - turn_lane as usize].iter().filter(|&&a| self.lanes[a].opens == 0.0);
+                            for (i, &a) in through.enumerate() {
                                 let c = outs[i.min(outs.len() - 1)];
                                 add(a, c);
                             }
@@ -1418,8 +1533,9 @@ impl Network {
         };
         let turn = self.classify_turn(d0, d3);
         let r = geom.min_radius();
-        let v_turn = (params.junction.turn_lateral_accel * r).sqrt();
-        let speed = la.speed_limit.min(lc.speed_limit).min(v_turn).max(2.0);
+        let limit = la.speed_limit.min(lc.speed_limit);
+        let long_limit = limit.min((params.junction.turn_lateral_accel * r).sqrt()).max(2.0);
+        let speed = limit.min(params.junction.turn_speed(r)).max(2.0);
         let in_link = la.link.unwrap();
         let sign = self.approach_sign(in_link);
         let id = self.lanes.len();
@@ -1457,6 +1573,8 @@ impl Network {
             swept: vec![],
             swept_by: vec![],
             stop_back: 0.0,
+            opens: 0.0,
+            long_limit: Some(long_limit),
             gap: None,
             major_lanes: 0,
             diverge: vec![],
@@ -1992,7 +2110,7 @@ impl Network {
         }
     }
 
-    fn compute_conflicts(&mut self, n: NodeId, design: &Design) {
+    fn compute_conflicts(&mut self, n: NodeId, design: &Design, car: &Design) {
         let conns = self.nodes[n].connectors.clone();
         let mut new: Vec<(PathRef, Conflict)> = Vec::new();
         let mut diverges: Vec<(LaneId, LaneId, f64)> = Vec::new();
@@ -2026,6 +2144,7 @@ impl Network {
                             other_end: lb.length,
                             i_yield: a_yields,
                             kind: ConflictKind::Merge,
+                            car_zone: None,
                         },
                     ));
                     new.push((
@@ -2038,6 +2157,7 @@ impl Network {
                             other_end: la.length,
                             i_yield: !a_yields,
                             kind: ConflictKind::Merge,
+                            car_zone: None,
                         },
                     ));
                     continue;
@@ -2053,6 +2173,7 @@ impl Network {
                             other_end: zb.1,
                             i_yield: a_yields,
                             kind: ConflictKind::Cross,
+                            car_zone: None,
                         },
                     ));
                     new.push((
@@ -2065,6 +2186,7 @@ impl Network {
                             other_end: za.1,
                             i_yield: !a_yields,
                             kind: ConflictKind::Cross,
+                            car_zone: None,
                         },
                     ));
                 }
@@ -2090,17 +2212,28 @@ impl Network {
                     if let Some(s) = (0..steps).map(|k| k as f64 * 0.25).find(|&s| corner_on(s)) {
                         zl.0 = s;
                     }
+                    // The body lies along the chord, not along the tangent.
+                    if let Some(s) = car.first_contact(c, l.length, &cr.geom, cr.width) {
+                        zl.0 = zl.0.min(s);
+                    }
+                    if let Some(s) = car.last_contact(c, l.length, &cr.geom, cr.width) {
+                        zl.1 = zl.1.max(s);
+                    }
                     // A long heavy vehicle swings out beyond its lane on a
                     // turn: the zone on the crossing covers its swept body.
-                    if l.allows(modes::TRUCK | modes::BUS) && design.len > 0.0 {
+                    let swept = |d: &Design, mut z: (f64, f64)| {
                         let steps = (cr.length / 0.25).ceil().max(1.0) as usize;
-                        for k in 0..=steps {
-                            let t = cr.length * k as f64 / steps as f64;
-                            if design.swept_distance(c, cr.geom.point_at(t)) < cr.width / 2.0 {
-                                zc = (zc.0.min(t), zc.1.max(t));
+                        for t in (0..=steps).map(|k| cr.length * k as f64 / steps as f64) {
+                            if d.swept_distance(c, cr.geom.point_at(t)) < cr.width / 2.0 {
+                                z = (z.0.min(t), z.1.max(t));
                             }
                         }
-                    }
+                        z
+                    };
+                    zc = swept(design, zc);
+                    // The body of a car needs less.
+                    let z = swept(car, (f64::INFINITY, f64::NEG_INFINITY));
+                    let car_zone = (z.0 < z.1).then_some((z.0.max(zc.0), z.1.min(zc.1)));
                     let veh_yields = matches!(cr.control, CrossingControl::Zebra | CrossingControl::Signal);
                     new.push((
                         PathRef::Lane(c),
@@ -2112,6 +2245,7 @@ impl Network {
                             other_end: zc.1,
                             i_yield: veh_yields,
                             kind: ConflictKind::Cross,
+                            car_zone,
                         },
                     ));
                     new.push((
@@ -2124,6 +2258,7 @@ impl Network {
                             other_end: zl.1,
                             i_yield: !veh_yields,
                             kind: ConflictKind::Cross,
+                            car_zone,
                         },
                     ));
                 }
@@ -2277,7 +2412,7 @@ impl Network {
             // The true distance to the closest point (the lateral offset
             // alone misses a point beyond a segment end).
             let out = (l.geom.point_at(s).distance(at) - l.width / 2.0).max(0.0);
-            if s <= 0.0 || s >= l.length || out > reach {
+            if s <= l.opens || s >= l.length || out > reach {
                 continue;
             }
             let key = [out, -(l.z_at(s) / LEVEL_SEPARATION).round(), lat.abs()];

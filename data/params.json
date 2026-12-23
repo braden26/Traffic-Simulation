@@ -356,6 +356,7 @@
     "request_distance": 40.0,
     "deadlock_wait": 15.0,
     "turn_lateral_accel": 2.0,
+    "tight_turn_lateral_accel": 3.4,
     "stop_speed": 0.3,
     "teleport_after": 0.0,
     "stop_sign": {

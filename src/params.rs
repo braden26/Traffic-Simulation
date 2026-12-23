@@ -251,6 +251,10 @@ pub struct JunctionParams {
     pub deadlock_wait: f64,
     /// Comfortable lateral acceleration for turn speeds (m/s^2). [D]
     pub turn_lateral_accel: f64,
+    /// The same on the tightest turns (radius 5 m or less) for cars: drivers
+    /// accept more at low speed. NACTO turn speeds, 9.1 mph at 15 ft and
+    /// 15.0 mph at 45 ft, are 3.6 and 3.3 m/s^2 (FHWA-HRT-21-105, Table 6). [V]
+    pub tight_turn_lateral_accel: f64,
     /// Speed below which a vehicle counts as stopped (m/s).
     pub stop_speed: f64,
     /// Stuck vehicles are removed after this time (s). 0 = never. [D]
@@ -260,6 +264,15 @@ pub struct JunctionParams {
     /// every driver stops fully.
     #[serde(default)]
     pub stop_sign: StopSignCompliance,
+}
+
+impl JunctionParams {
+    /// Speed (m/s) of a car in a turn with radius `r` (m): between the
+    /// lateral accelerations of a tight turn and of a wide one (from 20 m).
+    pub fn turn_speed(&self, r: f64) -> f64 {
+        let wide = ((r - 5.0) / 15.0).clamp(0.0, 1.0);
+        ((self.tight_turn_lateral_accel + wide * (self.turn_lateral_accel - self.tight_turn_lateral_accel)) * r).sqrt()
+    }
 }
 
 /// Shares of drivers who, with no conflict in sight, stop fully, roll
@@ -816,6 +829,7 @@ impl Default for Params {
                 request_distance: 40.0,
                 deadlock_wait: 15.0,
                 turn_lateral_accel: 2.0,
+                tight_turn_lateral_accel: 3.4,
                 stop_speed: 0.3,
                 teleport_after: 0.0,
                 stop_sign: StopSignCompliance::default(),

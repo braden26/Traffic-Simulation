@@ -142,10 +142,12 @@ impl Simulation {
             .filter(|&l| !by_address || via == Some(l))
             .filter(|&l| {
                 let lanes = &self.net.links[l].lanes;
-                lanes.iter().filter(|&&q| self.net.lanes[q].allows(mask)).count() >= min_lanes && self.net.lanes[lanes[0]].allows(mask) && {
-                    let (from, to) = spots(self.net.lanes[lanes[0]].length, own);
-                    from <= to
-                }
+                lanes.iter().filter(|&&q| self.net.lanes[q].allows(mask) && self.net.lanes[q].is_full()).count() >= min_lanes
+                    && self.net.lanes[lanes[0]].allows(mask)
+                    && {
+                        let (from, to) = spots(self.net.lanes[lanes[0]].length, own);
+                        from <= to
+                    }
             })
             .collect();
         if cands.is_empty() {

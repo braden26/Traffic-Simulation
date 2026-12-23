@@ -76,15 +76,72 @@ Open:
 
   Turns that wait for people hold the edge lanes of the avenues: 83 % of the
   cars there go straight on, most of them because they turn within the next
-  300 m. The lane choice changes little. One junction alone is not stricter
-  than the HCM (`examples/turn_capacity.rs`), so the counts themselves (most
-  from 2012-2019, before lanes went to buses and bicycles) can be too high for
-  today. Bus lanes and the early walk signal (LPI) are not in the model; both
-  take capacity from cars.
+  300 m. The lane choice changes little. (An earlier
+  version of this text said that one junction alone is not stricter than the
+  HCM. That was wrong, see Section 4.) The counts themselves (most from
+  2012-2019, before lanes went to buses and bicycles) can also be too high for
+  today: NYC DOT gives 750-1,000 vehicles per hour as the peak of 6th Avenue in
+  2026, and the counts of 2017 here have 1,650-1,900. Bus lanes and the early
+  walk signal (LPI) are not in the model; both take capacity from cars.
 - At demand 1.0 the number of vehicles still grows slowly: about 4,700 after
   one hour and 5,900 after two hours (fast model).
 
-## 4. Faults of the model that heavy traffic showed (corrected)
+## 4. Turns through people on the crosswalk
+
+The model let too few cars turn through people. The example that compared one
+junction with the HCM was wrong: it had turns on red, and it counted cars that
+missed the turn. Turning cars per hour (`examples/turn_capacity.rs`):
+
+| Turn | People/h | Before | Now | HCM |
+|---|---|---|---|---|
+| Avenue into a street, 1 exit lane | 1,000 | 136 | 218 | 310 |
+| Avenue into a street, 2 exit lanes | 1,000 | 154 | 238 | 490 |
+| Street into an avenue | 1,000 | 158 | 186 | 318 |
+| Avenue into a street, 1 exit lane | 1,500 | 138 | 186 | 237 |
+| Avenue into a street, 2 exit lanes | 1,500 | 136 | 202 | 446 |
+| Street into an avenue | 1,500 | 78 | 130 | 274 |
+
+What changed:
+
+- A car kept clear of the part of the crosswalk that a 10 m truck needs. It now
+  has its own part.
+- A driver waited at the stop line until the whole way was free. A turning car
+  now goes up to the crosswalk and waits there for a gap.
+- Cars turn at the speeds of the NACTO guide (9 mph at 15 ft radius, 15 mph at
+  45 ft): side acceleration 3.4 m/s2 in a tight turn, 2.0 m/s2 from 20 m.
+- The avenues with a bicycle lane have a left turn lane of 40 m, about six
+  parking spaces (NYC DOT: 8th and 9th Avenue have a turn lane or a mixing zone
+  at most of these junctions). Upstream of it is parking.
+
+Still open: with two or more exit lanes real drivers go around the people into
+the free lane; in the model each turn has one exit lane.
+
+Midtown at demand 1.0, 1,500 s, then 500 s, seeds 1 and 2:
+
+| | Before | Now |
+|---|---|---|
+| Avenue volumes / old counts | 0.41, 0.42 | 0.49, 0.42 |
+| Cross street volumes / old counts | 0.38, 0.42 | 0.44, 0.47 |
+| Mean speed of all cars | 5.2, 5.3 mph | 5.9, 6.1 mph |
+| Trips that ended | 3,320, 3,263 | 3,571, 3,571 |
+| Vehicles on the streets | 3,385, 3,390 | 3,151, 3,055 |
+
+One hour (3,000 s, then 500 s, seeds 1 and 2):
+
+| | Before | Now | Now, demand 1.17 |
+|---|---|---|---|
+| Avenue volumes / old counts | 0.43, 0.44 | 0.50, 0.48 | 0.50, 0.51 |
+| Cross street volumes / old counts | 0.41, 0.47 | 0.50, 0.53 | 0.53, 0.56 |
+| Mean speed of all cars | 3.4, 3.5 mph | 4.3, 4.0 mph | 3.3, 3.2 mph |
+| Trips that ended | 6,844, 6,924 | 7,562, 7,531 | 8,012, 7,576 |
+| Vehicles on the streets | 5,274, 5,298 | 4,620, 4,778 | 5,961, 6,310 |
+
+The queues still grow in the first hour, more slowly than before. Thus demand
+1.0 stays at 0.6 of the volume of today. Tried without a clear gain: a second
+rule for the lane choice (drivers leave a lane that they need only after a
+later junction), and a lane plan of 90 m in place of 300 m (more missed turns).
+
+## 5. Faults of the model that heavy traffic showed (corrected)
 
 - Delivery trucks stopped so near a junction that the next truck stood in
   the junction for the whole delivery (up to one hour).
@@ -104,7 +161,7 @@ Open:
 - A turning truck that waited for people stopped with its front corner on the
   crosswalk.
 
-## 5. The congestion charge
+## 6. The congestion charge
 
 The volumes of the model are those of today, with the $9 charge in them. For
 another amount, the number of trips changes (`demand::RoadCharge`):
@@ -127,7 +184,7 @@ at $0 and $9 [D]; new trips react at once, real drivers need weeks; the model
 has no other routes around the zone and no change of the time of a trip.
 Trips that stay on 12th Avenue (Route 9A) are free, as in the real rules.
 
-## 6. Sources
+## 7. Sources
 
 - MnDOT 2023-22: Impact of Speed Limit Changes on Urban Streets
 - NYC DOT Automated Traffic Volume Counts: https://data.cityofnewyork.us/d/7ym2-wayt
@@ -136,3 +193,7 @@ Trips that stay on 12th Avenue (Route 9A) are free, as in the real rules.
 - Midtown speeds 2010-2017 (about 5 mph): https://www.nyc.gov/html/dot/downloads/pdf/mobility-report-2018-print.pdf
 - MTA, Congestion Relief Zone Tolling, First Evaluation Report (January 2026), tables 2-1 to 2-3, 2-6, 3-2: https://www.railwayage.com/wp-content/uploads/2026/01/CBDTP_evaluationreport_FIN_v1-1_123125.pdf
 - Cook et al., congestion pricing in New York: https://nber.org/papers/w33584
+- NYC DOT, 8th and 9th Avenue bicycle lanes (2011): https://www.nyc.gov/html/dot/downloads/pdf/201109_8th_9th_cb4_slides.pdf
+- NYC DOT, Cycling at a Crossroads (2018): https://www.nyc.gov/html/dot/downloads/pdf/cycling-at-a-crossroads-2018.pdf
+- NYC DOT, 6th Avenue (June 2026): https://www.nyc.gov/html/dot/downloads/pdf/sixth-ave-watts-st-w59-st-cb5-jun2026.pdf
+- FHWA-HRT-21-105, table 6 (turn speeds): https://www.fhwa.dot.gov/publications/research/safety/21105/21105.pdf

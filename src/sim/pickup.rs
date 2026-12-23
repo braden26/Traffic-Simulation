@@ -302,7 +302,9 @@ impl Simulation {
     /// Lanes on which a vehicle of `class` can be put down.
     pub fn put_down_lanes(&self, class: VehicleClass) -> Vec<LaneId> {
         let m = class.mask();
-        (0..self.net.lanes.len()).filter(|&i| self.net.lanes[i].link.is_some() && self.net.lanes[i].allows(m)).collect()
+        (0..self.net.lanes.len())
+            .filter(|&i| self.net.lanes[i].link.is_some() && self.net.lanes[i].allows(m) && self.net.lanes[i].is_full())
+            .collect()
     }
 
     fn plan_new_vehicle(&self, class: VehicleClass, on_call: bool, at: Vec2) -> Result<(Vehicle, VehiclePlan), String> {
@@ -426,7 +428,7 @@ impl Simulation {
         let on_street = self.net.lanes[v.lane].link.is_some();
         let mut best: Option<([f64; 3], LaneId, f64)> = None;
         for (i, l) in self.net.lanes.iter().enumerate() {
-            if l.link.is_none() || !l.allows(m) {
+            if l.link.is_none() || !l.allows(m) || !l.is_full() {
                 continue;
             }
             let (s, lat) = l.geom.project(at);

@@ -3,13 +3,16 @@
 use crate::car_following::time_to_cover;
 use crate::geom::Vec2;
 use crate::junction::ped_window;
-use crate::network::{CrossingControl, CrossingId, PathRef, WalkNodeId};
+use crate::network::{is_long, CrossingControl, CrossingId, PathRef, WalkNodeId};
 use crate::pedestrian::{ttc_force, weidmann_factor, Ped, PedState};
 use crate::rng::{keyed_u01, stream, SplitMix64};
 use crate::routing::walk_path;
 use crate::signals::{Aspect, ControlMode, GroupDemand};
 use crate::sim::{PedOcc, Simulation};
-use crate::vehicle::DwellPhase;
+use crate::vehicle::{DwellPhase, VehicleClass, VehicleId};
+
+/// One class for each strip of a crossing (`Conflict::my_part`).
+const STRIP_CLASSES: [VehicleClass; 2] = [VehicleClass::Truck, VehicleClass::Car];
 
 /// After this time (s) without progress the push of the others gets weaker,
 /// down to this share [D].
@@ -392,15 +395,20 @@ impl Simulation {
         let t_c = cr.length / p.v_pref + pp.crossing_start_time + pp.group_row_time * (rows - 1.0);
         for k in &cr.conflicts {
             let PathRef::Lane(c) = k.other else { continue };
-            let Some(mine) = ped_window(&me, k.my_begin, k.my_end, cr.length) else { continue };
             for u in self.users_of_connector(c) {
                 let w = &self.vehicles[u];
+                let (b, e) = k.my_part(w.class);
+                let Some(mine) = ped_window(&me, b, e, cr.length) else { continue };
                 let Some(win) = self.vehicle_window(u, c, k.other_begin, k.other_end, true) else { continue };
                 let committed = w.committed == Some(c) || self.dist_to_connector(u, c).is_some_and(|d| d <= 0.0);
                 if committed {
                     // Stands before the crossing: it waits for people on it.
                     let d = self.dist_to_connector(u, c).unwrap_or(0.0) + k.other_begin;
                     if !gap_rule && w.v < 0.1 && d > 0.3 {
+                        continue;
+                    }
+                    // One that turns and can still stop gives way.
+                    if !gap_rule && d > w.v * w.v / (2.0 * 3.0) + 0.5 * w.v + 0.5 && self.yields_at(c, x) {
                         continue;
                     }
                     if win.overlaps(&mine, h) {
@@ -437,19 +445,27 @@ impl Simulation {
         (true, violation)
     }
 
+    /// Do vehicles on connector `c` give way to people on crossing `x`?
+    fn yields_at(&self, c: usize, x: CrossingId) -> bool {
+        self.net.crossings[x].control == CrossingControl::Signal
+            && self.net.lanes[c].conflicts.iter().any(|k| k.i_yield && k.other == PathRef::Crossing(x))
+    }
+
     /// Is a vehicle on the lane strip of conflict `k` now, or will one that
     /// can no longer stop reach it before pedestrian `p` has crossed it?
-    /// `zb` is where the strip begins in the walking direction on a crossing
-    /// of length `len`, `s_dir` the place of `p` on it.
-    fn strip_busy(&self, p: &Ped, k: &crate::network::Conflict, zb: f64, len: f64, forward: bool, s_dir: f64) -> bool {
+    /// Only vehicles as long as those of `class`, with their own strip
+    /// (`Conflict::my_part`). `len`: length of the crossing, `s_dir`: the
+    /// place of `p` on it in the walking direction.
+    fn strip_busy(&self, p: &Ped, k: &crate::network::Conflict, class: VehicleClass, len: f64, forward: bool, s_dir: f64) -> bool {
         let PathRef::Lane(c) = k.other else { return false };
-        let ze = if forward { k.my_end } else { len - k.my_begin };
-        debug_assert!(ze >= zb);
+        let (b, e) = k.my_part(class);
+        let ze = if forward { e } else { len - b };
+        let same = |u: VehicleId| is_long(self.vehicles[u].class) == is_long(class);
         // Time for me to clear the strip if I go on now.
         let t_clear = (ze - (s_dir - p.radius)) / p.v_pref.max(0.5);
         let h = self.params.junction.conflict_headway;
-        self.path_occupied(PathRef::Lane(c), k.other_begin, k.other_end, usize::MAX)
-            || self.users_of_connector(c).into_iter().any(|u| {
+        self.occ[c].iter().any(|o| !o.diverge && o.pos > k.other_begin && o.pos - o.len < k.other_end && same(o.veh))
+            || self.users_of_connector(c).into_iter().filter(|&u| same(u)).any(|u| {
                 let w = &self.vehicles[u];
                 let to_line = self.dist_to_connector(u, c);
                 let committed = w.committed == Some(c) || to_line.is_some_and(|d| d <= 0.0);
@@ -659,14 +675,17 @@ impl Simulation {
             // commit). Wait at the strip edge until it is clear.
             if let Some(x) = edge.crossing {
                 for k in &self.net.crossings[x].conflicts {
-                    let (zb, _) = if forward { (k.my_begin, k.my_end) } else { (len - k.my_end, len - k.my_begin) };
-                    let front = s_dir + p.radius;
-                    if front > zb + 0.05 || zb - front > 1.5 {
-                        continue; // inside already (keep clearing) or not near yet
-                    }
-                    if self.strip_busy(p, k, zb, len, forward, s_dir) {
-                        let st = zb - p.radius - 0.05;
-                        hold[i] = Some(hold[i].map_or(st, |h: f64| h.min(st)));
+                    for class in STRIP_CLASSES {
+                        let (b, e) = k.my_part(class);
+                        let zb = if forward { b } else { len - e };
+                        let front = s_dir + p.radius;
+                        if front > zb + 0.05 || zb - front > 1.5 {
+                            continue; // inside already (keep clearing) or not near yet
+                        }
+                        if self.strip_busy(p, k, class, len, forward, s_dir) {
+                            let st = zb - p.radius - 0.05;
+                            hold[i] = Some(hold[i].map_or(st, |h: f64| h.min(st)));
+                        }
                     }
                 }
                 if let Some(st) = hold[i] {
@@ -851,8 +870,11 @@ impl Simulation {
                     let nfwd = p.path_from[p.edge_idx + 1] == nwe.a;
                     let nlen = nwe.geom.length();
                     let busy = self.net.crossings[x].conflicts.iter().any(|k| {
-                        let zb = if nfwd { k.my_begin } else { nlen - k.my_end };
-                        zb < p.radius + KERB_STEP && self.strip_busy(p, k, zb, nlen, nfwd, 0.0)
+                        STRIP_CLASSES.iter().any(|&class| {
+                            let (b, e) = k.my_part(class);
+                            let zb = if nfwd { b } else { nlen - e };
+                            zb < p.radius + KERB_STEP && self.strip_busy(p, k, class, nlen, nfwd, 0.0)
+                        })
                     });
                     if busy {
                         break;
