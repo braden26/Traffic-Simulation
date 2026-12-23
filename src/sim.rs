@@ -223,6 +223,13 @@ pub struct Simulation {
     pub(crate) walks_on: bool,
     /// No free pedestrian id is below this one.
     pub(crate) free_ped_from: usize,
+    /// The people to whom the rules of `ped_sim` apply in this step (the
+    /// others have moved already, see `walk_alone`).
+    pub(crate) ped_ids: Vec<usize>,
+    pub(crate) ped_frames: Vec<crate::ped_sim::PedFrame>,
+    pub(crate) first_strips: Vec<[f64; 2]>,
+    /// The straight sidewalks, by walk edge.
+    pub(crate) walk_lines: Vec<Option<crate::ped_alone::WalkLine>>,
     /// Paths of the walks so far, by (start, end); the walk graph is fixed.
     pub(crate) walk_paths: crate::rng::FastMap<(usize, usize), Option<Vec<usize>>>,
     /// Where people avoid each other (None: everywhere).
@@ -309,6 +316,10 @@ impl Simulation {
             walks_on: true,
             free_ped_from: 0,
             walk_paths: Default::default(),
+            walk_lines: crate::ped_alone::walk_lines(&net),
+            first_strips: crate::ped_alone::first_strips(&net),
+            ped_ids: Vec::new(),
+            ped_frames: Vec::new(),
             ped_detail: None,
             passenger_share: 0.0,
             road_charge: None,
@@ -487,6 +498,7 @@ impl Simulation {
         self.rebuild_occupancy();
         self.update_plans();
         self.update_sirens();
+        self.walk_alone(dt);
         self.build_crossing_occ();
         self.update_signals(dt);
         self.update_peds(dt);

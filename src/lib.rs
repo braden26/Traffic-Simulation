@@ -20,6 +20,7 @@ mod lane_sim;
 pub mod manhattan;
 pub mod network;
 pub mod params;
+mod ped_alone;
 pub mod ped_sim;
 pub mod pedestrian;
 pub mod rail;
