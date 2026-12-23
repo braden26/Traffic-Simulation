@@ -1961,7 +1961,21 @@ impl Network {
             let cr = &self.crossings[cid];
             for &c in &conns {
                 let l = &self.lanes[c];
-                if let Some((zl, mut zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
+                if let Some((mut zl, mut zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
+                    // In a turn, a front corner comes onto the crossing before
+                    // the zone of the two straight strips begins.
+                    let steps = (zl.0 / 0.25).ceil() as usize;
+                    let corner_on = |s: f64| {
+                        let side = l.geom.tangent_at(s).perp_left() * (l.width / 2.0);
+                        let on = |p: Vec2| {
+                            let (t, d) = cr.geom.project(p);
+                            t > 0.0 && t < cr.length && d.abs() < cr.width / 2.0
+                        };
+                        on(l.geom.point_at(s) + side) || on(l.geom.point_at(s) - side)
+                    };
+                    if let Some(s) = (0..steps).map(|k| k as f64 * 0.25).find(|&s| corner_on(s)) {
+                        zl.0 = s;
+                    }
                     // A long heavy vehicle swings out beyond its lane on a
                     // turn: the zone on the crossing covers its swept body.
                     if l.allows(modes::TRUCK | modes::BUS) && design.len > 0.0 {
