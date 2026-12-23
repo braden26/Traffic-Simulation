@@ -1353,7 +1353,19 @@ impl Simulation {
                         // A rider beside the lane centre reaches the zone
                         // earlier in a turn than the centre line does.
                         let margin = 0.5 + if v.class.is_micro() { 0.5 * lat.abs() } else { 0.0 };
-                        emit_stop(base + c.my_begin, margin, &mut acc);
+                        let mut stop = c.my_begin;
+                        // Not on a crossing before the zone: people there
+                        // would wait for this vehicle, and the one in the
+                        // zone for the people.
+                        if matches!(c.other, PathRef::Lane(_)) {
+                            for x in l.conflicts.iter().filter(|x| matches!(x.other, PathRef::Crossing(_))) {
+                                let dist = base + x.my_begin;
+                                if x.my_begin < stop && c.my_begin < x.my_end && dist > 0.05 && speed * speed / (2.0 * dist) <= p.b {
+                                    stop = x.my_begin;
+                                }
+                            }
+                        }
+                        emit_stop(base + stop, margin, &mut acc);
                     }
                 }
             }
