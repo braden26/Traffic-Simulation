@@ -44,6 +44,8 @@
   #tollBox input { width: 120px; height: 28px; }
   #tollOut { min-width: 2.6em; font-weight: 600; }
   #tripCard { position: absolute; top: 8px; left: 8px; max-width: 270px; padding: 8px 10px; border-radius: 8px; background: rgba(11,18,32,0.88); border: 1px solid #2f6fbf; font-size: 13px; line-height: 1.45; pointer-events: none; }
+  #mini { position: absolute; right: 10px; bottom: 10px; border: 1px solid #4a5568; border-radius: 6px; background: rgba(17,22,30,.88); cursor: pointer; touch-action: none; }
+  #mini.hidden { display: none; }
   #tripCard.hidden { display: none; }
   #tripCard b { font-size: 14px; }
   #sigCard, #junCard { position: absolute; bottom: 8px; left: 8px; width: min(340px, calc(100% - 76px)); max-height: calc(100% - 16px); overflow-y: auto; padding: 10px 12px; border-radius: 8px; background: rgba(11,18,32,0.93); border: 1px solid #ffb000; font-size: 13px; line-height: 1.45; }
@@ -172,6 +174,7 @@
     </div>
     <canvas id="overlay"></canvas>
     <div id="tip"></div>
+    <canvas id="mini" class="hidden" role="img" aria-label="Overview map: tap or drag to move the view"></canvas>
     <div id="tripCard" class="hidden" aria-live="polite"></div>
     <div id="sigCard" class="hidden" role="group" aria-label="Green times of the traffic light"></div>
     <div id="junCard" class="hidden" role="group" aria-label="Type of the junction"></div>

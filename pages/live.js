@@ -121,6 +121,7 @@
           x.tl_weather(m.kind);
         } else if (m.cmd === "view") {
           x.tl_view(m.x0, m.y0, m.x1, m.y1);
+          postMessage({ type: "view", t: x.tl_time(), jump: m.jump });
         } else if (m.cmd === "fast") {
           x.tl_fast_model(m.on);
         } else if (m.cmd === "step") {
@@ -145,6 +146,7 @@
   let worker = null, runId = 0;
   let started = false;   // network and first frame are in the viewer
   let sentView = null, sentAt = -1e9; // last view sent to the core (fast model)
+  let skipPast = null;   // the view went to another place: frames after this time show it
   let linkLanes = null, heat = null, heatPending = false, heatAt = -1e9; // delay map
   let trip = null, tripId = null, tripPending = false, tripAt = -1e9;    // follow camera
   let inFlight = 0;      // step requests not answered yet
@@ -192,7 +194,7 @@
     worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, round: round === ROUND_AS_BUILT ? null : round, junctions, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0, weather: +$("weather").value }, [copy.buffer]);
     near = null; nearPending = false; nearAt = -1e9;
     if ($("nearMap").checked) worker.postMessage({ cmd: "watchNear", on: 1 });
-    sentView = null;
+    sentView = null; skipPast = null;
     $("seed").textContent = seed;
   }
 
@@ -232,6 +234,8 @@
     } else if (m.type === "heat") {
       heat = JSON.parse(m.heat);
       heatPending = false;
+    } else if (m.type === "view") {
+      if (m.jump) skipPast = m.t;
     } else if (m.type === "near") {
       nearPending = false;
       if ($("nearMap").checked) { near = JSON.parse(m.near); showStats(); }
@@ -272,6 +276,12 @@
     const speed = +speedSel.value;
     if (playing) {
       if (lastTs != null) shownT += Math.min(0.25, (ts - lastTs) / 1000) * speed;
+      // Go on to the first frame with the road users of the new place.
+      if (skipPast != null && lastT > skipPast + 1e-6) {
+        const f = TV.recording.frames.find((q) => q.t > skipPast + 1e-6);
+        if (f) shownT = Math.max(shownT, f.t);
+        skipPast = null;
+      }
       behind = shownT > lastT + 0.05;
       if (shownT > lastT) shownT = lastT;
       TV.seek(shownT);
@@ -282,6 +292,7 @@
     drawIncidents();
     drawHeat(ts);
     drawNear(ts);
+    drawMini(ts);
     drawTrip(ts);
     drawHand(ts);
     askSignal(ts);
@@ -371,7 +382,7 @@
     $("pickBtn").setAttribute("aria-pressed", String(t === "pick"));
     $("addBtn").setAttribute("aria-pressed", String(t === "add"));
     $("stage").classList.toggle("hand", !!t);
-    if (t && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("sigBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
+    if (t && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("sigBtn").setAttribute("aria-pressed", "false"); $("junBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
     handHint(t === "pick" ? "Tap a car, bicycle or person to pick it up." : t === "add" ? addHint() : "");
   }
   function addHint() { return `Tap a ${held.code === 4 ? "sidewalk" : "street"} to add ${held.code === 3 || held.code === 5 ? "an" : "a"} ${NAMES[held.code]}. Each tap adds one (Esc stops).${held.code === 5 ? " Drivers near it move aside." : ""}`; }
@@ -460,7 +471,7 @@
   window.addEventListener("pointercancel", (e) => { if (e.isTrusted) { fingers.delete(e.pointerId); downAt = null; } }, true);
   $("stage").addEventListener("pointermove", (e) => { if (tool) handPos = { x: e.clientX, y: e.clientY }; }, true);
   $("stage").addEventListener("pointerup", (e) => {
-    if (!tool || !started || e.target.closest("#zoom") || !downAt) return;
+    if (!tool || !started || e.target.closest("#zoom, #mini") || !downAt) return;
     const tap = Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) < 8;
     downAt = null;
     if (!tap) return;
@@ -745,6 +756,75 @@
     g.restore();
   }
 
+  // ------------------------------------------------------------ overview map
+  // A small map of the whole city in the corner, while the view shows only a
+  // part of it: the streets, a dot for each vehicle (red: it stands still)
+  // and a frame around the view. Tap or drag on it to move the view.
+  const mini = $("mini");
+  let miniMap = null; // { net, box, w, h, k, streets, dots, at }
+  function buildMini(net) {
+    const lanes = net.lanes.filter((l) => l.points && l.points.length > 1 && l.kind !== "sidewalk" && l.kind !== "crosswalk" && l.kind !== "rail");
+    const box = [1e9, 1e9, -1e9, -1e9];
+    for (const l of lanes) for (const [x, y] of l.points) { box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], y); }
+    if (box[2] <= box[0] || box[3] <= box[1]) return null;
+    const pad = 0.03 * Math.max(box[2] - box[0], box[3] - box[1]);
+    box[0] -= pad; box[1] -= pad; box[2] += pad; box[3] += pad;
+    const most = stage.clientWidth < 600 ? 120 : 190, k = most / Math.max(box[2] - box[0], box[3] - box[1]);
+    const w = Math.round((box[2] - box[0]) * k), h = Math.round((box[3] - box[1]) * k), dpr = window.devicePixelRatio || 1;
+    const layer = () => { const c = document.createElement("canvas"); c.width = w * dpr; c.height = h * dpr; c.getContext("2d").scale(dpr, dpr); return c; };
+    const m = { net, box, w, h, k, dpr, size: stage.clientWidth < 600, streets: layer(), dots: layer(), at: -1e9 };
+    mini.width = w * dpr; mini.height = h * dpr;
+    mini.style.width = `${w}px`; mini.style.height = `${h}px`;
+    const g = m.streets.getContext("2d");
+    g.strokeStyle = "#77818f"; g.lineCap = "round";
+    for (const l of lanes) {
+      g.lineWidth = Math.max(0.6, (l.width || 3) * k);
+      g.beginPath();
+      l.points.forEach(([x, y], i) => { const px = (x - box[0]) * k, py = (box[3] - y) * k; if (i) g.lineTo(px, py); else g.moveTo(px, py); });
+      g.stroke();
+    }
+    return m;
+  }
+  function drawMini(ts) {
+    const net = TV.recording && TV.recording.network;
+    if (!net) return;
+    if (!miniMap || miniMap.net !== net || miniMap.size !== stage.clientWidth < 600) miniMap = buildMini(net) || { net, size: stage.clientWidth < 600 };
+    const m = miniMap, cam = TV.debugCam(), r = $("view").getBoundingClientRect();
+    const show = m.box && (r.width / cam.scale < 0.75 * (m.box[2] - m.box[0]) || r.height / cam.scale < 0.75 * (m.box[3] - m.box[1]));
+    mini.classList.toggle("hidden", !show);
+    if (!show) return;
+    if (ts - m.at > 500) {
+      m.at = ts;
+      const g = m.dots.getContext("2d"), f = shownFrame();
+      g.clearRect(0, 0, m.w, m.h);
+      for (const a of (f && f.agents) || []) {
+        if (a.kind === "pedestrian" || a.kind === "train") continue;
+        g.fillStyle = a.speed < 0.5 ? "#ff5a4d" : "#8fd0ff";
+        g.fillRect((a.x - m.box[0]) * m.k - 0.75, (m.box[3] - a.y) * m.k - 0.75, 1.5, 1.5);
+      }
+    }
+    const g = mini.getContext("2d");
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, mini.width, mini.height);
+    g.drawImage(m.streets, 0, 0); g.drawImage(m.dots, 0, 0);
+    g.scale(m.dpr, m.dpr);
+    // The view, at least a few pixels, and not outside the map.
+    const vw = Math.max(6, r.width / cam.scale * m.k), vh = Math.max(6, r.height / cam.scale * m.k);
+    const x = (cam.x - m.box[0]) * m.k, y = (m.box[3] - cam.y) * m.k;
+    const x0 = Math.max(1, x - vw / 2), y0 = Math.max(1, y - vh / 2), x1 = Math.min(m.w - 1, x + vw / 2), y1 = Math.min(m.h - 1, y + vh / 2);
+    g.fillStyle = "rgba(255,176,0,0.15)"; g.strokeStyle = "#ffb000"; g.lineWidth = 1.5;
+    if (x1 > x0 && y1 > y0) { g.fillRect(x0, y0, x1 - x0, y1 - y0); g.strokeRect(x0, y0, x1 - x0, y1 - y0); }
+  }
+  function miniMove(e) {
+    if (!miniMap || !miniMap.box) return;
+    const r = mini.getBoundingClientRect(), at = (v, n) => Math.max(0, Math.min(n, v));
+    TV.lookAt(miniMap.box[0] + at(e.clientX - r.left, r.width) / miniMap.k, miniMap.box[3] - at(e.clientY - r.top, r.height) / miniMap.k);
+  }
+  let miniHeld = false;
+  mini.addEventListener("pointerdown", (e) => { miniHeld = true; mini.setPointerCapture(e.pointerId); miniMove(e); e.preventDefault(); });
+  mini.addEventListener("pointermove", (e) => { if (miniHeld) miniMove(e); });
+  for (const type of ["pointerup", "pointercancel"]) mini.addEventListener(type, () => { miniHeld = false; });
+
   // ------------------------------------------------------------ near-miss map
   // Spots where road users came close to a crash since the box was ticked:
   // larger and redder with more of them.
@@ -975,8 +1055,10 @@
     const v = { x0: cam.x - hw, y0: cam.y - hh, x1: cam.x + hw, y1: cam.y + hh };
     const tol = 0.1 * Math.min(v.x1 - v.x0, v.y1 - v.y0);
     if (sentView && ["x0", "y0", "x1", "y1"].every((k) => Math.abs(v[k] - sentView[k]) < tol)) return;
+    // To another place: the frames made ahead have nobody there.
+    const o = sentView, jump = !!o && (v.x0 > o.x1 || v.x1 < o.x0 || v.y0 > o.y1 || v.y1 < o.y0);
     sentView = v; sentAt = ts;
-    worker.postMessage(Object.assign({ cmd: "view" }, v));
+    worker.postMessage(Object.assign({ cmd: "view", jump }, v));
   }
   $("fastModel").onchange = () => {
     if (worker) worker.postMessage({ cmd: "fast", on: $("fastModel").checked ? 1 : 0 });
@@ -1140,7 +1222,7 @@
   }
   for (const type of ["pointerdown", "pointermove", "pointerup", "click", "wheel"]) {
     stage.addEventListener(type, (e) => {
-      if (!incMode || tool || e.target.closest("#zoom, #sigCard, #junCard") || type === "wheel" || type === "pointermove") return;
+      if (!incMode || tool || e.target.closest("#zoom, #mini, #sigCard, #junCard") || type === "wheel" || type === "pointermove") return;
       e.stopPropagation();
       e.preventDefault();
       if (type === "pointerup" && started) {
