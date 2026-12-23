@@ -1,7 +1,9 @@
 //! Delay and queues at the junctions of a run, measured from the vehicles.
 //!
 //! **Area.** A vehicle counts for a junction while it is on a road that ends
-//! there or on the paths inside it.
+//! there or on the paths inside it. A roundabout (its connected nodes with
+//! roundabout control) is one junction, and only the streets into it count:
+//! the ring itself has priority. The entry of a street is a part of the street.
 //!
 //! **Delay** is the time lost against the speed that the driver wants there:
 //! each second at speed `v` adds `1 - v / v_wanted` seconds. On a turning path
@@ -38,6 +40,8 @@ const QUEUE_GAP: f64 = 12.0;
 const QUEUE_EVERY: f64 = 1.0;
 /// Results are kept per period of this length (s).
 const PERIOD: f64 = 60.0;
+/// A queue that comes this near to the start of a road fills it (m).
+const FULL_MARGIN: f64 = 10.0;
 
 /// The measures of one approach or of a whole junction.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -88,7 +92,9 @@ struct Sums {
 }
 
 struct Approach {
-    link: LinkId,
+    /// The link that ends at the junction, and the link before it where a
+    /// street divides in front of a roundabout.
+    links: Vec<LinkId>,
     node: NodeId,
     road: RoadRef,
     queue_now: usize,
@@ -116,6 +122,8 @@ pub struct JunctionMeter {
     approaches: Vec<Approach>,
     /// Approach of each link, if its end is a junction.
     of_link: Vec<Option<usize>>,
+    /// The junction of each roundabout node (see [`Rings`]).
+    ring: Vec<Option<NodeId>>,
     visits: HashMap<u64, Visit>,
     periods: VecDeque<Period>,
     keep: usize,
@@ -135,24 +143,45 @@ impl JunctionMeter {
         window: Option<f64>,
     ) -> JunctionMeter {
         let net = &sim.net;
+        let rings = Rings::find(sim);
         let mut approaches: Vec<Approach> = links
             .iter()
-            .filter(|(_, &l)| is_junction(sim, net.links[l].to))
-            .map(|(r, &l)| Approach {
-                link: l,
-                node: net.links[l].to,
-                road: r.clone(),
-                queue_now: 0,
+            .filter_map(|(r, &l)| {
+                let (from, to) = (net.links[l].from, net.links[l].to);
+                let ring = rings.ring[to];
+                if ring.is_some() && (rings.ring[from] == ring || rings.divides[from]) {
+                    return None; // on the ring, or a part of the approach of a street
+                }
+                let mut route = vec![l];
+                let node = if rings.divides[to] {
+                    if rings.ring[from].is_some() {
+                        return None; // an exit
+                    }
+                    let entry = onward(sim, l).next()?;
+                    route.insert(0, entry);
+                    rings.ring[net.links[entry].to]?
+                } else {
+                    ring.unwrap_or(to)
+                };
+                (ring.is_some() || rings.divides[to] || is_junction(sim, to)).then(|| Approach {
+                    links: route,
+                    node,
+                    road: r.clone(),
+                    queue_now: 0,
+                })
             })
             .collect();
-        approaches.sort_by_key(|a| (a.node, a.link));
+        approaches.sort_by(|a, b| (a.node, &a.links).cmp(&(b.node, &b.links)));
         let mut of_link = vec![None; net.links.len()];
         for (i, a) in approaches.iter().enumerate() {
-            of_link[a.link] = Some(i);
+            for &l in &a.links {
+                of_link[l] = Some(i);
+            }
         }
         JunctionMeter {
             approaches,
             of_link,
+            ring: rings.ring,
             visits: HashMap::new(),
             periods: VecDeque::new(),
             keep: window.map_or(usize::MAX, |w| (w / PERIOD).ceil().max(1.0) as usize),
@@ -198,7 +227,9 @@ impl JunctionMeter {
             if old != here {
                 if let Some(o) = self.visits.remove(&v.agent_key) {
                     // It went through, if it is on a road out of that junction.
-                    if behind == Some(self.approaches[o.approach].node) {
+                    if behind.map(|n| self.ring[n].unwrap_or(n))
+                        == Some(self.approaches[o.approach].node)
+                    {
                         sums[o.approach].passed += 1;
                         sums[o.approach].delay += o.delay;
                     }
@@ -243,30 +274,44 @@ impl JunctionMeter {
         p.looks += 1;
         for (i, a) in self.approaches.iter_mut().enumerate() {
             a.queue_now = 0;
-            for &lane in &sim.net.links[a.link].lanes {
-                let Some(vs) = self.by_lane.get_mut(&lane) else {
-                    continue;
-                };
-                let end = sim.net.lanes[lane].length;
-                vs.sort_by(|x, y| y.0.total_cmp(&x.0));
-                let (mut n, mut rear, mut reach) = (0, end, QUEUE_START);
-                for &(s, length, slow) in vs.iter() {
-                    if rear - s > reach {
-                        break;
+            // Metres of queue on the links nearer to the junction.
+            let mut before = 0.0;
+            for &link in &a.links {
+                let mut longest: f64 = 0.0;
+                for &lane in &sim.net.links[link].lanes {
+                    let Some(vs) = self.by_lane.get_mut(&lane) else {
+                        continue;
+                    };
+                    let end = sim.net.lanes[lane].length;
+                    vs.sort_by(|x, y| y.0.total_cmp(&x.0));
+                    let (mut n, mut rear, mut reach) = (0, end, QUEUE_START);
+                    for &(s, length, slow) in vs.iter() {
+                        if rear - s > reach {
+                            break;
+                        }
+                        if slow {
+                            n += 1;
+                            rear = s - length;
+                            reach = QUEUE_GAP;
+                        } else if n > 0 {
+                            break;
+                        }
                     }
-                    if slow {
-                        n += 1;
-                        rear = s - length;
-                        reach = QUEUE_GAP;
-                    } else if n > 0 {
-                        break;
+                    a.queue_now += n;
+                    if n > 0 {
+                        longest = longest.max(end - rear);
                     }
                 }
-                a.queue_now += n;
-                if n > 0 {
+                if longest > 0.0 {
                     let q = &mut p.sums[i].queue_max;
-                    *q = q.max(end - rear);
+                    *q = q.max(before + longest);
                 }
+                // The queue goes on in the street before, if it fills this link.
+                let length = sim.net.links[link].length;
+                if longest < length - FULL_MARGIN {
+                    break;
+                }
+                before += length;
             }
             p.sums[i].queued += a.queue_now as u64;
         }
@@ -316,12 +361,12 @@ impl JunctionMeter {
             }
             add(&mut total, &s);
             now += a.queue_now;
-            let length = sim.net.links[a.link].length;
+            let length: f64 = a.links.iter().map(|&l| sim.net.links[l].length).sum();
             let j = out.last_mut().unwrap();
             j.approaches.push(ApproachReport {
                 road: a.road.clone(),
                 m: measures(s, a.queue_now, control),
-                full: s.queue_max > length - 10.0,
+                full: s.queue_max > length - FULL_MARGIN,
             });
             j.m = measures(total, now, control);
         }
@@ -345,6 +390,62 @@ fn at_stop(v: &Vehicle) -> bool {
     v.disabled
         || v.transit.as_ref().is_some_and(|t| t.dwell.is_some())
         || v.delivery.as_ref().is_some_and(|d| d.until.is_some())
+}
+
+/// Roundabouts: each ring counts as one junction.
+struct Rings {
+    /// For each roundabout node, the first node of its ring (the junction).
+    ring: Vec<Option<NodeId>>,
+    /// Nodes where a street divides into the entry and the exit of a ring.
+    divides: Vec<bool>,
+}
+
+impl Rings {
+    fn find(sim: &Simulation) -> Rings {
+        let net = &sim.net;
+        let round = |n: NodeId| net.nodes[n].control == NodeControl::Roundabout;
+        let mut ring = vec![None; net.nodes.len()];
+        for first in 0..net.nodes.len() {
+            if !round(first) || ring[first].is_some() {
+                continue;
+            }
+            let mut open = vec![first];
+            while let Some(n) = open.pop() {
+                if ring[n].is_some() {
+                    continue;
+                }
+                ring[n] = Some(first);
+                let node = &net.nodes[n];
+                let next = node.out_links.iter().map(|&l| net.links[l].to);
+                let back = node.in_links.iter().map(|&l| net.links[l].from);
+                open.extend(next.chain(back).filter(|&m| round(m)));
+            }
+        }
+        let divides = (0..net.nodes.len())
+            .map(|n| {
+                let node = &net.nodes[n];
+                let from_ring = |l: LinkId| ring[net.links[l].from].is_some();
+                ring[n].is_none()
+                    && node.in_links.iter().any(|&l| !from_ring(l))
+                    && node.in_links.iter().all(|&l| {
+                        from_ring(l)
+                            || (onward(sim, l).count() == 1
+                                && onward(sim, l).all(|o| ring[net.links[o].to].is_some()))
+                    })
+            })
+            .collect();
+        Rings { ring, divides }
+    }
+}
+
+/// The links that a vehicle on link `l` can take next.
+fn onward(sim: &Simulation, l: LinkId) -> impl Iterator<Item = LinkId> + '_ {
+    let link = &sim.net.links[l];
+    let node = &sim.net.nodes[link.to];
+    node.out_links
+        .iter()
+        .copied()
+        .filter(move |&o| link.reverse != Some(o))
 }
 
 /// A node where traffic can have to wait: three or more roads, a control that

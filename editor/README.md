@@ -24,6 +24,7 @@ save, but the editor cannot check or run. Rebuild after a change to the core.
 |---|---|---|
 | Select | V | Select an object to edit it in the side panel. Drag nodes, bend points, vehicles and walking end points. Drag empty space to pan. Del deletes. |
 | Road | R | Pick the road type (lanes, speed, sidewalk) first; change lanes later in the side panel. Two drawing modes (G switches them): **Grid snap**: each click is a node on the 5 m grid. Roads show snap dots every few cells (set "Road snap every", default 4 cells = 20 m); a click on a dot makes a junction there. **Free form**: no grid. Drag to draw a curved road, or click to start, click empty ground for curve points, and click a node or road (or press Enter) to end it. In both modes a click on a node joins it. A street that goes across other streets gets a junction at each of them (where there are 12 m or more to the road ends). After each street the tool stops building: drag to move the camera, then click a node (or empty ground) to start the next street. In free form, a drag that starts on a node or road draws a curved street; a drag on empty ground moves the camera. Esc cancels a street. A street that has only its first click has nothing to finish: Enter, a double-click or another tool also takes that click back (with its node or split). |
+| Roundabout | O | Click a junction: it becomes a roundabout, and flows, stops and lines stay on their streets (vehicles that stand in its area go). Or click a road or empty ground: the new roundabout gets free ends, and a street that you draw to such an end joins it. Set the radius (20 to 80 m) and the number of streets first. The radius grows when the streets need more room. "Room for trucks and buses" makes the parts of the ring long enough for the longest trucks; without it a long truck can stop the traffic on the ring. Where the old junction had crossings, people cross each street on a zebra crossing. The preview is red where there is no room, and the hint says why. |
 | Vehicle | C | Click a lane to place a vehicle at time 0 (front at the click point). Set its destination in the side panel. |
 | Flow | D | Click the lanes where vehicles enter, then the lanes where they leave. **Add flows between all road ends** makes demand for the whole network in one click; the core leaves out the pairs that have no route. |
 | Walk | P | Click a start and an end point near sidewalks. Points snap to the nearest sidewalk end within 40 m. |
@@ -121,8 +122,8 @@ the editor's lane table (classes and widths) matches the core.
 - Junction plans are automatic: signal phases come from `signals::auto_plan`,
   lane connections from the network builder. There is no manual lane
   connection or phase editor yet.
-- Roundabouts: set the node control to roundabout and give the circulating
-  roads a higher priority; there is no roundabout drawing tool yet.
+- Roundabouts have one lane on the ring, and no trams. A roundabout is made
+  of normal nodes and roads: to take it away, use Undo or delete its nodes.
 - Trucks longer than 8 m sweep outside their lane on tight turns (a core
   limit); the check warns about truck flows.
 - All rail lines are on one level: where two lines (or one line and itself)

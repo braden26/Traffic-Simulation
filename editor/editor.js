@@ -40,6 +40,7 @@
   const TOOLS = [
     { id: "select", key: "v", icon: "↖", name: "Select", hint: "Click to select. Drag a node, a bend point or an agent to move it. Drag empty space to pan." },
     { id: "road", key: "r", icon: "═", name: "Road", hint: "Click a node to start a street, then click where it ends. Drag to move the camera. Esc cancels. G switches grid snap and free form." },
+    { id: "roundabout", key: "o", icon: "⟳", name: "Roundabout", short: "Ring", hint: "Click a junction to change it into a roundabout. Or click a road or empty ground: the new roundabout has free ends for more streets." },
     { id: "vehicle", key: "c", icon: "🚗", name: "Vehicle", hint: "Click a lane to place a vehicle (front at the click point, facing the lane direction)." },
     { id: "flow", key: "d", icon: "⇢", name: "Flow", hint: "Click the lane side where vehicles enter, then the lane side where they leave." },
     { id: "ped", key: "p", icon: "🚶", name: "Walk", hint: "Click a start point near a sidewalk, then an end point. Pedestrians walk between them." },
@@ -70,7 +71,7 @@
   const opt = {
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
     prate: 120, ptrip: false, lclass: "bus", headway: 300, ldemand: 240,
-    drawMode: "grid", snapCells: 4,
+    drawMode: "grid", snapCells: 4, ringRadius: 40, ringLegs: 4, ringTrucks: true,
   };
   const CELL = 5; // grid cell (m)
   try { Object.assign(opt, JSON.parse(localStorage.getItem(STORE_KEY + "-draw") || "{}")); } catch (e) { /* no storage */ }
@@ -671,6 +672,247 @@
     }
     return made;
   }
+  // ------------------------------------------------------------ roundabouts
+  // The same shape as `scenarios::add_roundabout` in the core: a ring of
+  // one-way roads with one lane and a higher priority. Each street (a leg)
+  // ends LEG_REACH outside the ring, at a node where it divides into a
+  // one-way entry and a one-way exit that meet the ring at LEG_ANGLE.
+  const LEG_REACH = 30;
+  const LEG_ANGLE = Math.PI / 4;
+  const RING_WIDTH = 3.25;
+  const MIN_RING = 20, MAX_RING = 80;
+  // A vehicle goes to the next part of the ring only when that part has room
+  // for it. So each part must have room for the longest vehicle, or for two
+  // cars; if not, a truck waits there for good. These are the lengths of the
+  // part from an exit to the entry of the same leg, and of the part from an
+  // entry to the next exit (junction areas: network::acute_end_setback).
+  const RING_NODE = RING_WIDTH / 2 + 1.5;
+  const RING_END = Math.max((RING_WIDTH / 2) * (1 + Math.cos(LEG_ANGLE)) / Math.sin(LEG_ANGLE) + 0.5, RING_NODE);
+  const ringLeg = () => 2 * RING_END + (opt.ringTrucks ? 22 : 14);
+  const ringBetween = () => 2 * RING_NODE + (opt.ringTrucks ? 22 : 14);
+  const unit = (a) => V(Math.cos(a), Math.sin(a));
+  const turn = (a) => ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  // Angles (sorted) of the legs and the gap after each of them.
+  const gapsOf = (angles) => {
+    const s = [...angles].sort((a, b) => a - b);
+    return s.map((a, i) => ({ a, gap: i + 1 < s.length ? s[i + 1] - a : s[0] + 2 * Math.PI - a }));
+  };
+  // Where a roundabout with centre `c` goes, without a change of the scenario:
+  // { radius, legs } or { error }. `node` is the junction that it replaces (or
+  // null), and `cut` a road that it cuts at `c` (or null). A leg without a
+  // road is a free end for a later street.
+  function planRoundabout(c, node, cut, radius, count) {
+    const streets = [];
+    for (const r of cut ? [cut] : S.roads.filter((q) => node && (q.from === node.id || q.to === node.id))) {
+      if ([...r.forward, ...(r.backward || [])].some((l) => ["tram", "road_tram"].includes(l.type))) return { error: `Road ${r.id} has a tram track. Trams cannot use a roundabout.` };
+      const pts = roadPts(r);
+      // The ring has one lane, and it goes on in the kerb lane of the street.
+      if ((cut ? [r.forward, r.backward || []] : [r.from === node.id ? r.forward : r.backward || []]).some((ls) => {
+        const motor = ls.filter((l) => laneType(l).classes.includes("bus"));
+        return motor.length > 1 && motor[0].type === "bus";
+      })) return { error: `Road ${r.id} has a bus lane at the kerb: cars could not leave the roundabout. Change that lane first.` };
+      if (cut) {
+        const s = project(pts, c).s;
+        streets.push({ road: r, pts: [c, ...along(pts, s, true)], out: true }, { road: r, pts: [c, ...along(pts, s, false)], out: false });
+      } else {
+        if (r.from === r.to) return { error: `Road ${r.id} starts and ends at this junction.` };
+        streets.push(r.from === node.id ? { road: r, pts, out: true } : { road: r, pts: [...pts].reverse(), out: false });
+      }
+    }
+    let R = Math.max(MIN_RING, radius), legs = null;
+    for (let k = 0; ; k++) {
+      if (k > 20 || R > MAX_RING) return { error: "The streets are too close together for a roundabout here." };
+      legs = [];
+      for (const s of streets) {
+        const at = leaves(s.pts, c, R + LEG_REACH);
+        if (!at || polyLen(s.pts) - at.s < END_CLEAR) return { error: `Road ${s.road.id} is too short: a roundabout of radius ${Math.round(R)} m needs streets of ${Math.ceil(R + LEG_REACH + END_CLEAR)} m.` };
+        legs.push({ ...s, p: at.p, dir: at.dir, a: turn(Math.atan2(at.p.y - c.y, at.p.x - c.x)) });
+      }
+      // Free legs go in the middle of the largest gaps.
+      while (legs.length < count) {
+        const g = gapsOf(legs.map((l) => l.a)).reduce((m, x) => (x.gap > m.gap + 1e-6 ? x : m), { a: 0, gap: 0 });
+        const a = turn(g.a + g.gap / 2);
+        legs.push({ road: null, a, p: add(c, mul(unit(a), R + LEG_REACH)), dir: unit(a) });
+      }
+      const need = (ringBetween() + ringLeg()) / Math.min(...gapsOf(legs.map((l) => l.a)).map((g) => g.gap));
+      if (need <= R + 1e-6) break;
+      R = Math.ceil(need);
+    }
+    const mine = new Set(streets.map((s) => s.road.id));
+    for (const r of S.roads) {
+      const pts = roadPts(r);
+      if (!mine.has(r.id) && pts.length > 1 && project(pts, c).d < R + LEG_REACH) return { error: `Road ${r.id} is too near: a roundabout of radius ${Math.round(R)} m needs ${Math.round(R + LEG_REACH)} m of free ground around it.` };
+    }
+    return { radius: R, legs };
+  }
+  // The points of a line after (or, in the other direction, before) distance s.
+  function along(pts, s, after) {
+    let d = 0;
+    const out = [], back = [];
+    pts.forEach((p, i) => {
+      if (i) d += dist(pts[i - 1], p);
+      if (d > s + 0.05) out.push(p); else if (d < s - 0.05) back.unshift(p);
+    });
+    return after ? out : back;
+  }
+  // Where a line that starts near `c` is first at distance `d` from it: { p, dir, s }.
+  function leaves(pts, c, d) {
+    let s = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i], len = dist(a, b);
+      if (len > 0 && dist(b, c) >= d) {
+        let lo = 0, hi = 1;
+        for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2; if (dist(add(a, mul(sub(b, a), m)), c) < d) lo = m; else hi = m; }
+        return { p: add(a, mul(sub(b, a), hi)), dir: mul(sub(b, a), 1 / len), s: s + len * hi };
+      }
+      s += len;
+    }
+    return null;
+  }
+  // The one lane of an entry or an exit for these lanes of a street.
+  function legLane(lanes) {
+    const motor = lanes.filter((l) => laneType(l).classes.includes("bus") && l.type !== "bus");
+    const all = motor.length ? motor : lanes;
+    const speed = Math.min(...all.map((l) => l.speed_kmh || laneType(l).v));
+    return { type: motor.length ? "road" : lanes[0].type, speed_kmh: speed };
+  }
+  // Build a planned roundabout. Flows, stops and lines of the streets stay;
+  // vehicles that stand where the ring goes are removed.
+  function makeRoundabout(c, node, plan) {
+    const R = plan.radius;
+    const pt = (q) => [round(q.x), round(q.y)];
+    const at = (a) => add(c, mul(unit(a), R));
+    const tan = (a) => V(-Math.sin(a), Math.cos(a)); // the driving direction on the ring
+    const newRoad = (from, to, lane, priority, sidewalk, shape) => {
+      const r = { id: newId("r", S.roads), from: from.id, to: to.id, forward: [lane], backward: [], priority, sidewalk, shape: shape.map(pt) };
+      S.roads.push(r);
+      return r;
+    };
+    const half = ringLeg() / 2 / R;
+    const ring = [];
+    const inner = new Map(); // id of a road part inside -> its leg
+    // People walk around the ring, and cross each street where it divides.
+    const walk = plan.legs.some((l) => !l.road || l.road.sidewalk > 0) ? 2 : 0;
+    const crossings = node && (node.crossings || "none") !== "none" ? "zebra" : "none";
+    let removed = 0;
+    for (const leg of plan.legs) {
+      leg.split = addNode(leg.p);
+      leg.split.crossings = crossings;
+      if (leg.road) {
+        // Cut the street. A split keeps the id at the start of the road.
+        const id = leg.out ? leg.near || leg.road.id : leg.road.id;
+        const k = S.roads.length;
+        const i = roadIndex(id);
+        splitRoad(i, leg.p, leg.split);
+        if (S.roads.length === k) throw new Error("no split of road " + id);
+        const [first, second] = [S.roads[i], S.roads[i + 1]];
+        [leg.inside, leg.outside] = leg.out ? [first, second] : [second, first];
+        inner.set(leg.inside.id, leg);
+      }
+      const o = leg.outside;
+      // Lanes towards the ring and away from it.
+      leg.inLanes = !o ? [{ type: "road", speed_kmh: 40 }] : leg.out ? o.backward || [] : o.forward;
+      leg.outLanes = !o ? leg.inLanes : leg.out ? o.forward : o.backward || [];
+      if (leg.outLanes.length) ring.push({ a: turn(leg.a - half), leg, entry: false });
+      if (leg.inLanes.length) ring.push({ a: turn(leg.a + half), leg, entry: true });
+    }
+    ring.sort((x, y) => x.a - y.a);
+    for (const q of ring) { q.node = addNode(at(q.a)); q.node.control = "roundabout"; }
+    const speed = Math.floor(Math.sqrt(2.0 * R) * 36) / 10; // 2 m/s² to the side (params.junction.turn_lateral_accel)
+    ring.forEach((q, i) => {
+      const next = ring[(i + 1) % ring.length];
+      const d = turn(next.a - q.a) || 2 * Math.PI, steps = Math.max(2, Math.ceil((d * R) / 3));
+      newRoad(q.node, next.node, { type: "road", speed_kmh: Math.min(50, speed) }, 1, walk,
+        Array.from({ length: steps - 1 }, (_, k) => at(q.a + (d * (k + 1)) / steps)));
+    });
+    for (const { a, leg, entry, node: on } of ring) {
+      const lane = legLane(entry ? leg.inLanes : leg.outLanes);
+      const w = LANE_TYPES[lane.type].w;
+      const both = leg.inLanes.length && leg.outLanes.length ? 1 : 0;
+      // The entry is on the side of the ring's driving direction, the exit on
+      // the other side. At the street they are side by side, like its lanes.
+      const side = entry ? both : -both;
+      const near = add(sub(leg.p, mul(leg.dir, 0.5)), mul(V(-leg.dir.y, leg.dir.x), (side * w) / 2));
+      const mid = add(add(c, mul(unit(leg.a), R + 16)), mul(tan(leg.a), side * (w / 2 + 1)));
+      const slope = add(mul(tan(a), Math.cos(LEG_ANGLE)), mul(unit(a), (entry ? -1 : 1) * Math.sin(LEG_ANGLE)));
+      const meet = add(at(a), mul(slope, entry ? -7 : 7));
+      const shape = entry ? [near, mid, meet] : [meet, mid, near];
+      leg[entry ? "entry" : "exit"] = entry ? newRoad(leg.split, on, lane, 0, walk, shape) : newRoad(on, leg.split, lane, 0, walk, shape);
+    }
+    // References to the parts inside go to the street outside or to the ring.
+    const towards = (ref) => dirOf(ref) === (inner.get(ref.road).out ? "backward" : "forward");
+    const outside = (ref) => (ref && inner.has(ref.road) ? { road: inner.get(ref.road).outside.id, dir: dirOf(ref) } : ref);
+    for (const f of [...S.flows, ...S.trips]) { f.from = outside(f.from); f.to = outside(f.to); }
+    S.vehicles = S.vehicles.filter((v) => {
+      if (v.to) v.to = outside(v.to);
+      if (inner.has(v.at.road)) { removed++; return false; }
+      if (v.to && refEq(v.to, v.at)) delete v.to;
+      return true;
+    });
+    for (const st of S.stops) {
+      if (!inner.has(st.at.road)) continue;
+      const L = polyLen(roadPts(inner.get(st.at.road).outside));
+      st.pos = round4(towards(st.at) ? 1 - Math.min(15, L / 2) / L : Math.min(25, L / 2) / L);
+      st.at = outside(st.at);
+    }
+    for (const id of inner.keys()) S.roads.splice(roadIndex(id), 1);
+    if (node) S.nodes.splice(S.nodes.indexOf(node), 1);
+    for (const l of S.lines) {
+      if (!l.route.some((ref) => inner.has(ref.road))) continue;
+      const out = [];
+      for (const ref of l.route) {
+        const leg = inner.get(ref.road);
+        if (!leg) { out.push(ref); continue; }
+        const part = { road: (towards(ref) ? leg.entry : leg.exit).id, dir: "forward" };
+        const last = out[out.length - 1];
+        const way = !towards(ref) && last && routeBetween(last, part, l.class || "bus");
+        out.push(...(way ? way.slice(1) : [part]));
+      }
+      l.route = out;
+    }
+    return removed;
+  }
+  let madeAt = null; // the last click that made a roundabout
+  function clickRoundabout(w) {
+    const { c, node, cut, plan } = roundaboutAt(w);
+    if (plan.error) return toast(plan.error);
+    const before = snapshot();
+    let n = node;
+    if (cut) {
+      n = splitRoad(S.roads.indexOf(cut), c);
+      // The second part of the road starts at the new node.
+      for (const leg of plan.legs) if (leg.out) leg.near = S.roads.find((r) => r.from === n.id).id;
+    }
+    const removed = makeRoundabout(c, n, plan);
+    madeAt = w;
+    sel = null;
+    commit(before);
+    renderSide();
+    const more = plan.radius > opt.ringRadius ? ` The streets need a radius of ${plan.radius} m.` : "";
+    toast("Made a roundabout." + more + (removed ? ` Removed ${removed} vehicle${removed > 1 ? "s" : ""} from its area.` : ""));
+  }
+  // The roundabout that a click at w makes: on a junction, on a road or on empty ground.
+  function roundaboutAt(w) {
+    const t = roadTarget(w);
+    const node = t.node || null;
+    let c = t.p, cut = null, plan = null;
+    if (t.split != null) { cut = S.roads[t.split]; c = pointAt(roadPts(cut), project(roadPts(cut), c).s).p; }
+    if (node && node.control === "roundabout") plan = { error: "This node is part of a roundabout." };
+    else plan = planRoundabout(c, node, cut, opt.ringRadius, opt.ringLegs);
+    return { c, node, cut, plan };
+  }
+  function drawRoundaboutPlan() {
+    if (madeAt && dist(hover, madeAt) < PX(20)) return null; // the one that was just made is here
+    madeAt = null;
+    const { c, plan } = roundaboutAt(hover);
+    const s = toScreen(c), R = plan.radius || opt.ringRadius;
+    ctx.strokeStyle = plan.error ? "#ff6b6b" : "#5aa9ff"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.arc(s.x, s.y, R * cam.scale, 0, Math.PI * 2); ctx.stroke();
+    for (const leg of plan.legs || []) { path([add(c, mul(unit(leg.a), R)), leg.p]); ctx.stroke(); }
+    ctx.setLineDash([]);
+    return plan;
+  }
+
   // Remove lane k of a road direction. Vehicles and stops stay on their lanes,
   // whose numbers change; those on the removed lane go to the next lane.
   function removeLane(r, side, k) {
@@ -950,6 +1192,7 @@
     switch (tool) {
       case "select": return clickSelect(w);
       case "road": return clickRoad(w);
+      case "roundabout": return clickRoundabout(w);
       case "vehicle": return clickVehicle(w);
       case "flow": return clickFlow(w);
       case "ped": return clickPed(w);
@@ -1218,7 +1461,7 @@
     S.pedestrian_flows.forEach((f, i) => drawPed(f, sel && sel.type === "pedflow" && sel.i === i, bad.has("pedestrian_flows:" + i), `${f.per_hour}/h`));
     S.pedestrian_trips.forEach((f, i) => drawPed(f, sel && sel.type === "pedtrip" && sel.i === i, bad.has("pedestrian_trips:" + i), `t=${f.depart || 0}s`));
     S.vehicles.forEach((v, i) => drawVehicle(v, sel && sel.type === "vehicle" && sel.i === i, bad.has("vehicles:" + i)));
-    if (tool === "road") drawSnapPoints(view);
+    if (tool === "road" || tool === "roundabout") drawSnapPoints(view);
     drawDraft();
     drawHover();
   }
@@ -1533,6 +1776,10 @@
         txt = `${refName(h.ref)} · lane ${h.lane} (${laneType(lane).label.toLowerCase()}, ${lane.speed_kmh || laneType(lane).v} km/h) · ${(h.pos * 100).toFixed(0)} %`;
       }
     }
+    if (tool === "roundabout") {
+      const plan = drawRoundaboutPlan();
+      txt = !plan ? "" : plan.error || `Click to make a roundabout: radius ${plan.radius} m, ${plan.legs.length} streets` + (plan.legs.some((l) => !l.road) ? ` (${plan.legs.filter((l) => !l.road).length} free ends).` : ".");
+    }
     if (tool === "road") { const n = hitNode(hover); if (n) txt = `node ${n.id} (${n.control || "priority"})`; }
     if (!txt && tool === "road") {
       const building = draft && draft.tool === "road";
@@ -1801,6 +2048,13 @@
           draft.shape && draft.shape.length ? h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Enter)") : null,
           h("button", { onclick: cancelRoad }, "Cancel (Esc)")));
         break;
+      case "roundabout":
+        out.push(row("Radius m", h("input", { type: "number", min: MIN_RING, max: MAX_RING, step: 5, value: opt.ringRadius,
+          onchange: (e) => { opt.ringRadius = Math.min(MAX_RING, Math.max(MIN_RING, +e.target.value || 40)); renderSide(); draw(); } })));
+        out.push(row("Streets", selectEl(String(opt.ringLegs), [3, 4, 5, 6].map((k) => [String(k), String(k)]), (v) => { opt.ringLegs = +v; draw(); })));
+        out.push(h("label", {}, h("input", { type: "checkbox", checked: opt.ringTrucks, onchange: (e) => { opt.ringTrucks = e.target.checked; draw(); } }), "Room for trucks and buses (a larger ring)"));
+        out.push(h("div", { class: "muted" }, "Where the junction has fewer streets, the roundabout gets free ends: join a street to them with the Road tool. The ring has one lane. Vehicles on the ring go first. The radius grows when the streets need more room."));
+        break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
         out.push(row("Speed km/h", h("input", { type: "number", value: opt.vspeed, onchange: (e) => o("vspeed", e.target.value) })));
@@ -1988,7 +2242,7 @@
   function buildTools() {
     const box = $("tools");
     for (const t of TOOLS) {
-      const b = h("button", { id: "tool-" + t.id, title: `${t.name} (${t.key.toUpperCase()})`, onclick: () => setTool(t.id) }, h("b", {}, t.icon), t.name);
+      const b = h("button", { id: "tool-" + t.id, title: `${t.name} (${t.key.toUpperCase()})`, onclick: () => setTool(t.id) }, h("b", {}, t.icon), t.short || t.name);
       box.append(b);
     }
   }
@@ -2220,6 +2474,18 @@
     return [h("td", {}, String(Math.round(m.vehicles_per_hour))), h("td", {}, m.delay == null ? "–" : m.delay.toFixed(0)), h("td", {}, lv),
       h("td", full ? { class: "bad", title: "The queue filled the road, so the true queue is longer." } : {}, m.queue_max.toFixed(0) + (full ? "+" : ""))];
   }
+  function lookAtJunction(n) {
+    if (n.control !== "roundabout") return window.trafficViewer.lookAt(n.x, n.y, 6);
+    // A roundabout is one row, for all the nodes of its ring: go to its middle.
+    const ring = new Set([n]);
+    for (const q of ring) for (const r of S.roads) {
+      if (r.from !== q.id) continue;
+      const to = nodeById(r.to);
+      if (to && to.control === "roundabout") ring.add(to);
+    }
+    const x = [...ring].map((q) => q.x), y = [...ring].map((q) => q.y);
+    window.trafficViewer.lookAt((Math.min(...x) + Math.max(...x)) / 2, (Math.min(...y) + Math.max(...y)) / 2, 3);
+  }
   function drawJunctions() {
     const box = $("junctionTable");
     // The table is drawn again while the focus can be on one of its buttons.
@@ -2232,9 +2498,9 @@
       const n = S.nodes[j.node], open = table.open === j.node;
       const b = h("button", { "data-node": j.node, "aria-expanded": String(open), title: "Show this junction and its roads", onclick: () => {
         table.open = open ? null : j.node;
-        if (!open) window.trafficViewer.lookAt(n.x, n.y, 6);
+        if (!open) lookAtJunction(n);
         drawJunctions();
-      } }, (open ? "▾ " : "▸ ") + n.id);
+      } }, (open ? "▾ " : "▸ ") + n.id + (n.control === "roundabout" ? " ring" : ""));
       box.append(h("tr", {}, h("td", {}, b), ...junctionCells(j, j.approaches.some((a) => a.full))));
       if (open) for (const a of j.approaches) box.append(h("tr", { class: "road" }, h("td", {}, "from " + refName(a.road)), ...junctionCells(a, a.full)));
       if (focus === String(j.node)) b.focus();
@@ -2396,6 +2662,6 @@
     junctionText,
     get live() { return { on: live.on, playing: live.playing, shown: live.shown, last: live.last }; },
     // Internals for editor/test/editor.test.js.
-    internals: { LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
+    internals: { planRoundabout, roundaboutAt, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();

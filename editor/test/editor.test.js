@@ -648,6 +648,81 @@ check("select: a click on a car beside a tram takes the car", () => {
   }
 });
 
+check("roundabout tool: a junction becomes a roundabout; flows, stops and lines stay; one undo", () => {
+  const E = start();
+  const S0 = {
+    nodes: [{ id: "m", x: 0, y: 0, control: "signal", crossings: "signal" }, { id: "e", x: 200, y: 0 }, { id: "n", x: 0, y: 200 }, { id: "w", x: -200, y: 0 }, { id: "s", x: 0, y: -200 }],
+    roads: [["re", "m", "e"], ["rn", "n", "m"], ["rw", "w", "m"], ["rs", "m", "s"]].map(([id, from, to]) => ({ id, from, to, sidewalk: 2.5, forward: [{ type: "road" }], backward: [{ type: "road" }] })),
+    flows: [{ from: { road: "rw" }, to: { road: "re" }, per_hour: 300 }, { from: { road: "re", dir: "backward" }, to: { road: "rn", dir: "backward" }, per_hour: 200 },
+      { from: { road: "rs", dir: "backward" }, to: { road: "rw", dir: "backward" }, per_hour: 200 }, { from: { road: "rn" }, to: { road: "rs" }, per_hour: 200 }],
+    vehicles: [{ at: { road: "rw" }, pos: 0.2 }, { at: { road: "rw" }, pos: 0.9 }],
+    stops: [{ id: "s1", at: { road: "rw" }, pos: 0.3 }, { id: "s2", at: { road: "rn", dir: "backward" }, pos: 0.1 }, { id: "s3", at: { road: "rn", dir: "backward" }, pos: 0.8 }],
+    lines: [{ name: "l", route: [{ road: "rw" }, { road: "rn", dir: "backward" }], class: "bus", stops: ["s1", "s2", "s3"], headway: 120 }],
+  };
+  E.scenario = S0;
+  const before = JSON.stringify(E.scenario);
+  E.setTool("roundabout");
+  E.lookAt(0, 0, 2);
+  E.click(0, 0);
+  const S = E.scenario;
+  assert.strictEqual(S.nodes.filter((q) => q.control === "roundabout").length, 8);
+  assert.strictEqual(S.nodes.length, 4 + 4 + 8);
+  assert.strictEqual(S.roads.length, 4 + 8 + 8);
+  assert.strictEqual(S.vehicles.length, 1, "the vehicle in the area goes");
+  assert.strictEqual(S.flows.length, 4);
+  eq(S.lines[0].stops, ["s1", "s2", "s3"]);
+  assert.strictEqual(S.lines[0].route.length, 1 + 1 + 5 + 1 + 1, JSON.stringify(S.lines[0].route));
+  coreClean(S, "a roundabout at a junction");
+  if (process.env.DUMP) fs.writeFileSync(process.env.DUMP + "/junction.json", JSON.stringify(S));
+  E.click(S.nodes.find((q) => q.control === "roundabout").x, S.nodes.find((q) => q.control === "roundabout").y);
+  assert.ok(toasts[toasts.length - 1].includes("part of a roundabout"));
+  E.undo();
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
+check("roundabout tool: on empty ground and on a road it gets free ends that streets can join", () => {
+  const E = start();
+  E.scenario = { nodes: [], roads: [] };
+  E.setTool("roundabout");
+  E.setDrawMode("grid");
+  E.lookAt(0, 0, 2);
+  E.click(0, 0);
+  assert.strictEqual(E.scenario.roads.length, 16);
+  E.setTool("road");
+  for (const [x, y] of [[70, 0], [0, 70], [-70, 0], [0, -70]]) { E.click(x, y); E.click(x * 3, y * 3); }
+  assert.strictEqual(E.scenario.roads.length, 20);
+  E.internals.autoDemand("car", 300);
+  assert.strictEqual(E.scenario.flows.length, 12);
+  coreClean(E.scenario, "a new roundabout with streets");
+  if (process.env.DUMP) fs.writeFileSync(process.env.DUMP + "/empty.json", JSON.stringify(E.scenario));
+  // In the middle of a street, with 3 legs: one free end.
+  E.scenario = twoRoads();
+  E.scenario.roads.splice(1, 1);
+  E.setTool("roundabout");
+  E.set("ringLegs", 3);
+  E.click(100, 0);
+  assert.strictEqual(E.scenario.nodes.filter((q) => q.control === "roundabout").length, 6);
+  assert.strictEqual(E.scenario.roads.length, 2 + 12);
+  coreClean(E.scenario, "a roundabout in a street");
+  E.set("ringLegs", 4);
+});
+
+check("roundabout tool: without room it makes no change and says why", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.setTool("roundabout");
+  E.lookAt(100, 50, 2);
+  const before = JSON.stringify(E.scenario);
+  E.click(0, 0); // the other street is 100 m away: enough room
+  assert.notStrictEqual(JSON.stringify(E.scenario), before);
+  E.undo();
+  E.click(100, 50); // between the streets
+  assert.ok(toasts[toasts.length - 1].includes("too near"), toasts[toasts.length - 1]);
+  E.click(40, 0); // 40 m from the end of the street
+  assert.ok(toasts[toasts.length - 1].includes("too short"), toasts[toasts.length - 1]);
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
 check("keys do not change the scenario while a node is dragged", () => {
   const E = start();
   E.scenario = twoRoads();

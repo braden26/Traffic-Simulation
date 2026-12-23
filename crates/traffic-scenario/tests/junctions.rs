@@ -106,3 +106,30 @@ fn levels() {
     );
     assert_eq!([l(35.0, false), l(50.1, false)], ['D', 'F']);
 }
+
+#[test]
+fn a_roundabout_is_one_junction_with_its_streets_as_approaches() {
+    let text = include_str!("../../../scenarios/roundabout.json");
+    let t = table(text);
+    assert_eq!(
+        t.len(),
+        1,
+        "{:?}",
+        t.iter().map(|j| j.node).collect::<Vec<_>>()
+    );
+    let mut roads: Vec<&str> = t[0]
+        .approaches
+        .iter()
+        .map(|a| a.road.road.as_str())
+        .collect();
+    roads.sort();
+    assert_eq!(roads, ["east", "north", "south", "west"]);
+    assert!(
+        t[0].approaches.iter().all(|a| a.m.vehicles > 10),
+        "{:?}",
+        t[0]
+    );
+    // It is not over capacity, but the entries give way.
+    let d = t[0].m.delay.unwrap();
+    assert!((1.0..35.0).contains(&d), "{:?}", t[0].m);
+}
