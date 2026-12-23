@@ -35,6 +35,7 @@ use std::collections::{HashMap, VecDeque};
 
 mod blockers;
 mod emergency;
+mod junction_type;
 mod kerb;
 pub(crate) mod lane_plan;
 mod meso;
@@ -164,6 +165,8 @@ pub struct Simulation {
     pub signals: Signals,
     /// Signals that the player changed, as built (`set_signal_greens`).
     built_signals: Vec<signal_plan::BuiltSignal>,
+    /// Junctions with another control than as built.
+    built_junctions: Vec<junction_type::BuiltJunction>,
     pub time: f64,
     pub tick: u64,
     pub seed: u64,
@@ -316,6 +319,7 @@ impl Simulation {
             params,
             signals,
             built_signals: Vec::new(),
+            built_junctions: Vec::new(),
             time: 0.0,
             tick: 0,
             seed,

@@ -45,11 +45,11 @@ pub struct SignalPlan {
     pub changed: bool,
 }
 
-/// Green times and mode of a signal as built: (controller, greens, mode).
-pub(crate) type BuiltSignal = (usize, Vec<f64>, ControlMode);
+/// Green times and mode of a signal as built: (junction, greens, mode).
+pub(crate) type BuiltSignal = (NodeId, Vec<f64>, ControlMode);
 
 impl Simulation {
-    fn controller_of(&self, node: NodeId) -> Result<usize, String> {
+    pub(super) fn controller_of(&self, node: NodeId) -> Result<usize, String> {
         self.signals.controllers.iter().position(|c| c.node == node).ok_or_else(|| "no signal here".into())
     }
 
@@ -78,13 +78,7 @@ impl Simulation {
             });
         }
         let cycle = phases.iter().map(|p| p.green + c.yellow + c.all_red.max(c.red_amber)).sum();
-        Ok(SignalPlan {
-            node,
-            phases,
-            cycle,
-            adapts,
-            changed: self.built_signals.iter().any(|b| self.signals.controllers[b.0].node == node),
-        })
+        Ok(SignalPlan { node, phases, cycle, adapts, changed: self.built_signals.iter().any(|b| b.0 == node) })
     }
 
     /// Vehicles that stand on `link` now, in both models.
@@ -108,8 +102,8 @@ impl Simulation {
             }
         }
         let c = &mut self.signals.controllers[k];
-        if !self.built_signals.iter().any(|b| b.0 == k) {
-            self.built_signals.push((k, c.phases.iter().map(|p| p.green).collect(), c.mode));
+        if !self.built_signals.iter().any(|b| b.0 == node) {
+            self.built_signals.push((node, c.phases.iter().map(|p| p.green).collect(), c.mode));
         }
         let clear: Vec<f64> = (0..c.phases.len()).map(|i| c.phase_clearance(i)).collect();
         for ((p, g), clear) in c.phases.iter_mut().zip(greens).zip(clear) {
@@ -122,7 +116,7 @@ impl Simulation {
     /// Put back the green times as built.
     pub fn reset_signal(&mut self, node: NodeId) -> Result<(), String> {
         let k = self.controller_of(node)?;
-        if let Some(i) = self.built_signals.iter().position(|b| b.0 == k) {
+        if let Some(i) = self.built_signals.iter().position(|b| b.0 == node) {
             let (_, greens, mode) = self.built_signals.remove(i);
             let c = &mut self.signals.controllers[k];
             for (p, g) in c.phases.iter_mut().zip(greens) {
@@ -135,7 +129,7 @@ impl Simulation {
 
     /// Junctions whose signal the player changed.
     pub fn changed_signals(&self) -> Vec<NodeId> {
-        self.built_signals.iter().map(|b| self.signals.controllers[b.0].node).collect()
+        self.built_signals.iter().map(|b| b.0).collect()
     }
 
     /// The signal nearest to a point, within `reach` metres of its centre.
