@@ -2230,6 +2230,13 @@ impl Network {
     /// Links reachable from `link` through any connector that allows mode `m`.
     pub fn successor_links(&self, link: LinkId, m: ModeMask) -> Vec<LinkId> {
         let mut out = Vec::new();
+        self.successors_into(link, m, &mut out);
+        out
+    }
+
+    /// `successor_links` into a list that is used again.
+    pub(crate) fn successors_into(&self, link: LinkId, m: ModeMask, out: &mut Vec<LinkId>) {
+        out.clear();
         for &lane in &self.links[link].lanes {
             for &c in &self.lanes[lane].next {
                 if self.lanes[c].modes & m != 0 {
@@ -2241,7 +2248,6 @@ impl Network {
             }
         }
         out.sort_unstable();
-        out
     }
 
     /// World position and heading of a point on a lane with lateral offset

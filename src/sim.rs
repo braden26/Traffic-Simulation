@@ -26,7 +26,7 @@ use crate::pedestrian::{Ped, PedId};
 use crate::rail::RailSystem;
 use crate::rng::{hash_words, keyed_u01, stream, SplitMix64};
 use crate::routing::{route, TravelTimes};
-use crate::signals::{Aspect, Controller, GroupDemand, Signals};
+use crate::signals::{Aspect, Controller, Signals};
 use crate::transit::{Line, LineId, Stop, StopId};
 use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use lane_plan::LanePlan;
@@ -203,7 +203,6 @@ pub struct Simulation {
     pub(crate) courtesy: Vec<(LaneId, VehicleId)>,
     pub(crate) token: Vec<Option<VehicleId>>,
     pub rail: RailSystem,
-    pub(crate) group_demand: Vec<GroupDemand>,
     /// Per lane: the links that its outgoing connectors reach, each with the
     /// union of the modes of those connectors. Derived from `net` in `new`;
     /// the network topology does not change after that.
@@ -362,7 +361,6 @@ impl Simulation {
             courtesy: Vec::new(),
             token: vec![None; nnodes],
             rail: RailSystem::default(),
-            group_demand: Vec::new(),
             net,
         }
     }

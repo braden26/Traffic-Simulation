@@ -7,7 +7,7 @@ use crate::network::{CrossingControl, CrossingId, PathRef, WalkNodeId};
 use crate::pedestrian::{ttc_force, weidmann_factor, Ped, PedState};
 use crate::rng::{keyed_u01, stream, SplitMix64};
 use crate::routing::walk_path;
-use crate::signals::{Aspect, GroupDemand};
+use crate::signals::{Aspect, ControlMode, GroupDemand};
 use crate::sim::{PedOcc, Simulation};
 use crate::vehicle::DwellPhase;
 
@@ -481,6 +481,11 @@ impl Simulation {
         self.ped_detail = area;
     }
 
+    /// The area of `set_ped_detail`.
+    pub fn ped_detail(&self) -> Option<(Vec2, Vec2)> {
+        self.ped_detail
+    }
+
     /// Red-light crossing decision (pass 4 Section 3): early impatience in the
     /// first 10 s, then a hazard rate after 20 s of waiting.
     fn ped_red_violator(&self, pid: usize, wait: f64) -> bool {
@@ -877,7 +882,11 @@ impl Simulation {
         let ng = self.net.signal_groups.len();
         self.signals.sync_groups(&self.net);
         let mut d = vec![GroupDemand::default(); ng];
-        for g in 0..ng {
+        // (A signal with fixed times does not look at the traffic.)
+        let adapts = self.signals.controllers.iter().filter(|c| !matches!(c.mode, ControlMode::FixedTime));
+        let mut asks = vec![false; ng];
+        adapts.flat_map(|c| &c.phases).flat_map(|p| &p.groups).for_each(|&g| asks[g] = true);
+        for g in (0..ng).filter(|&g| asks[g]) {
             let def = &self.net.signal_groups[g];
             for &c in &def.connectors {
                 let from = self.net.lanes[c].from_lane.unwrap();
@@ -956,7 +965,6 @@ impl Simulation {
             d[g].pressure += 0.5 * d[g].peds as f64;
         }
         self.siren_demand(&mut d);
-        self.group_demand = d.clone();
         self.signals.step(dt, &d);
     }
 }

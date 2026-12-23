@@ -49,6 +49,9 @@ pub struct TravelTimes {
     /// each next link take for it than the mean vehicle (the queue of a turn
     /// lane, a short green for a turn).
     turn_extra: Vec<Vec<(LinkId, f64)>>,
+    /// Per link: straight distance (m) from the end of the link before it to
+    /// its own end (the longest, if there is more than one link before it).
+    reach: Vec<f64>,
 }
 
 /// Smoothing of the extra time of a turn, and the time (s) in which it fades
@@ -61,7 +64,24 @@ impl TravelTimes {
         let ff: Vec<f64> = net.links.iter().map(|l| l.length / l.speed_limit.max(1.0)).collect();
         let closed = vec![false; ff.len()];
         let turn_extra = vec![Vec::new(); ff.len()];
-        Self { ema: ff.clone(), free_flow: ff, closed, blocked_turns: Vec::new(), turn_extra }
+        let end = |l: LinkId| net.links[l].reference.last();
+        let mut reach: Vec<f64> = net.links.iter().map(|l| l.reference.first().distance(l.reference.last())).collect();
+        for l in 0..reach.len() {
+            for nxt in net.successor_links(l, ModeMask::MAX) {
+                reach[nxt] = reach[nxt].max(end(l).distance(end(nxt)));
+            }
+        }
+        Self { ema: ff.clone(), free_flow: ff, closed, blocked_turns: Vec::new(), turn_extra, reach }
+    }
+
+    /// True if a link is closed or a turn is blocked now.
+    pub(crate) fn closures(&self) -> bool {
+        !self.blocked_turns.is_empty() || self.closed.contains(&true)
+    }
+
+    /// The highest speed (m/s) in a straight line on any link now.
+    fn top_speed(&self) -> f64 {
+        self.reach.iter().zip(&self.ema).map(|(d, t)| d / t).fold(0.1, f64::max)
     }
 
     /// Record the time `t` on `link` of a vehicle that leaves it to `next`.
@@ -114,14 +134,15 @@ pub fn route(
         return Some(vec![from]);
     }
     let n = net.links.len();
-    let max_speed = net.links.iter().map(|l| l.speed_limit).fold(1.0, f64::max);
-    let goal = net.links[to].reference.first();
-    // Admissible: no link costs less than EMA_FLOOR of its length at the
-    // highest limit, less the cost noise.
-    let h = |l: LinkId| net.links[l].reference.last().distance(goal) / max_speed * EMA_FLOOR * (1.0 - p.cost_noise);
+    let goal = net.links[to].reference.last();
+    // Admissible: the straight way to the goal at the highest speed of all
+    // links, less the cost noise.
+    let pace = (1.0 - p.cost_noise) / tt.top_speed();
+    let h = |l: LinkId| net.links[l].reference.last().distance(goal) * pace;
     let mut g = vec![f64::INFINITY; n];
     let mut prev = vec![usize::MAX; n];
     let mut heap = BinaryHeap::new();
+    let mut after = Vec::new();
     g[from] = 0.0;
     heap.push(HeapItem { f: h(from), g: 0.0, node: from });
     while let Some(HeapItem { g: gc, node, .. }) = heap.pop() {
@@ -132,8 +153,13 @@ pub fn route(
             break;
         }
         let d_in = net.links[node].reference.end_dir();
-        for nxt in net.successor_links(node, m) {
+        net.successors_into(node, m, &mut after);
+        for &nxt in &after {
             if tt.closed.get(nxt).copied().unwrap_or(false) || tt.blocked_turns.contains(&(node, nxt)) {
+                continue;
+            }
+            // (No better, also without the delay of the turn.)
+            if gc + tt.ema[nxt] * (1.0 - p.cost_noise) >= g[nxt] {
                 continue;
             }
             let turn = net.classify_turn(d_in, net.links[nxt].reference.start_dir());
