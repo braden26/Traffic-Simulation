@@ -29,11 +29,13 @@ use crate::routing::{route, TravelTimes};
 use crate::signals::{Aspect, Controller, GroupDemand, Signals};
 use crate::transit::{Line, LineId, Stop, StopId};
 use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
+use lane_plan::LanePlan;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 mod blockers;
 mod kerb;
+pub(crate) mod lane_plan;
 mod meso;
 mod pickup;
 mod swept;
@@ -224,6 +226,15 @@ const STOP_SEARCH_ROOM: f64 = 20.0;
 /// Smallest gap behind a mandatory lane changer at which a follower holds
 /// back for it (m).
 const COURTESY_MIN_GAP: f64 = 1.0;
+/// Two drivers side by side, one of whom must change into the lane of the
+/// other: the one behind falls back at this speed difference (m/s), while the
+/// one ahead goes faster than `SYNC_MIN_SPEED` (m/s) [D]. (As the
+/// "synchronisation" and the "gap creation" of the LMRS lane change model,
+/// Schakel, Knoop and van Arem 2012.)
+const FALL_BACK_SPEED: f64 = 1.5;
+const SYNC_MIN_SPEED: f64 = 1.0;
+/// Steps between two calls of `TravelTimes::fade`.
+const FADE_TICKS: u64 = 40;
 
 impl Simulation {
     pub fn new(net: Network, params: Params, seed: u64) -> Self {
@@ -432,9 +443,10 @@ impl Simulation {
         self.build_crossing_occ();
         self.junction_permissions(dt);
         self.compute_accels();
-        if self.lane_changes() {
+        let changed = self.lane_changes();
+        if !changed.is_empty() {
             self.rebuild_occupancy();
-            self.compute_accels();
+            self.compute_accels_near(&changed);
         }
         self.lateral_update(dt);
         self.integrate(dt);
@@ -450,6 +462,9 @@ impl Simulation {
         self.safety_check();
         self.time += dt;
         self.tick += 1;
+        if self.tick.is_multiple_of(FADE_TICKS) {
+            self.travel_times.fade(FADE_TICKS as f64 * dt);
+        }
     }
 
     pub fn run_for(&mut self, seconds: f64) {
@@ -584,6 +599,10 @@ impl Simulation {
 
     fn find_insert_lane(&self, link: LinkId, req: &SpawnReq, d: &Driver, used: &[LaneId]) -> Option<(LaneId, f64)> {
         let m = req.class.mask();
+        let mut plan = LanePlan::default();
+        if !req.class.is_micro() {
+            self.make_lane_plan(m, &req.route, 0, &mut plan);
+        }
         let mut best: Option<(i32, LaneId, f64)> = None;
         for &lane in &self.net.links[link].lanes {
             let l = &self.net.lanes[lane];
@@ -609,7 +628,7 @@ impl Simulation {
             if !self.upstream_clear(lane, v) {
                 continue;
             }
-            let cost = self.lane_cost_for(req.class, &req.route, 0, lane, req.line, 0).0;
+            let cost = self.lane_cost_for(req.class, &req.route, 0, lane, req.line, 0, Some(&plan)).0;
             let score = cost * 1000 - (gap.min(500.0) as i32);
             if best.is_none_or(|(s, _, _)| score < s) {
                 best = Some((score, lane, v));
@@ -862,7 +881,9 @@ impl Simulation {
     // ------------------------------------------------------------------
 
     /// Lane-change cost on link `route[k]` from `lane`: (number of changes,
-    /// direction +1 = towards centre, -1 = towards kerb, 0 = none).
+    /// direction +1 = towards centre, -1 = towards kerb, 0 = none). With a
+    /// `plan` for link `k`, the changes for the turns after it count too.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lane_cost_for(
         &self,
         class: VehicleClass,
@@ -871,6 +892,7 @@ impl Simulation {
         lane: LaneId,
         line: Option<LineId>,
         next_stop: usize,
+        plan: Option<&LanePlan>,
     ) -> (i32, i32) {
         let link = route[k];
         let m = class.mask();
@@ -904,7 +926,7 @@ impl Simulation {
             if around_entry {
                 self.leads_clear(j, target, m)
             } else {
-                self.reach[j].iter().any(|&(to, um)| to == target && um & m != 0)
+                self.leads_to(j, target, m)
             }
         };
         let dedicated_micro = class.is_micro() && lanes.iter().any(|&j| good(j) && self.net.lanes[j].modes & modes::MOTOR == 0);
@@ -932,7 +954,7 @@ impl Simulation {
         });
         let after_cost = |j: LaneId| -> i32 {
             match stop_ahead {
-                None => 0,
+                None => plan.map_or(0, |p| p.changes_after(k, self.net.lanes[j].index)),
                 Some((1, si)) => self.net.lanes[j]
                     .next
                     .iter()
@@ -946,22 +968,25 @@ impl Simulation {
                 Some((_, si)) => (self.net.lanes[j].index as i32 - si).abs(),
             }
         };
-        let mut best = (i32::MAX, 0);
+        // Of lanes with the same cost, the one with the fewest changes after
+        // it: a driver makes a change now, if there is room, not later.
+        let mut best = (i32::MAX, 0, 0);
         for &j in lanes {
             if !good(j) {
                 continue;
             }
             let jl = &self.net.lanes[j];
             let pref = if dedicated_micro && jl.modes & modes::MOTOR != 0 { 1 } else { 0 };
-            let c = (my_idx - jl.index as i32).abs() + pref + after_cost(j);
-            if c < best.0 {
-                best = (c, (jl.index as i32 - my_idx).signum());
+            let after = after_cost(j);
+            let c = (my_idx - jl.index as i32).abs() + pref + after;
+            if (c, after) < (best.0, best.1) {
+                best = (c, after, (jl.index as i32 - my_idx).signum());
             }
         }
         if best.0 == i32::MAX {
             (NO_WAY, 0)
         } else {
-            best
+            (best.0, best.2)
         }
     }
 
@@ -978,7 +1003,7 @@ impl Simulation {
             }
         }
         let (line, ns) = v.transit.as_ref().map_or((None, 0), |t| (Some(t.line), t.next_stop));
-        self.lane_cost_for(v.class, &v.route, v.route_idx, lane, line, ns)
+        self.lane_cost_for(v.class, &v.route, v.route_idx, lane, line, ns, Some(&v.lane_plan))
     }
 
     /// Next lane on the route after `lane`, where `k` is the route index of
@@ -1005,7 +1030,10 @@ impl Simulation {
             if self.net.lanes[to].link != Some(target) {
                 continue;
             }
-            let mut cost = self.lane_cost_for(v.class, &v.route, k + 1, to, line, ns).0;
+            let mut cost = self.lane_cost_for(v.class, &v.route, k + 1, to, line, ns, None).0;
+            if line.is_none() {
+                cost = v.lane_plan.changes_from_next(k, self.net.lanes[to].index).unwrap_or(cost);
+            }
             // Into the link of a kerb delivery: the kerb lane.
             if v.delivery.as_ref().is_some_and(|d| d.until.is_none() && d.link == target) {
                 cost = self.net.lanes[to].index as i32;
@@ -1035,6 +1063,13 @@ impl Simulation {
             if v.committed.is_some() && v.plan_next == v.committed {
                 continue;
             }
+            if !v.lane_plan.is_for(v.route_idx) && !v.class.is_micro() {
+                let mut plan = std::mem::take(&mut self.vehicles[id].lane_plan);
+                let v = &self.vehicles[id];
+                self.make_lane_plan(v.class.mask(), &v.route, v.route_idx, &mut plan);
+                self.vehicles[id].lane_plan = plan;
+            }
+            let v = &self.vehicles[id];
             let mut pn = self.next_on_route(id, v.lane, v.route_idx);
             let new_way = match pn {
                 None => self.is_stranded(id) && self.reroute_from_lane(id),
@@ -1169,9 +1204,12 @@ impl Simulation {
                     if !self.lat_overlap(v, lat, o) {
                         continue;
                     }
-                    let gap = base + o.pos - o.len;
+                    let mut gap = base + o.pos - o.len;
                     if gap < 0.0 && self.beside_not_ahead(v, lat, o) {
                         continue;
+                    }
+                    if l.is_connector() || self.net.lanes[lane0].is_connector() {
+                        gap -= self.corner_room(id, o, gap);
                     }
                     emit(gap, o.v, o.a, &mut acc);
                     leader_gap = leader_gap.min(gap);
@@ -1270,6 +1308,15 @@ impl Simulation {
                             // (`Lane::stop_back`) unless already past it.
                             let line = if first && pos0 > l.length - l.stop_back { l.length } else { l.length - l.stop_back };
                             emit_stop(base + line, 0.5, &mut acc);
+                            // Somebody can stand just after the line.
+                            let rear = |o: &&Occ| o.pos - o.len;
+                            let next = self.occ[c].iter().filter(|o| o.veh != id && self.lat_overlap(v, lat, o));
+                            if let Some(o) = next.min_by(|a, b| rear(a).total_cmp(&rear(b))).filter(|_| !found) {
+                                let gap = base + l.length + rear(&o);
+                                if gap > 0.0 {
+                                    emit(gap - self.corner_room(id, o, gap), o.v, o.a, &mut acc);
+                                }
+                            }
                             break;
                         }
                     }
@@ -1286,9 +1333,14 @@ impl Simulation {
             lane = nl;
             first = false;
         }
+        // Fall back behind a vehicle beside that moves at `vl`.
+        let fall_back = |vl: f64| (vl - FALL_BACK_SPEED - speed).max(-self.params.mobil.courtesy_decel);
         // Courtesy: let a mandatory lane changer in.
-        for &(cl, other) in &self.courtesy {
-            if cl != lane0 || other == id || !self.vehicles[other].alive {
+        // As a zipper: each driver in the queue lets in one vehicle.
+        let gave_way = v.let_in == Some(lane0);
+        let from = self.courtesy.partition_point(|c| c.0 < lane0);
+        for &(_, other) in self.courtesy[from..].iter().take_while(|c| c.0 == lane0 && !gave_way) {
+            if other == id || !self.vehicles[other].alive {
                 continue;
             }
             let o = &self.vehicles[other];
@@ -1299,17 +1351,46 @@ impl Simulation {
             let pos_o = self.net.map_pos(from, o.s, lane0);
             let gap = pos_o - o.driver.length - pos0;
             // Closer than the changer needs (the body-fit check keeps 0.5 m
-            // clear) the gap cannot open by waiting: holding back would only
-            // freeze both (a standstill follower right at the rear of a bus
-            // that waits for it).
+            // clear) the gap opens only while the changer moves: beside one
+            // that stands, holding back would only freeze both (a standstill
+            // follower right at the rear of a bus that waits for it).
             if gap > COURTESY_MIN_GAP && gap < 40.0 {
                 let a = acc_model(&p, speed, v0, gap, o.v, o.a);
                 if a > -self.params.mobil.courtesy_decel && a < acc {
                     acc = a;
                 }
+            } else if gap <= COURTESY_MIN_GAP && pos_o > pos0 && o.v > SYNC_MIN_SPEED {
+                acc = acc.min(fall_back(o.v));
+            }
+        }
+        // My own lane change that must come soon: go in behind the vehicle
+        // beside me or just ahead of me in that lane.
+        if let Some(n) = v.merge_to.filter(|_| lane0 == v.lane) {
+            let pos = self.net.map_pos(lane0, pos0, n);
+            let ahead = self.occ[n].iter().rev().find(|o| o.pos > pos && !o.micro);
+            if let Some(o) = ahead.filter(|o| o.v > SYNC_MIN_SPEED) {
+                let gap = o.pos - o.len - pos;
+                if gap <= COURTESY_MIN_GAP {
+                    acc = acc.min(fall_back(o.v));
+                } else {
+                    acc = acc.min(acc_model(&p, speed, v0, gap, o.v, o.a).max(-self.params.mobil.courtesy_decel));
+                }
             }
         }
         (acc.clamp(-p.b_max, p.a), leader_gap)
+    }
+
+    /// Room (m) that the corners of two bodies need in a turn, besides the
+    /// gap on the path: the front of `id` and the rear of the road user `o`
+    /// ahead of it are at an angle.
+    fn corner_room(&self, id: VehicleId, o: &Occ, gap: f64) -> f64 {
+        const NEAR: f64 = 8.0;
+        if gap > NEAR {
+            return 0.0;
+        }
+        let heading = |u: VehicleId| crate::snapshot::vehicle_pose(self, &self.vehicles[u]).1;
+        let half_angle = (heading(id) - heading(o.veh)) / 2.0;
+        self.vehicles[id].driver.width.min(self.vehicles[o.veh].driver.width) * half_angle.sin().abs()
     }
 
     /// Distance before a stop line at which a vehicle asks for permission:
@@ -1419,60 +1500,86 @@ impl Simulation {
         self.accel.clear();
         self.accel.resize(self.vehicles.len(), 0.0);
         for id in 0..self.vehicles.len() {
-            if !self.vehicles[id].alive {
-                continue;
-            }
-            let v = &self.vehicles[id];
-            if v.disabled || v.delivering() {
-                // Stands still (it was stopped when it was placed, or it
-                // stopped for its delivery).
-                self.accel[id] = 0.0;
-                continue;
-            }
-            let (mut a, _) = self.path_accel(id, v.lane, v.s, v.lat);
-            // During a lane change, also respect leaders in the lane being
-            // left; a rider that sticks out of its lane, those in the
-            // neighbour lane on that side.
-            let side_lane = match v.lc_from {
-                Some(from) => Some((from, v.lc_side)),
-                None if v.class.is_micro() => {
-                    let l = &self.net.lanes[v.lane];
-                    let over = v.lat.abs() + v.driver.width / 2.0 - l.width / 2.0;
-                    let n = if v.lat < 0.0 { l.outer } else { l.inner };
-                    n.filter(|_| over > OVERHANG_TOLERANCE).map(|n| (n, if v.lat < 0.0 { 1.0 } else { -1.0 }))
-                }
-                None => None,
-            };
-            if let Some((from, side)) = side_lane {
-                let pos = self.net.map_pos(v.lane, v.s, from);
-                let lat_from = v.lat + side * self.net.lane_spacing(from, v.lane);
-                let p = v.driver.idm();
-                let v0 = v.driver.desired_speed(self.net.lanes[from].speed_limit);
-                for o in self.occ[from].iter().rev() {
-                    if o.veh == id || o.pos <= pos || !self.lat_overlap(v, lat_from, o) {
-                        continue;
-                    }
-                    a = a.min(acc_model(&p, v.v, v0, o.pos - o.len - pos, o.v, o.a));
-                    if !o.micro {
-                        break;
-                    }
-                }
-                // A rider out of its lane drops back behind a rider alongside
-                // that is ahead of it, so that it can get in line.
-                if v.lc_from.is_none() {
-                    let alongside = self.occ[v.lane].iter().any(|o| o.veh != id && o.main && o.micro && o.pos > v.s && o.pos - o.len < v.s);
-                    if alongside {
-                        a = a.min(-v.driver.idm_b);
-                    }
-                }
-            }
-            self.accel[id] = a;
-        }
-        for id in 0..self.vehicles.len() {
             if self.vehicles[id].alive {
-                self.vehicles[id].a = self.accel[id];
+                self.accel[id] = self.accel_of(id);
             }
         }
+        for (v, &a) in self.vehicles.iter_mut().zip(&self.accel).filter(|(v, _)| v.alive) {
+            v.a = a;
+        }
+    }
+
+    /// Compute the accelerations again of the vehicles that changed lanes
+    /// (`changed`: vehicle, old lane, new lane) and of those in these lanes
+    /// or on the way into them from the junction before.
+    fn compute_accels_near(&mut self, changed: &[(VehicleId, LaneId, LaneId)]) {
+        let mut lanes: Vec<LaneId> = Vec::new();
+        for lane in changed.iter().flat_map(|c| [c.1, c.2]) {
+            lanes.push(lane);
+            for &p in &self.net.lanes[lane].prev {
+                lanes.push(p);
+                lanes.extend(self.net.lanes[p].from_lane);
+            }
+        }
+        lanes.sort_unstable();
+        lanes.dedup();
+        let mut ids: Vec<VehicleId> = lanes.iter().flat_map(|&l| self.occ[l].iter().map(|o| o.veh)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for &id in &ids {
+            self.accel[id] = self.accel_of(id);
+        }
+        for id in ids {
+            self.vehicles[id].a = self.accel[id];
+        }
+    }
+
+    /// Acceleration (m/s^2) of vehicle `id` for this step.
+    fn accel_of(&self, id: VehicleId) -> f64 {
+        let v = &self.vehicles[id];
+        if v.disabled || v.delivering() {
+            // Stands still (it was stopped when it was placed, or it
+            // stopped for its delivery).
+            return 0.0;
+        }
+        let (mut a, _) = self.path_accel(id, v.lane, v.s, v.lat);
+        // During a lane change, also respect leaders in the lane being
+        // left; a rider that sticks out of its lane, those in the
+        // neighbour lane on that side.
+        let side_lane = match v.lc_from {
+            Some(from) => Some((from, v.lc_side)),
+            None if v.class.is_micro() => {
+                let l = &self.net.lanes[v.lane];
+                let over = v.lat.abs() + v.driver.width / 2.0 - l.width / 2.0;
+                let n = if v.lat < 0.0 { l.outer } else { l.inner };
+                n.filter(|_| over > OVERHANG_TOLERANCE).map(|n| (n, if v.lat < 0.0 { 1.0 } else { -1.0 }))
+            }
+            None => None,
+        };
+        if let Some((from, side)) = side_lane {
+            let pos = self.net.map_pos(v.lane, v.s, from);
+            let lat_from = v.lat + side * self.net.lane_spacing(from, v.lane);
+            let p = v.driver.idm();
+            let v0 = v.driver.desired_speed(self.net.lanes[from].speed_limit);
+            for o in self.occ[from].iter().rev() {
+                if o.veh == id || o.pos <= pos || !self.lat_overlap(v, lat_from, o) {
+                    continue;
+                }
+                a = a.min(acc_model(&p, v.v, v0, o.pos - o.len - pos, o.v, o.a));
+                if !o.micro {
+                    break;
+                }
+            }
+            // A rider out of its lane drops back behind a rider alongside
+            // that is ahead of it, so that it can get in line.
+            if v.lc_from.is_none() {
+                let alongside = self.occ[v.lane].iter().any(|o| o.veh != id && o.main && o.micro && o.pos > v.s && o.pos - o.len < v.s);
+                if alongside {
+                    a = a.min(-v.driver.idm_b);
+                }
+            }
+        }
+        a
     }
 
     // ------------------------------------------------------------------
@@ -1561,6 +1668,9 @@ impl Simulation {
                     self.release_reservation(id);
                     let v = &mut self.vehicles[id];
                     v.route_idx += 1;
+                    if !v.class.is_micro() && v.transit.is_none() {
+                        self.travel_times.observe_turn(old_link, v.route[v.route_idx], lt);
+                    }
                     v.committed = None;
                     v.enter_link_time = self.time + dt;
                     self.maybe_reroute(id);
@@ -1598,7 +1708,7 @@ impl Simulation {
             l.length - v.s < l.stop_back + 6.0
                 && l.next.iter().any(|&c| {
                     let c = &self.net.lanes[c];
-                    c.allows(m) && c.signal_group.is_some_and(|g| self.signals.aspect(g) == Aspect::Green)
+                    c.allows(m) && c.signal_group.is_some_and(|g| self.signals.green_for(g) > STRANDED_AT_GREEN)
                 })
         };
         v.stuck_time > self.params.mobil.stranded_wait || v.stuck_time > STRANDED_AT_GREEN && holds_up_green()
@@ -1720,8 +1830,7 @@ impl Simulation {
         let v = &mut self.vehicles[id];
         let mut nr = vec![v.current_link()];
         nr.extend(rest);
-        v.route = nr;
-        v.route_idx = 0;
+        v.set_route(nr);
     }
 
     fn maybe_reroute(&mut self, id: VehicleId) {
@@ -1738,9 +1847,7 @@ impl Simulation {
         let dest = *v.route.last().unwrap();
         let key = hash_words(&[v.agent_key, self.tick]);
         if let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), cur, dest, self.seed, key) {
-            let v = &mut self.vehicles[id];
-            v.route = r;
-            v.route_idx = 0;
+            self.vehicles[id].set_route(r);
         }
     }
 

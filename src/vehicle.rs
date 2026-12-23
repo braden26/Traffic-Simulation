@@ -4,6 +4,7 @@ use crate::car_following::Idm;
 use crate::network::{modes, LaneId, LinkId, ModeMask};
 use crate::params::{Params, VehicleClassParams};
 use crate::rng::SplitMix64;
+use crate::sim::lane_plan::LanePlan;
 use serde::{Deserialize, Serialize};
 
 pub type VehicleId = usize;
@@ -266,6 +267,16 @@ pub struct Vehicle {
     /// A planned kerb delivery (trucks; `Simulation::set_kerb_deliveries`).
     #[serde(default)]
     pub delivery: Option<Delivery>,
+    /// The lane that the driver must change into soon but cannot yet.
+    #[serde(default)]
+    pub(crate) merge_to: Option<LaneId>,
+    /// The lane in which the driver, in a queue, has let in a vehicle, or
+    /// has come in themselves: they let in nobody more there.
+    #[serde(default)]
+    pub(crate) let_in: Option<LaneId>,
+    /// Lane changes for the turns after the next junction.
+    #[serde(skip)]
+    pub(crate) lane_plan: LanePlan,
 }
 
 /// A delivery stop: double-parked in the kerb lane (`lanes[0]`) of `link`
@@ -312,8 +323,17 @@ impl Vehicle {
             agent_key,
             disabled: false,
             delivery: None,
+            merge_to: None,
+            let_in: None,
+            lane_plan: LanePlan::default(),
             driver,
         }
+    }
+    /// Take a new route; it starts with the current link.
+    pub(crate) fn set_route(&mut self, route: Vec<LinkId>) {
+        self.route = route;
+        self.route_idx = 0;
+        self.lane_plan = LanePlan::default();
     }
     pub fn rear(&self) -> f64 {
         self.s - self.driver.length

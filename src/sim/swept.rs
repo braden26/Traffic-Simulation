@@ -13,9 +13,15 @@
 //!   users on connectors stop before a swept zone that is in use (the same
 //!   safety net as for conflict areas).
 use super::Simulation;
+use crate::geom::Vec2;
 use crate::junction::Window;
-use crate::network::{LaneId, PathRef, SweptZone};
+use crate::network::{boxes_overlap, LaneId, PathRef, SweptZone};
+use crate::snapshot::vehicle_pose;
 use crate::vehicle::VehicleId;
+
+/// Time (s) that a heavy vehicle stands in a junction before a swept zone
+/// that is in use before its driver looks if there is room to go past.
+const SQUEEZE_WAIT: f64 = 5.0;
 
 impl Simulation {
     /// Heavy users of connector `c` that are on it or committed to it and
@@ -90,6 +96,81 @@ impl Simulation {
         })
     }
 
+    /// Vehicle `id` and heavy vehicle `u` have both committed, each to a
+    /// path that sweeps the lane of the other: the one that is past its stop
+    /// line goes first, or the lower id. (If both waited before the zone of
+    /// the other, they would stand there for ever.)
+    fn goes_before(&self, id: VehicleId, u: VehicleId) -> bool {
+        let (v, w) = (&self.vehicles[id], &self.vehicles[u]);
+        let to_line = self.net.lanes[w.lane].length - self.net.lanes[w.lane].stop_back - w.s;
+        if w.committed != w.plan_next || to_line <= 0.0 {
+            return false;
+        }
+        // It stands behind another vehicle, which can be waiting for me.
+        if w.v < 0.1 && self.occ[w.lane].iter().any(|o| o.main && o.veh != u && o.pos > w.s) {
+            return true;
+        }
+        let Some(c) = v.committed.filter(|_| v.driver.heavy) else { return false };
+        id < u && self.net.lanes[c].swept.iter().any(|z| z.other == w.lane)
+    }
+
+    /// The body of vehicle `id`, which stands on connector `lane`, can pass
+    /// swept zone `z` without a touch of the road users that stand in it.
+    /// (The zone is that of the longest body and of whole lane widths.)
+    fn squeezes_past(&self, id: VehicleId, lane: LaneId, z: &SweptZone) -> bool {
+        const CLEAR: f64 = 0.3;
+        const STEP: f64 = 0.5;
+        let v = &self.vehicles[id];
+        if v.lane != lane || v.stuck_time < SQUEEZE_WAIT {
+            return false;
+        }
+        let l = &self.net.lanes[lane];
+        let Some(to) = l.to_lane else { return false };
+        // Point of my path, `x` metres from the start of this connector.
+        let at = |x: f64| {
+            if x > l.length {
+                return self.net.lane_pose(to, (x - l.length).min(self.net.lanes[to].length), 0.0).0;
+            }
+            let (mut q, mut x) = (lane, x);
+            for t in v.tail.iter().flatten() {
+                if x >= 0.0 {
+                    break;
+                }
+                x += self.net.lanes[*t].length;
+                q = *t;
+            }
+            self.net.lane_pose(q, x.max(0.0), 0.0).0
+        };
+        let bodies: Vec<_> = self.occ[z.other]
+            .iter()
+            .filter(|o| o.veh != id && o.pos > z.other_begin && o.pos - o.len < z.other_end)
+            .map(|o| (o.v, vehicle_pose(self, &self.vehicles[o.veh]), &self.vehicles[o.veh].driver))
+            .collect();
+        if bodies.iter().any(|b| b.0 > 0.1) {
+            return false;
+        }
+        let end = z.my_end + v.driver.length;
+        let steps = ((end - v.s) / STEP).ceil().max(0.0) as usize;
+        (0..=steps).all(|k| {
+            let x = v.s + k as f64 * STEP;
+            let (front, rear) = (at(x), at(x - v.driver.length));
+            let (mid, axis) = ((front + rear) * 0.5, (front - rear).normalized());
+            bodies.iter().all(|&(_, (p, h), d)| {
+                !boxes_overlap(mid, axis, v.driver.length, v.driver.width + 2.0 * CLEAR, p, Vec2::new(h.cos(), h.sin()), d.length, d.width)
+            })
+        })
+    }
+
+    /// The front of vehicle `id` at `pos` of road lane `lane` is past the
+    /// start of a swept zone that a committed heavy vehicle has not passed:
+    /// it is too late to change into that lane.
+    pub(crate) fn swept_at(&self, id: VehicleId, lane: LaneId, pos: f64) -> bool {
+        self.net.lanes[lane].swept_by.iter().any(|&(hc, i)| {
+            let z = &self.net.lanes[hc].swept[i];
+            pos > z.other_begin && self.lane_enters(lane, hc) && self.heavy_sweepers(hc, z.my_end, id).next().is_some()
+        })
+    }
+
     /// Stop point (distance from the start of lane `lane`) for vehicle `id`
     /// with front at `pos` (None: not on this lane yet) because of a swept
     /// zone over or on `lane` that is in use; None if it may go on.
@@ -110,7 +191,7 @@ impl Simulation {
                 if busy {
                     add(z.other_begin);
                 }
-            } else if self.lane_enters(lane, hc) && self.heavy_sweepers(hc, z.my_end, id).next().is_some() {
+            } else if self.lane_enters(lane, hc) && self.heavy_sweepers(hc, z.my_end, id).any(|u| !self.goes_before(id, u)) {
                 // A lane into the junction (a zone over its end). Over the
                 // start of a lane out of it, the road users come from
                 // connectors, whose own swept zones apply.
@@ -122,7 +203,7 @@ impl Simulation {
                 if pos.is_some_and(|p| p > z.my_begin) || z.my_begin < 0.0 {
                     continue;
                 }
-                if self.path_occupied(PathRef::Lane(z.other), z.other_begin, z.other_end, id) {
+                if self.path_occupied(PathRef::Lane(z.other), z.other_begin, z.other_end, id) && !self.squeezes_past(id, lane, z) {
                     add(z.my_begin);
                 }
             }

@@ -693,17 +693,18 @@ impl Design {
     fn new(net: &Network, params: &Params) -> Design {
         let (tp, bp) = (&params.truck, &params.bus);
         let (len, width) = if tp.length.max >= bp.length.max { (tp.length.max, tp.width) } else { (bp.length.max, bp.width) };
-        let poses =
-            net.lanes
-                .iter()
-                .map(|l| {
-                    if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
-                        swept_poses(&l.geom, len)
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect();
+        let poses = net
+            .lanes
+            .iter()
+            .map(|l| {
+                if len > 0.0 && l.is_connector() && l.allows(modes::TRUCK | modes::BUS) {
+                    let lane = |q: Option<LaneId>| q.map(|q| &net.lanes[q].geom);
+                    swept_poses(&l.geom, lane(l.from_lane), lane(l.to_lane), len)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         Design { len, width, poses }
     }
 
@@ -718,15 +719,21 @@ impl Design {
 /// along `path`, front every 0.5 m or less from the start of the path to a
 /// length past its end. The body lies along the chord from the path point a
 /// length behind the front to the front (as drawn, see
-/// snapshot::vehicle_pose); the path is extended straight at both ends.
-fn swept_poses(path: &Polyline, len: f64) -> Vec<(Vec2, Vec2)> {
+/// snapshot::vehicle_pose). Before and after the path the ends of the body
+/// are on the lanes `before` and `after` (straight on past the far end of a
+/// short one). Not on the line through the last two points of the path: it
+/// is several degrees off the end of a curve, 1 m at the end of a long body.
+fn swept_poses(path: &Polyline, before: Option<&Polyline>, after: Option<&Polyline>, len: f64) -> Vec<(Vec2, Vec2)> {
     let total = path.length();
     let steps = ((total + len) / 0.5).ceil().max(1.0) as usize;
+    let (before, after) = (before.unwrap_or(path), after.unwrap_or(path));
     let at = |s: f64| -> Vec2 {
         if s < 0.0 {
-            path.point_at(0.0) + path.start_dir() * s
+            let t = before.length() + s;
+            before.point_at(t.max(0.0)) + before.start_dir() * t.min(0.0)
         } else if s > total {
-            path.point_at(total) + path.end_dir() * (s - total)
+            let (t, l) = (s - total, after.length());
+            after.point_at(t.min(l)) + after.end_dir() * (t - l).max(0.0)
         } else {
             path.point_at(s)
         }
@@ -743,7 +750,7 @@ fn swept_poses(path: &Polyline, len: f64) -> Vec<(Vec2, Vec2)> {
 /// True if two boxes (centre, unit axis, length, width) overlap (separating
 /// axis test; touching edges do not count).
 #[allow(clippy::too_many_arguments)]
-fn boxes_overlap(m1: Vec2, a1: Vec2, l1: f64, w1: f64, m2: Vec2, a2: Vec2, l2: f64, w2: f64) -> bool {
+pub(crate) fn boxes_overlap(m1: Vec2, a1: Vec2, l1: f64, w1: f64, m2: Vec2, a2: Vec2, l2: f64, w2: f64) -> bool {
     let d = m2 - m1;
     for axis in [a1, a1.perp_left(), a2, a2.perp_left()] {
         let r1 = (l1 / 2.0) * a1.dot(axis).abs() + (w1 / 2.0) * a1.perp_left().dot(axis).abs();
@@ -1824,13 +1831,7 @@ impl Network {
                 .iter()
                 .filter(|&&o| o != c && self.lanes[o].from_lane != cf && self.lanes[o].to_lane != ct)
                 .map(|&o| (o, 0.0, self.lanes[o].length))
-                // Not the lanes beside the from-lane or the to-lane: there
-                // the straight extension of the path (see `swept_poses`)
-                // is not where the body is.
-                .chain(ends.iter().copied().filter(|&(q, _, _)| {
-                    let ql = self.lanes[q].link;
-                    ql != cf.and_then(|l| self.lanes[l].link) && ql != ct.and_then(|l| self.lanes[l].link)
-                }));
+                .chain(ends.iter().copied().filter(|&(q, _, _)| Some(q) != cf && Some(q) != ct));
             let mut zones = Vec::new();
             for (o, t0, t1) in others {
                 let ol = &self.lanes[o];
@@ -1861,6 +1862,23 @@ impl Network {
                         other_begin: tmin - PIECE / 2.0,
                         other_end: tmax + PIECE / 2.0,
                     });
+                }
+            }
+            // A zone over the start of a lane beside the to-lane: those who
+            // come into that lane get a zone at the end of their connector.
+            let to_link = ct.and_then(|l| self.lanes[l].link);
+            let starts: Vec<SweptZone> =
+                zones.iter().filter(|z| to_link.is_some() && self.lanes[z.other].link == to_link).cloned().collect();
+            for start in &starts {
+                for &o in conns.iter().filter(|&&o| self.lanes[o].to_lane == Some(start.other) && self.lanes[o].from_lane != cf) {
+                    let len = self.lanes[o].length;
+                    if let Some(z) = zones.iter_mut().find(|z| z.other == o) {
+                        z.my_begin = z.my_begin.min(start.my_begin);
+                        z.my_end = z.my_end.max(start.my_end);
+                        z.other_end = len + start.other_end;
+                    } else {
+                        zones.push(SweptZone { other: o, other_begin: len, other_end: len + start.other_end, ..start.clone() });
+                    }
                 }
             }
             for (i, z) in zones.iter().enumerate() {

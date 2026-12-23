@@ -396,12 +396,6 @@ fn point_behind_front(sim: &Simulation, v: &crate::vehicle::Vehicle, back: f64) 
     }
 }
 
-/// Centre and heading of a vehicle body. Front and rear are points on the
-/// path one body length apart; the body lies along the chord between them
-/// (centre at the chord midpoint, heading from rear to front). On a turn the
-/// middle of a long vehicle so cuts the inside of the curve a little, as the
-/// rear axle of a real one does, and the ends stay on the path: no outward
-/// swing into the next lane. (The real rear end tracks further inside.)
 /// Lateral offset to draw a vehicle at. A bus in a bay has left the travel
 /// lane (it is not in the lane's occupancy index): draw it one lane width
 /// further to the kerb side, so it does not seem to block the lane. (The walk
@@ -435,6 +429,12 @@ pub fn vehicle_z(sim: &Simulation, v: &crate::vehicle::Vehicle) -> f64 {
     0.5 * (sim.net.lanes[v.lane].z_at(v.s) + z_behind_front(sim, v, v.driver.length))
 }
 
+/// Centre and heading of a vehicle body. Front and rear are points on the
+/// path one body length apart; the body lies along the chord between them
+/// (centre at the chord midpoint, heading from rear to front). On a turn the
+/// middle of a long vehicle so cuts the inside of the curve a little, as the
+/// rear axle of a real one does, and the ends stay on the path: no outward
+/// swing into the next lane. (The real rear end tracks further inside.)
 pub fn vehicle_pose(sim: &Simulation, v: &crate::vehicle::Vehicle) -> (crate::geom::Vec2, f64) {
     let lat = draw_lat(sim, v);
     let (front, h_front) = sim.net.lane_pose(v.lane, v.s, lat);

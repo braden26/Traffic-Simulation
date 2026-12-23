@@ -142,3 +142,67 @@ fn demo_city_has_no_footprint_overlap_and_moves() {
         assert!(s.boardings > 20 && s.ped_arrived > 10, "x{scale}: {s:?}");
     }
 }
+
+/// The longest truck, on each turn of a junction, keeps clear of a truck that
+/// waits before the swept zones of the lanes into the junction. (The body
+/// poses for these zones were up to 1 m off beyond the ends of a turn.)
+#[test]
+fn a_turning_truck_keeps_clear_of_the_stop_lines() {
+    use traffic_sim::geom::Vec2;
+    let p = Params::default();
+    let (len, width) = (p.truck.length.max, p.truck.width);
+    let boxes_touch = |a: (Vec2, Vec2), b: (Vec2, Vec2)| {
+        [a.1, a.1.perp_left(), b.1, b.1.perp_left()].iter().all(|&n| {
+            let half = |u: Vec2| len / 2.0 * u.dot(n).abs() + width / 2.0 * u.perp_left().dot(n).abs();
+            // (1 cm: the zones have steps.)
+            (b.0 - a.0).dot(n).abs() < half(a.1) + half(b.1) - 0.01
+        })
+    };
+    for lanes in [1, 2] {
+        let g = scenarios::grid(1, 1, 120.0, NodeControl::Signal, vec![LaneSpec::road(); lanes], ControlMode::FixedTime, p.clone(), 1);
+        let net = &g.sim.net;
+        let body = |front: Vec2, rear: Vec2| ((front + rear) * 0.5, (front - rear).normalized());
+        for (c, l) in net.lanes.iter().enumerate().filter(|(_, l)| l.is_connector()) {
+            let (from, to) = (&net.lanes[l.from_lane.unwrap()], &net.lanes[l.to_lane.unwrap()]);
+            let at = |x: f64| match x {
+                x if x < 0.0 => from.geom.point_at(from.length + x),
+                x if x > l.length => to.geom.point_at(x - l.length),
+                x => l.geom.point_at(x),
+            };
+            let turning: Vec<_> =
+                (0..=(4.0 * (l.length + len)) as usize).map(|k| k as f64 / 4.0).map(|x| body(at(x), at(x - len))).collect();
+            let others = net
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.link.is_some_and(|k| Some(net.links[k].to) == l.node) && q.link != from.link);
+            for (q, ql) in others {
+                let zone = l.swept.iter().filter(|z| z.other == q).map(|z| z.other_begin).fold(ql.length, f64::min);
+                let front = zone.min(ql.length - ql.stop_back) - 0.5;
+                let waits = body(ql.geom.point_at(front), ql.geom.point_at(front - len));
+                assert!(!turning.iter().any(|&t| boxes_touch(t, waits)), "{lanes} lane(s): turn {c}, truck at {front:.1} m of lane {q}");
+            }
+        }
+    }
+}
+
+/// Trucks that turn across a cycle lane beside them (at the kerb or on the
+/// far side) keep clear of the riders in it.
+#[test]
+fn a_turning_truck_keeps_clear_of_the_riders_beside_it() {
+    for (lanes, what) in [(vec![LaneSpec::bike(), LaneSpec::motor()], "kerb side"), (vec![LaneSpec::motor(), LaneSpec::bike()], "far side")]
+    {
+        for seed in 1..=4 {
+            let mut g = scenarios::grid(1, 1, 200.0, NodeControl::Signal, lanes.clone(), ControlMode::FixedTime, Params::default(), seed);
+            let (entries, exits) = (g.entries.clone(), g.exits.clone());
+            for (i, &e) in entries.iter().enumerate() {
+                for k in 1..4 {
+                    let to = exits[(i + k) % exits.len()];
+                    g.sim.add_flow(VehicleClass::Truck, e, to, 60.0, 0.0, 1800.0);
+                    g.sim.add_flow(VehicleClass::Bicycle, e, to, 80.0, 0.0, 1800.0);
+                }
+            }
+            scan(&mut g, 1800.0, &format!("cycle lane on the {what}, seed {seed}"));
+        }
+    }
+}

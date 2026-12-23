@@ -52,9 +52,14 @@ impl Window {
 /// may still go on amber (a "sneaker", HCM).
 const SNEAKER_WAIT: f64 = 5.0;
 
+/// Distance (m) to the junction from which a standing vehicle waits for it
+/// (more where the stop line is further back).
+const WAIT_RANGE: f64 = 8.0;
+
 /// Waiting time (s) at a signal after which a driver gets the last free
 /// place in the lane after the junction: about two cycles [D].
 const STARVED_WAIT: f64 = 180.0;
+
 /// Wait at the line (s) after which a vehicle that yields at a merge gets
 /// the next turn from the priority stream (zipper courtesy).
 const MERGE_COURTESY_WAIT: f64 = 12.0;
@@ -161,7 +166,10 @@ impl Simulation {
                 continue;
             }
             let near_line = match v.plan_next {
-                Some(c) if self.net.lanes[c].is_connector() && v.committed.is_none() => self.net.lanes[v.lane].length - v.s < 8.0,
+                Some(c) if self.net.lanes[c].is_connector() && v.committed.is_none() => {
+                    let l = &self.net.lanes[v.lane];
+                    l.length - v.s < WAIT_RANGE.max(l.stop_back + 2.0)
+                }
                 _ => false,
             };
             let stopped = v.v < jp.stop_speed;
@@ -187,9 +195,10 @@ impl Simulation {
                     continue;
                 }
             }
-            // A vehicle that cannot go cannot use the token (it would hold
-            // it while the vehicles that could move wait for it).
-            if best[node].is_none_or(|(w, _)| v.wait_time > w) && !self.cannot_go(id, c) {
+            // A vehicle that cannot go, or that is behind another one, cannot
+            // use the token (it would hold it while the vehicles that could
+            // move wait for it).
+            if best[node].is_none_or(|(w, _)| v.wait_time > w) && !self.behind_uncommitted(id) && !self.cannot_go(id, c) {
                 best[node] = Some((v.wait_time, id));
             }
         }
@@ -256,15 +265,7 @@ impl Simulation {
             // Only the front vehicle of a queue decides: a vehicle behind an
             // uncommitted leader cannot enter first, and a commit with a free
             // arrival estimate would block foes with a false window.
-            let behind_uncommitted = self.occ[v.lane].iter().any(|o| {
-                o.main
-                    && o.veh != id
-                    && o.pos > v.s
-                    && self.vehicles[o.veh].committed.is_none()
-                    && self.lat_overlap(v, v.lat, o)
-                    && !(o.pos - o.len < v.s && self.beside_not_ahead(v, v.lat, o))
-            });
-            if behind_uncommitted {
+            if self.behind_uncommitted(id) {
                 if v.committed.is_some() && d > 0.0 {
                     self.vehicles[id].committed = None;
                     self.release_reservation(id);
@@ -337,6 +338,19 @@ impl Simulation {
         }
     }
 
+    /// Vehicle `id` is behind one in its lane that has not committed.
+    fn behind_uncommitted(&self, id: VehicleId) -> bool {
+        let v = &self.vehicles[id];
+        self.occ[v.lane].iter().any(|o| {
+            o.main
+                && o.veh != id
+                && o.pos > v.s
+                && self.vehicles[o.veh].committed.is_none()
+                && self.lat_overlap(v, v.lat, o)
+                && !(o.pos - o.len < v.s && self.beside_not_ahead(v, v.lat, o))
+        })
+    }
+
     /// The vehicle is at a transit stop or a delivery, or has one ahead on its
     /// link.
     fn stops_before_line(&self, id: VehicleId) -> bool {
@@ -381,16 +395,19 @@ impl Simulation {
             .map(|o| o.len + self.vehicles[o.veh].driver.idm_s0)
             .sum();
         // Reservations of vehicles that are still moving count the same way:
-        // they flow through. Slow or stopped holders keep their full space.
-        let reserved_slow: f64 = self.reserved_by[exit]
+        // they flow through, but not on a lane that ends at a signal, where
+        // they can have to stop (the last of them would then stand in the
+        // junction). Slow or stopped holders keep their full space.
+        let flows = self.net.lanes[exit].next.iter().all(|&n| self.net.lanes[n].signal_group.is_none());
+        let reserved: f64 = self.reserved_by[exit]
             .iter()
             .map(|&u| &self.vehicles[u])
-            .filter(|w| w.id != id && w.v < jp.stop_speed.max(1.0))
+            .filter(|w| w.id != id && (!flows || w.v < jp.stop_speed.max(1.0)))
             .filter_map(|w| w.reservation.map(|r| r.1))
             .sum();
         // Vehicles in the meso model on the exit link use room too.
         let meso = self.net.lanes[exit].link.map_or(0.0, |l| self.meso_used_per_lane(l));
-        let free = exit_len - used - reserved_slow - meso;
+        let free = exit_len - used - reserved - meso;
         if free < need {
             return None;
         }
@@ -401,6 +418,28 @@ impl Simulation {
             }
         }
         Some(free)
+    }
+
+    /// The last free place in lane `n` is for a driver at the junction before
+    /// it that several green lights did not let in (see `STARVED_WAIT`):
+    /// vehicle `id` does not take it with a lane change.
+    pub(crate) fn place_is_kept(&self, id: VehicleId, n: LaneId) -> bool {
+        let need = |v: &crate::vehicle::Vehicle| v.driver.length + v.driver.idm_s0;
+        self.net.lanes[n].prev.iter().any(|&c| {
+            let conn = &self.net.lanes[c];
+            if conn.signal_group.is_none() {
+                return false;
+            }
+            let Some(from) = conn.from_lane else { return false };
+            let Some(first) = self.occ[from].iter().find(|o| o.main) else { return false };
+            let w = &self.vehicles[first.veh];
+            w.id != id
+                && w.plan_next == Some(c)
+                && w.committed.is_none()
+                && w.v < 0.5
+                && w.wait_time > STARVED_WAIT
+                && self.exit_room(w.id, c).is_none_or(|free| free < need(w) + need(&self.vehicles[id]))
+        })
     }
 
     /// Vehicle `id` cannot enter connector `c` now, whatever the vehicles that
@@ -538,7 +577,7 @@ impl Simulation {
     }
 
     /// Full permission test for vehicle `id` to enter connector `c`, `d` m ahead.
-    fn may_commit(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
+    pub(crate) fn may_commit(&mut self, id: VehicleId, c: LaneId, d: f64) -> bool {
         let jp = self.params.junction.clone();
         let conn = self.net.lanes[c].clone();
         let node = conn.node.unwrap();
