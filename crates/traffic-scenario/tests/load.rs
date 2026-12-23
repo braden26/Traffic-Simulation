@@ -759,3 +759,73 @@ fn bridges_and_tunnels_cross_without_a_junction() {
         "{e:?}"
     );
 }
+
+#[test]
+fn turn_bans() {
+    // A crossroads: west, east, north and south roads, all towards "m".
+    let mut s = base();
+    s.nodes[1].id = "m".into();
+    s.roads.clear();
+    for (id, x, y) in [
+        ("w", 0.0, 0.0),
+        ("e", 400.0, 0.0),
+        ("n", 200.0, 200.0),
+        ("s", 200.0, -200.0),
+    ] {
+        let mut n = base().nodes.remove(0);
+        (n.id, n.x, n.y) = (format!("end_{id}"), x, y);
+        s.nodes.push(n);
+        let mut r = base().roads.remove(0);
+        (r.id, r.from, r.to) = (id.into(), format!("end_{id}"), "m".into());
+        s.roads.push(r);
+    }
+    s.nodes.remove(0);
+    let ban = |from: &str, to: &str| TurnBan {
+        node: "m".into(),
+        from: from.into(),
+        to: to.into(),
+    };
+    let back = |road: &str| RoadRef {
+        road: road.into(),
+        dir: Dir::Backward,
+    };
+    let flow = |class| Flow {
+        class,
+        from: fwd("w"),
+        to: back("n"),
+        per_hour: 60.0,
+        start: 0.0,
+        end: None,
+    };
+    s.flows = vec![flow(VehicleClass::Car), flow(VehicleClass::Bicycle)];
+    assert_eq!(errors(&s), vec![]);
+    s.turn_bans = vec![ban("w", "n")];
+    let e = errors(&s);
+    assert!(
+        e.len() == 1 && e[0].0 == "flows[0]",
+        "cars have no route, bicycles have one: {e:?}"
+    );
+    s.flows.clear();
+    assert_eq!(errors(&s), vec![]);
+    // The file keeps them.
+    let text = serde_json::to_string(&s).unwrap();
+    assert_eq!(parse(&text).unwrap().turn_bans, s.turn_bans);
+
+    s.turn_bans = vec![ban("w", "n"), ban("w", "x")];
+    assert_error(&s, "turn_bans[1]", "do not meet");
+    s.turn_bans = vec![ban("w", "n"), ban("w", "e"), ban("w", "s")];
+    assert_error(&s, "turn_bans", "no way on");
+    // No effect: a warning.
+    s.turn_bans = vec![ban("w", "w"), ban("n", "s")];
+    s.roads[3].backward.clear();
+    let p = check(&s, &Params::default());
+    let at: Vec<_> = p.iter().map(|p| (p.severity, p.path.as_str())).collect();
+    assert_eq!(
+        at,
+        [
+            (Severity::Warning, "turn_bans[0]"),
+            (Severity::Warning, "turn_bans[1]")
+        ],
+        "{p:?}"
+    );
+}

@@ -31,36 +31,39 @@
     });
   }
   function readXml(text) {
-    const nodes = new Map(), ways = [];
+    const nodes = new Map(), ways = [], relations = [];
     let bounds = null, on = null;
     // The files are made by programs: one tag after the other, no CDATA.
     const tag = /<(\/?)(\w+)((?:\s+[\w:]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/g;
     for (let m; (m = tag.exec(text)); ) {
       const [, end, name, list, closed] = m;
       if (end) { if (name === "node" || name === "way" || name === "relation") on = null; continue; }
-      if (!["node", "way", "nd", "tag", "bounds", "relation"].includes(name)) continue;
+      if (!["node", "way", "nd", "tag", "bounds", "relation", "member"].includes(name)) continue;
       const a = {};
       for (const q of list.matchAll(/([\w:]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) a[q[1]] = q[2] === undefined ? q[3] : q[2];
       if (name === "bounds") bounds = { s: +a.minlat, w: +a.minlon, n: +a.maxlat, e: +a.maxlon };
       else if (name === "node") { const o = { lat: +a.lat, lon: +a.lon, tags: {} }; nodes.set(a.id, o); on = closed ? null : o; }
-      else if (name === "way") { const o = { nodes: [], tags: {} }; ways.push(o); on = closed ? null : o; }
-      else if (name === "relation") on = null;
+      else if (name === "way") { const o = { id: a.id, nodes: [], tags: {} }; ways.push(o); on = closed ? null : o; }
+      else if (name === "relation") { const o = { members: [], tags: {} }; relations.push(o); on = closed ? null : o; }
+      else if (name === "member" && on && on.members) on.members.push({ type: a.type, ref: a.ref, role: a.role });
       else if (name === "nd" && on && on.nodes) on.nodes.push(a.ref);
       else if (name === "tag" && on) on.tags[unescape(a.k)] = unescape(a.v);
     }
-    return { nodes, ways, bounds };
+    return { nodes, ways, relations, bounds };
   }
   function readJson(data) {
     const nodes = new Map(), ways = [];
     for (const e of data.elements) {
       if (e.type === "node") nodes.set(String(e.id), { lat: e.lat, lon: e.lon, tags: e.tags || {} });
       else if (e.type === "way" && e.nodes) {
-        ways.push({ nodes: e.nodes.map(String), tags: e.tags || {} });
+        ways.push({ id: String(e.id), nodes: e.nodes.map(String), tags: e.tags || {} });
         // "out geom" gives the points with the way.
         (e.geometry || []).forEach((g, k) => { const id = String(e.nodes[k]); if (g && !nodes.has(id)) nodes.set(id, { lat: g.lat, lon: g.lon, tags: {} }); });
       }
     }
-    return { nodes, ways, bounds: null };
+    const relations = data.elements.filter((e) => e.type === "relation" && e.members)
+      .map((e) => ({ members: e.members.map((m) => ({ type: m.type, ref: String(m.ref), role: m.role })), tags: e.tags || {} }));
+    return { nodes, ways, relations, bounds: null };
   }
   function isOsm(text) {
     const s = text.slice(0, 2000);
@@ -215,12 +218,14 @@
       e.signs = e.signs.map((q) => ({ ...q, s: q.s * k }));
     }
   }
-  function shorten(g, spare) {
+  function shorten(g, opt) {
     let work = false;
+    // Where the core found a road too short: join its two junctions.
+    const tight = (e, L) => L < 150 && (opt.tight || []).some((q) => dist(q, pointAt(e.pts, L / 2)) < 12);
     for (;;) {
       let best = null, short = 0;
       for (const e of g.edges) {
-        const L = length(e.pts), need = reach(e.a) + reach(e.b) + spare;
+        const L = length(e.pts), need = reach(e.a) + reach(e.b) + 8 + (tight(e, L) ? 1000 : 0);
         if (e.a === e.b) { if (L < 90) { g.remove(e); work = true; } continue; }
         if (L < need && need - L > short) { short = need - L; best = e; }
       }
@@ -269,9 +274,143 @@
     return work;
   }
 
+  // Point at distance s along a line.
+  function pointAt(pts, s) {
+    for (let i = 1; i < pts.length; i++) {
+      const d = dist(pts[i - 1], pts[i]);
+      if (s <= d && d > 0) return V(pts[i - 1].x + ((pts[i].x - pts[i - 1].x) * s) / d, pts[i - 1].y + ((pts[i].y - pts[i - 1].y) * s) / d);
+      s -= d;
+    }
+    return pts[pts.length - 1];
+  }
+  // Nearest place on a line: distance to the left of it (lat), the direction
+  // there, and `past`: beyond the last point.
+  function beside(pts, p) {
+    let best = null;
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i], l = dist(a, b);
+      if (!l) continue;
+      const u = V((b.x - a.x) / l, (b.y - a.y) / l), k = (p.x - a.x) * u.x + (p.y - a.y) * u.y, t = Math.min(l, Math.max(0, k));
+      const q = V(a.x + u.x * t, a.y + u.y * t), d = dist(p, q);
+      if (!best || d < best.d) best = { d, q, u, lat: u.x * (p.y - a.y) - u.y * (p.x - a.x), past: i === pts.length - 1 && k > l };
+    }
+    return best;
+  }
+  // A map draws a ramp from the middle line of the motorway, so for a long way
+  // the two roads lie on each other. Where two roads leave a junction at less
+  // than SPREAD, the smaller one goes to the side of the larger one.
+  function moveNode(n, p) {
+    n.x = p.x; n.y = p.y;
+    for (const e of n.edges) {
+      e.pts = [...e.pts];
+      if (e.a === n) e.pts[0] = V(p.x, p.y);
+      if (e.b === n) e.pts[e.pts.length - 1] = V(p.x, p.y);
+    }
+  }
+  const SPREAD = (25 * Math.PI) / 180;
+  function spreadRoads(g) {
+    for (const n of g.nodes) {
+      if (degree(n) < 3) continue;
+      const from = (e) => (e.a === n ? e.pts : [...e.pts].reverse());
+      const size = (e) => e.priority * 100 + widthOf(e);
+      const arms = [...n.edges].filter((e) => e.a !== e.b).sort((p, q) => size(q) - size(p));
+      for (let i = 1; i < arms.length; i++) for (let j = 0; j < i; j++) {
+        const e = arms[i], main = from(arms[j]), pts = from(e), L = length(pts);
+        const way = (l) => { const q = pointAt(l, Math.min(25, length(l))); return Math.atan2(q.y - n.y, q.x - n.x); };
+        const turn = Math.abs(Math.atan2(Math.sin(way(pts) - way(main)), Math.cos(way(pts) - way(main))));
+        if (turn > SPREAD) continue;
+        // Two-way roads have their line between the directions.
+        const half = (r) => (r.backward.length ? Math.max(widthOf({ ...r, backward: [] }), widthOf({ ...r, forward: [] })) : widthOf(r) / 2) + r.sidewalk;
+        const need = half(arms[j]) + half(e) + 1, start = need * 2.2;
+        let side = 0;
+        for (let s = 5; s < Math.min(L, 150) && !side; s += 5) { const q = beside(main, pointAt(pts, s)); if (Math.abs(q.lat) > 0.5) side = Math.sign(q.lat); }
+        if (!side) continue;
+        const moved = [];
+        let end = -1;
+        for (let s = start; s < L - start; s += 8) {
+          const p = pointAt(pts, s), q = beside(main, p);
+          if (q.past || q.lat * side >= need) { end = s; break; }
+          moved.push(V(q.q.x - q.u.y * side * need, q.q.y + q.u.x * side * need));
+        }
+        const far = e.a === n ? e.b : e.a;
+        if (end < 0 && L > start && degree(far) < 3) {
+          // Not apart at the far end: that end goes to the side also.
+          const q = beside(main, far);
+          if (q.past || q.lat * side >= need) continue;
+          moveNode(far, V(q.q.x - q.u.y * side * need, q.q.y + q.u.x * side * need));
+          const line = [pts[0], ...moved, V(far.x, far.y)];
+          e.pts = e.a === n ? line : line.reverse();
+          continue;
+        }
+        if (end < 0) continue; // no place where they are apart
+        let s = 0;
+        const rest = pts.filter((p, k) => { if (k) s += dist(pts[k - 1], p); return s > end + 1; });
+        const line = [pts[0], ...moved, pointAt(pts, end), ...rest];
+        if (dist(line[line.length - 1], pts[pts.length - 1]) > 0.01) line.push(pts[pts.length - 1]);
+        e.pts = e.a === n ? line : line.reverse();
+      }
+    }
+  }
+  // Round the sharp bends: at a corner the inner lane has no room to turn.
+  const BEND_RADIUS = 12;
+  function roundBends(pts) {
+    // A bend very near to an end is a part of the junction.
+    let line = pts.filter((p, k) => !k || k === pts.length - 1 || (dist(p, pts[0]) > 12 && dist(p, pts[pts.length - 1]) > 12));
+    const out = [line[0]];
+    for (let k = 1; k < line.length - 1; k++) {
+      const a = line[k - 1], p = line[k], b = line[k + 1], la = dist(a, p), lb = dist(p, b);
+      const u = V((p.x - a.x) / la, (p.y - a.y) / la), w = V((b.x - p.x) / lb, (b.y - p.y) / lb);
+      const turn = Math.abs(Math.atan2(u.x * w.y - u.y * w.x, u.x * w.x + u.y * w.y));
+      if (turn < 0.35) { out.push(p); continue; }
+      const t = Math.min(BEND_RADIUS * Math.tan(Math.min(turn, 2.6) / 2), 0.45 * la, 0.45 * lb);
+      const n = Math.max(2, Math.ceil(turn / 0.25));
+      for (let i = 0; i <= n; i++) {
+        const x = i / n, c0 = (1 - x) * (1 - x), c1 = 2 * x * (1 - x), c2 = x * x; // a parabola in the corner
+        out.push(V(c0 * (p.x - u.x * t) + c1 * p.x + c2 * (p.x + w.x * t), c0 * (p.y - u.y * t) + c1 * p.y + c2 * (p.y + w.y * t)));
+      }
+    }
+    out.push(line[line.length - 1]);
+    return out;
+  }
+
+  // The turn bans of a map: { x, y, from, to } with the place and the two
+  // directions (angles), because the import joins ways and junctions.
+  function readBans(map, place) {
+    const bans = [], wayOf = new Map(map.ways.filter((w) => w.tags.highway).map((w) => [w.id, w])), at = new Map();
+    // Where a way goes from a node: the angles of its one or two sides.
+    const sides = (w, id, into) => {
+      const pts = w.nodes.filter((n) => map.nodes.has(n)), k = pts.indexOf(id), out = [];
+      const road = wayRoad(w.tags, { service: true });
+      if (k < 0 || !road) return out;
+      for (const step of [-1, 1]) {
+        // A one-way road goes one way only.
+        if (!road.backward.length && (step === 1) !== (into === road.reversed)) continue;
+        const o = place(map.nodes.get(id));
+        let p = null;
+        for (let i = k + step; i >= 0 && i < pts.length && !(p && dist(p, o) > 20); i += step) p = place(map.nodes.get(pts[i]));
+        if (p) out.push(Math.atan2(p.y - o.y, p.x - o.x));
+      }
+      return out;
+    };
+    for (const r of map.relations) {
+      const rule = /^(no|only)_(left_turn|right_turn|straight_on)$/.exec(r.tags.restriction || "");
+      if (r.tags.type !== "restriction" || !rule) continue;
+      const [from, via, to] = ["from", "via", "to"].map((role) => r.members.find((m) => m.role === role));
+      if (!from || !via || !to || via.type !== "node" || !map.nodes.has(via.ref) || !wayOf.has(from.ref) || !wayOf.has(to.ref)) continue;
+      const a = sides(wayOf.get(from.ref), via.ref, true), c = sides(wayOf.get(to.ref), via.ref, false);
+      if (a.length !== 1 || c.length !== 1) continue; // the way goes on after the junction: not clear
+      let gone = c;
+      if (rule[1] === "only") {
+        if (!at.size) for (const w of wayOf.values()) for (const id of new Set(w.nodes)) { if (!at.has(id)) at.set(id, []); at.get(id).push(w); }
+        gone = at.get(via.ref).filter((w) => w.id !== from.ref && w.id !== to.ref).flatMap((w) => sides(w, via.ref, false));
+      }
+      for (const q of gone) bans.push({ ...place(map.nodes.get(via.ref)), from: a[0], to: q });
+    }
+    return bans;
+  }
+
   // Convert. `opt`: service (also service roads), size (largest width and
-  // height, m), spare (m that a road needs between its junctions).
-  // Returns { nodes, roads, crossings, info } or throws an Error.
+  // height, m), tight and drop (places, see `shorten`). Returns { nodes, roads, crossings, info } or throws an Error.
   function convert(text, opt = {}) {
     let map;
     if (/^\s*\{/.test(text)) map = readJson(JSON.parse(text)); else map = readXml(text);
@@ -333,8 +472,9 @@
     }
     for (let k = 0; k < 20; k++) {
       joinLines(g);
-      if (!(shorten(g, opt.spare || 8) | joinSides(g))) break;
+      if (!(shorten(g, opt) | joinSides(g))) break;
     }
+    spreadRoads(g);
     // A road that comes back to its junction: a node in its middle, because a
     // road of a scenario must join two nodes.
     for (const e of [...g.edges]) {
@@ -343,6 +483,12 @@
       g.remove(e);
       g.add({ ...e, b: m, pts: e.pts.slice(0, k + 1), signs: [] });
       g.add({ ...e, a: m, pts: e.pts.slice(k), layers: e.layers.map(([p, q, l]) => [p - s, q - s, l]), signs: [] });
+    }
+    // Roads that the core refuses also after that go away.
+    for (const q of opt.drop || []) {
+      let best = null, d = 12;
+      for (const e of g.edges) { const k = dist(q, pointAt(e.pts, length(e.pts) / 2)); if (k < d) { d = k; best = e; } }
+      if (best) g.remove(best);
     }
     // Signs and signals on a road count for the junction near them.
     const NEAR = 40;
@@ -375,15 +521,38 @@
       nodes.push({ id, x: n.x, y: n.y, control, crossings });
     }
     for (const e of g.edges) {
-      const shape = simplify(e.pts, 0.5).slice(1, -1).map((p) => [p.x, p.y]);
+      const shape = roundBends(simplify(e.pts, 0.5)).slice(1, -1).map((p) => [p.x, p.y]);
       const r = { id: "w" + (roads.length + 1), from: ids.get(e.a), to: ids.get(e.b), forward: e.forward, backward: e.backward, priority: e.priority, sidewalk: e.sidewalk };
       if (shape.length) r.shape = shape;
       if (e.stop.b && e.b.control === "priority") r.sign_forward = "stop";
       if (e.stop.a && e.a.control === "priority" && e.backward.length) r.sign_backward = "stop";
       r.layers = e.layers.filter((l) => l[2]);
+      e.id = r.id;
       roads.push(r);
     }
-    return { nodes, roads, info: { width: box.x1 - box.x0, height: box.y1 - box.y0, cut: wide > size + 1 || high > size + 1, lat: lat0, lon: lon0 } };
+    // Turn bans: to the nearest junction, and there to the two roads that go
+    // in these directions.
+    const bans = [], ALIKE = 0.7, turned = (a, c) => Math.abs(Math.atan2(Math.sin(a - c), Math.cos(a - c)));
+    for (const q of readBans(map, (n) => V((n.lon - lon0) * kx, (n.lat - lat0) * ky))) {
+      let n = null;
+      for (const m of g.nodes) if (degree(m) > 2 && dist(m, q) < (n ? dist(n, q) : 35)) n = m;
+      if (!n) continue;
+      const arm = (angle, into, not) => {
+        let best = null;
+        for (const e of n.edges) {
+          if (e === not || !((e.b === n) === into ? e.forward : e.backward).length) continue;
+          const p = pointAt(e.a === n ? e.pts : [...e.pts].reverse(), 25), d = turned(Math.atan2(p.y - n.y, p.x - n.x), angle);
+          if (d < (best ? best.d : ALIKE)) best = { e, d };
+        }
+        return best && best.e;
+      };
+      const from = arm(q.from, true), to = from && arm(q.to, false, from);
+      if (!to || bans.some((t) => t.node === ids.get(n) && t.from === from.id && t.to === to.id)) continue;
+      // Never the last way on.
+      const on = [...n.edges].filter((e) => e !== from && e !== to && (e.a === n ? e.forward : e.backward).length && !bans.some((t) => t.node === ids.get(n) && t.from === from.id && t.to === e.id));
+      if (on.length) bans.push({ node: ids.get(n), from: from.id, to: to.id });
+    }
+    return { nodes, roads, bans, info: { width: box.x1 - box.x0, height: box.y1 - box.y0, cut: wide > size + 1 || high > size + 1, lat: lat0, lon: lon0 } };
   }
   root.osmImport = { convert, isOsm, readXml, readJson, wayRoad };
 })(typeof window !== "undefined" ? window : globalThis);
