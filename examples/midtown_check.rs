@@ -2,7 +2,11 @@
 //! (`data/midtown_targets.json`): vehicles per hour at 44 count places and
 //! speeds on the avenues, and prints the density and the speed spread.
 //!
-//! cargo run --release --example midtown_check -- [demand_scale] [warm_up_s] [seconds] [seed]
+//! cargo run --release --example midtown_check -- [demand_scale] [warm_up_s] [seconds] [seed] [passenger_stop_share] [meso]
+//! CHARGE=15 sets the congestion charge ($; 9 = as today).
+//!
+//! With `meso`, all but one block runs in the fast model. The volumes and
+//! speeds are then those of that block only; compare the trips.
 
 use std::collections::HashMap;
 use traffic_sim::geom::Vec2;
@@ -17,6 +21,18 @@ fn main() {
     let arg = |i: usize, d: f64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let (scale, warm, seconds, seed) = (arg(1, 1.0), arg(2, 1800.0), arg(3, 1800.0), arg(4, 1.0) as u64);
     let mut city = midtown_scaled(Params::default(), seed, warm + seconds, scale);
+    if let Some(share) = args.get(5).and_then(|s| s.parse().ok()) {
+        city.sim.set_passenger_stops(share);
+    }
+    if let Some(c) = std::env::var("CHARGE").ok().and_then(|s| s.parse().ok()) {
+        city.sim.set_charge_amount(c);
+    }
+    if args.get(6).is_some_and(|a| a == "meso") {
+        // As the page: the fast model off the screen (one block on it).
+        city.sim.set_meso_view(Some((Vec2::new(200.0, -300.0), Vec2::new(350.0, -200.0))), 60.0);
+        city.sim.set_ped_detail(Some((Vec2::new(200.0, -300.0), Vec2::new(350.0, -200.0))));
+        city.sim.set_walks(false);
+    }
     while city.sim.time < warm {
         city.step();
     }
@@ -24,10 +40,15 @@ fn main() {
     let (mut dist, mut time, mut cars_on, mut entered) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0u32; n]);
     let mut last: HashMap<u64, usize> = HashMap::new();
     let (mut free, mut steps, mut stopped, mut all) = (Vec::new(), 0u64, 0.0, 0.0);
+    let mut trip = (0.0, 0.0);
     while city.sim.time < warm + seconds {
         city.step();
         steps += 1;
         for v in city.sim.vehicles.iter().filter(|v| v.alive && v.class != VehicleClass::Bicycle && v.class != VehicleClass::EScooter) {
+            if v.class == VehicleClass::Car {
+                trip.0 += v.v;
+                trip.1 += 1.0;
+            }
             let Some(l) = city.sim.net.lanes[v.lane].link else { continue };
             if last.insert(v.agent_key, l) != Some(l) {
                 entered[l] += 1;
@@ -123,6 +144,18 @@ fn main() {
         v[v.len() / 2]
     };
     println!("  median: model {:.1} / {:.1}", med(&mut ms), med(&mut cs));
+    let mut by_kind = [(0.0, 0.0); 2];
+    for l in 0..n {
+        let k = (net.links[l].reference.end_dir().x.abs() > 0.7) as usize;
+        by_kind[k].0 += dist[l];
+        by_kind[k].1 += time[l];
+    }
+    println!(
+        "mean car speed, junctions included: {:.1} mph (taxi trips 5.7 between stops); avenue links {:.1}, street links {:.1} mph",
+        trip.0 / trip.1 / MPH,
+        by_kind[0].0 / by_kind[0].1 / MPH,
+        by_kind[1].0 / by_kind[1].1 / MPH
+    );
     let lane_km: f64 =
         net.lanes.iter().filter(|l| l.link.is_some() && l.allows(traffic_sim::network::modes::CAR)).map(|l| l.length).sum::<f64>() / 1000.0;
     let mean = free.iter().sum::<f64>() / free.len() as f64;

@@ -135,7 +135,9 @@ token). Into a micro link it comes back 40 m before the stop line
 A link that leaves the meso model puts its vehicles back where they have
 got to, where there is room. Signal detection counts due meso vehicles.
 Transit vehicles stay micro; links with stops or incidents stay micro.
-Meso vehicles do not meet pedestrians and do not take the random en-route
+A turn in the meso model loses capacity to the people per hour on its
+crosswalk (HCM pedestrian adjustment), and a planned stop in the lane takes its
+time and blocks one lane. Meso vehicles do not take the random en-route
 re-route. Checks: `tests/meso.rs` (all-micro vs. meso on a 4x4 grid:
 trips +3 %, mean trip time -12 %; no footprint overlap while the view
 moves; determinism) and `live_check` (view moves every minute). Midtown
@@ -306,7 +308,54 @@ vehicle has not passed.
 Gaps (pass 7): HCM two-way stop values; roundabout single-lane t_c 4.98 s,
 t_f 2.61 s; multilane 4.55 s / 2.54 s.
 
+Green times by the player (`src/sim/signal_plan.rs`): `signal_plan(node)` gives
+the green time of the vehicles in each phase, its limits and the vehicles that
+stand there; `set_signal_greens` sets fixed times (4 s of WALK plus the
+pedestrian clearance to 90 s), `reset_signal` puts back the signal as built.
+Yellow, all-red and clearance do not change. Checks: `tests/signal_plan.rs`.
+
+Congestion charge (`demand::RoadCharge`, `src/sim/road_charge.rs`):
+`set_road_charge` marks the flows that pay, `set_charge_amount` changes the
+amount. Private cars and trucks make fewer trips when the charge is higher;
+taxis and for-hire cars do not. Values and results: `docs/research/12`
+Section 5. Checks: `tests/road_charge.rs`.
+
+Junction type by the player (`src/sim/junction_type.rs`):
+`set_junction_control` gives a junction stop signs for everyone or traffic
+lights in moving traffic (signs, who yields, gaps, crossings, controller), and
+`reset_junction` its control as built. The lanes stay. A roundabout has other
+roads, so `scenarios::demo_city_with` builds the city again with roundabouts at
+the junctions that have room (`DEMO_ROUNDABOUTS`); Midtown has no room for one.
+Checks: `tests/junction_type.rs`.
+
+Destination of a road user in the hand (`src/sim/pickup.rs`,
+`set_destination`): a vehicle goes to the end of the street near the tap, a
+pedestrian to the nearer end of the sidewalk. Refused when there is no route
+from the place where it was picked up, so that it can always go back.
+
+Near misses (`src/sim/near_miss.rs`, `watch_near_misses`): counts, per cell of
+4 m, where road users come close to a crash (limits: `docs/research/15`). It
+costs 8 to 9 % of the time of a step and is off by default. Checks:
+`tests/near_miss.rs`, `examples/near_misses.rs`.
+
+Emergency vehicles (`src/sim/emergency.rs`, `add_ambulance`): the ambulance
+drives between two lanes or on the centre line where the traffic is slow, goes
+past red lights slowly, and calls its green light
+(`SignalParams::emergency_preemption`). Drivers near it move aside
+(`Vehicle::aside`) and wait before junctions. Nothing of this runs when no
+emergency vehicle is there. Values and results: `docs/research/14`. Checks:
+`tests/emergency.rs`, `examples/emergency_check.rs`.
+
 ## 6. Pedestrians
+
+Large crowds: `set_walks(false)` stops the pedestrian flows, and
+`set_walks(true)` starts them with the full crowd on its way at once (a short
+warm-up). `set_ped_detail(area)` limits the crowd forces to one area; people
+outside it walk at their own speed and still obey the signals. The live page
+sends only the people in the view, at most 5,000. Passenger stops:
+`set_passenger_stops(share)` and `set_addresses` (cars drive by way of an
+address and 60 % of them stop there in the kerb lane). Checks:
+`tests/crowds.rs`.
 
 Walk graph: sidewalks along roads, corner walkways that follow the kerb, and
 crossings. Sidewalk ends and crossing ends keep clear of every connector lane
@@ -485,13 +534,11 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   gateways at their portal roads); no car parking or bus lanes; four
   subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
-  Demand 1.0 is a weekday midday of today (research doc 12): the measured
-  volumes of the avenues, the tunnels and the cross streets x 0.77. At 1.0
-  the network holds about 3,900 vehicles after 30 minutes (15 motor
-  vehicles per lane-km, mean speed 8 mph) and grows to about 5,000 after 90 minutes; at 0.9 it is
-  steady for 2 hours; from 1.2 the queues grow from the start. Cross
-  streets carry only half of their counts: trips start and end at the edges
-  of the area, there are no taxi stops and no parking.
+  Demand 1.0 is 0.6 of the volume of a weekday midday of today
+  (`VOLUME_CARRIED`, research doc 12), with the measured number of people on
+  foot. The network then holds about 4,700 vehicles after one hour and 5,800
+  after two hours (mean car speed 5 mph); at the full volume the queues grow
+  from the start.
   `examples/midtown_check.rs` compares a run with
   `data/midtown_targets.json`. Turn signs (`NetworkBuilder::ban_turn`): the
   THRU Streets of NYC DOT, and no left turn across oncoming traffic except

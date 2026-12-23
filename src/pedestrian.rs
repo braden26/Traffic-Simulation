@@ -53,6 +53,9 @@ pub struct Ped {
     pub dest_stop: Option<usize>,
     /// On a crossing, and a vehicle on the next lane stops them now.
     pub held: bool,
+    /// Time (s) that this pedestrian makes almost no way in a crowd.
+    #[serde(default)]
+    pub slow_time: f64,
 }
 
 /// Speed factor from the Kladek form of the Weidmann fundamental diagram:
@@ -124,7 +127,7 @@ pub fn ttc_force(xi: Vec2, vi: Vec2, ri: f64, xj: Vec2, vj: Vec2, rj: f64, p: &P
         return if (0.0..=1e-3).contains(&tau) { x.normalized() * 10.0 } else { Vec2::ZERO };
     }
     let m = p.ttc_power;
-    let coef = -p.ttc_k * (-tau / p.ttc_tau0).exp() / (a * tau.powf(m)) * (m / tau + 1.0 / p.ttc_tau0);
+    let coef = -p.ttc_k * (-tau / p.ttc_tau0).exp() / (a * if m == 2.0 { tau * tau } else { tau.powf(m) }) * (m / tau + 1.0 / p.ttc_tau0);
     (v - (x * a - v * b) * (1.0 / sd)) * coef
 }
 

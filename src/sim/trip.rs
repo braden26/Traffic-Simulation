@@ -9,7 +9,7 @@ use serde::Serialize;
 /// See `Simulation::trip`.
 #[derive(Clone, Debug, Serialize)]
 pub struct TripInfo {
-    /// "car", "truck", "bus", "tram", "bicycle", "e_scooter", "pedestrian".
+    /// "car", "ambulance", "truck", "bus", "tram", "bicycle", "e_scooter", "pedestrian".
     pub kind: &'static str,
     /// Bus or tram line name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ impl Simulation {
     fn vehicle_trip(&self, v: &Vehicle, pts: Vec<Vec2>, fast_model: bool, doing: &'static str, limit: f64) -> TripInfo {
         let t = v.transit.as_ref();
         TripInfo {
-            kind: kind(v.class),
+            kind: if v.emergency { "ambulance" } else { kind(v.class) },
             line: t.map(|t| self.lines[t.line].name.clone()),
             load: t.map(|t| t.load),
             speed: v.v,

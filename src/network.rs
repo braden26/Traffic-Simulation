@@ -1137,7 +1137,7 @@ impl Network {
                     pa.distance(pc)
                 )));
             }
-            net.add_connector(a, c, m, &b.links, params);
+            net.add_connector(a, c, m, params);
         }
 
         // 5. Walk graph: user nodes/edges, sidewalks, crossings.
@@ -1402,7 +1402,7 @@ impl Network {
         pairs.extend(local);
     }
 
-    fn add_connector(&mut self, a: LaneId, c: LaneId, m: ModeMask, specs: &[LinkSpec], params: &Params) {
+    fn add_connector(&mut self, a: LaneId, c: LaneId, m: ModeMask, params: &Params) {
         let la = &self.lanes[a];
         let lc = &self.lanes[c];
         let node = self.links[la.link.unwrap()].to;
@@ -1420,18 +1420,7 @@ impl Network {
         let v_turn = (params.junction.turn_lateral_accel * r).sqrt();
         let speed = la.speed_limit.min(lc.speed_limit).min(v_turn).max(2.0);
         let in_link = la.link.unwrap();
-        let sign = match self.nodes[node].control {
-            NodeControl::AllWayStop => Sign::Stop,
-            NodeControl::Priority | NodeControl::Roundabout => {
-                let max_p = self.nodes[node].in_links.iter().map(|&l| self.links[l].priority).max().unwrap_or(0);
-                if self.links[in_link].priority < max_p {
-                    specs[in_link].sign
-                } else {
-                    Sign::None
-                }
-            }
-            _ => Sign::None,
-        };
+        let sign = self.approach_sign(in_link);
         let id = self.lanes.len();
         let width = la.width;
         // Level junction area: from the end of one lane to the start of the
@@ -1749,6 +1738,63 @@ impl Network {
         need
     }
 
+    /// Sign at the end of link `in_link`.
+    fn approach_sign(&self, in_link: LinkId) -> Sign {
+        let node = &self.nodes[self.links[in_link].to];
+        match node.control {
+            NodeControl::AllWayStop => Sign::Stop,
+            NodeControl::Priority | NodeControl::Roundabout => {
+                let max_p = node.in_links.iter().map(|&l| self.links[l].priority).max().unwrap_or(0);
+                if self.links[in_link].priority < max_p {
+                    self.links[in_link].sign
+                } else {
+                    Sign::None
+                }
+            }
+            _ => Sign::None,
+        }
+    }
+
+    /// Change the control of a built junction: signs, who yields to whom, and
+    /// gaps. Its connectors and crossings leave their signal groups (see
+    /// `join_signal_groups`); the control of the crossings is for the caller.
+    pub(crate) fn set_node_control(&mut self, node: NodeId, control: NodeControl, params: &Params) {
+        self.nodes[node].control = control;
+        for x in self.nodes[node].crossings.clone() {
+            self.crossings[x].signal_group = None;
+        }
+        let conns = self.nodes[node].connectors.clone();
+        let place = |c: LaneId| conns.iter().position(|&q| q == c);
+        for (i, &c) in conns.iter().enumerate() {
+            let in_link = self.lanes[self.lanes[c].from_lane.unwrap()].link.unwrap();
+            self.lanes[c].sign = self.approach_sign(in_link);
+            self.lanes[c].signal_group = None;
+            for k in 0..self.lanes[c].conflicts.len() {
+                if let PathRef::Lane(o) = self.lanes[c].conflicts[k].other {
+                    // (As in the build: the first of the two decides.)
+                    let first = place(o).is_none_or(|j| i < j);
+                    self.lanes[c].conflicts[k].i_yield = if first { self.connector_yields(c, o) } else { !self.connector_yields(o, c) };
+                }
+            }
+        }
+        for c in conns {
+            (self.lanes[c].gap, self.lanes[c].major_lanes) = (None, 0);
+            self.assign_gap(c, params);
+        }
+    }
+
+    /// Put the connectors and crossings of `node` back into its signal groups.
+    pub(crate) fn join_signal_groups(&mut self, node: NodeId) {
+        for g in self.signal_groups.iter().filter(|g| g.node == node) {
+            for &c in &g.connectors {
+                self.lanes[c].signal_group = Some(g.id);
+            }
+            for &x in &g.crossings {
+                self.crossings[x].signal_group = Some(g.id);
+            }
+        }
+    }
+
     /// Precedence between two connectors at a node: true if `c1` yields to `c2`.
     fn connector_yields(&self, c1: LaneId, c2: LaneId) -> bool {
         let l1 = &self.lanes[c1];
@@ -1979,7 +2025,21 @@ impl Network {
             let cr = &self.crossings[cid];
             for &c in &conns {
                 let l = &self.lanes[c];
-                if let Some((zl, mut zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
+                if let Some((mut zl, mut zc)) = crossing_zone(&l.geom, l.width, &cr.geom, cr.width) {
+                    // In a turn, a front corner comes onto the crossing before
+                    // the zone of the two straight strips begins.
+                    let steps = (zl.0 / 0.25).ceil() as usize;
+                    let corner_on = |s: f64| {
+                        let side = l.geom.tangent_at(s).perp_left() * (l.width / 2.0);
+                        let on = |p: Vec2| {
+                            let (t, d) = cr.geom.project(p);
+                            t > 0.0 && t < cr.length && d.abs() < cr.width / 2.0
+                        };
+                        on(l.geom.point_at(s) + side) || on(l.geom.point_at(s) - side)
+                    };
+                    if let Some(s) = (0..steps).map(|k| k as f64 * 0.25).find(|&s| corner_on(s)) {
+                        zl.0 = s;
+                    }
                     // A long heavy vehicle swings out beyond its lane on a
                     // turn: the zone on the crossing covers its swept body.
                     if l.allows(modes::TRUCK | modes::BUS) && design.len > 0.0 {
@@ -2034,50 +2094,53 @@ impl Network {
 
     /// Gap-acceptance parameters per connector (HCM movement types).
     fn assign_gaps(&mut self, params: &Params) {
-        let jp = &params.junction;
         for c in 0..self.lanes.len() {
-            if !self.lanes[c].is_connector() {
-                continue;
+            if self.lanes[c].is_connector() {
+                self.assign_gap(c, params);
             }
-            let yields_to_vehicle = self.lanes[c].conflicts.iter().any(|k| k.i_yield && matches!(k.other, PathRef::Lane(_)));
-            if !yields_to_vehicle {
-                continue;
-            }
-            let node = self.lanes[c].node.unwrap();
-            let in_link = self.lanes[self.lanes[c].from_lane.unwrap()].link.unwrap();
-            let max_p = self.nodes[node].in_links.iter().map(|&l| self.links[l].priority).max().unwrap_or(0);
-            let major = self.links[in_link].priority >= max_p;
-            // Lanes per direction on the widest conflicting priority link.
-            let mut major_lanes = 1;
-            for k in &self.lanes[c].conflicts {
-                if let PathRef::Lane(o) = k.other {
-                    if k.i_yield {
-                        let ol = self.lanes[self.lanes[o].from_lane.unwrap()].link.unwrap();
-                        major_lanes =
-                            major_lanes.max(self.links[ol].lanes.iter().filter(|&&l| self.lanes[l].modes & modes::MOTOR != 0).count());
-                    }
-                }
-            }
-            let gap = match (self.nodes[node].control, major, self.lanes[c].turn) {
-                (NodeControl::Roundabout, false, _) if major_lanes >= 2 => jp.roundabout_entry_multi,
-                (NodeControl::Roundabout, false, _) => jp.roundabout_entry,
-                (NodeControl::Signal, _, _) => jp.major_far_turn,
-                (_, true, _) => jp.major_far_turn,
-                (_, false, Turn::Near) if major_lanes >= 2 => jp.minor_near_turn_multi,
-                (_, false, Turn::Near) => jp.minor_near_turn,
-                (_, false, Turn::Straight) => jp.minor_through,
-                (_, false, _) => {
-                    let mut g = if major_lanes >= 2 { jp.minor_far_turn_multi } else { jp.minor_far_turn };
-                    // Three-leg junction (a T): no opposing minor approach.
-                    if self.node_legs(node) == 3 {
-                        g.t_c += jp.three_leg_far_tc_add;
-                    }
-                    g
-                }
-            };
-            self.lanes[c].gap = Some(gap);
-            self.lanes[c].major_lanes = major_lanes;
         }
+    }
+
+    fn assign_gap(&mut self, c: LaneId, params: &Params) {
+        let jp = &params.junction;
+        let yields_to_vehicle = self.lanes[c].conflicts.iter().any(|k| k.i_yield && matches!(k.other, PathRef::Lane(_)));
+        if !yields_to_vehicle {
+            return;
+        }
+        let node = self.lanes[c].node.unwrap();
+        let in_link = self.lanes[self.lanes[c].from_lane.unwrap()].link.unwrap();
+        let max_p = self.nodes[node].in_links.iter().map(|&l| self.links[l].priority).max().unwrap_or(0);
+        let major = self.links[in_link].priority >= max_p;
+        // Lanes per direction on the widest conflicting priority link.
+        let mut major_lanes = 1;
+        for k in &self.lanes[c].conflicts {
+            if let PathRef::Lane(o) = k.other {
+                if k.i_yield {
+                    let ol = self.lanes[self.lanes[o].from_lane.unwrap()].link.unwrap();
+                    major_lanes =
+                        major_lanes.max(self.links[ol].lanes.iter().filter(|&&l| self.lanes[l].modes & modes::MOTOR != 0).count());
+                }
+            }
+        }
+        let gap = match (self.nodes[node].control, major, self.lanes[c].turn) {
+            (NodeControl::Roundabout, false, _) if major_lanes >= 2 => jp.roundabout_entry_multi,
+            (NodeControl::Roundabout, false, _) => jp.roundabout_entry,
+            (NodeControl::Signal, _, _) => jp.major_far_turn,
+            (_, true, _) => jp.major_far_turn,
+            (_, false, Turn::Near) if major_lanes >= 2 => jp.minor_near_turn_multi,
+            (_, false, Turn::Near) => jp.minor_near_turn,
+            (_, false, Turn::Straight) => jp.minor_through,
+            (_, false, _) => {
+                let mut g = if major_lanes >= 2 { jp.minor_far_turn_multi } else { jp.minor_far_turn };
+                // Three-leg junction (a T): no opposing minor approach.
+                if self.node_legs(node) == 3 {
+                    g.t_c += jp.three_leg_far_tc_add;
+                }
+                g
+            }
+        };
+        self.lanes[c].gap = Some(gap);
+        self.lanes[c].major_lanes = major_lanes;
     }
 
     /// Number of roads (legs) that meet at a node: neighbour nodes linked to it.

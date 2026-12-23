@@ -274,6 +274,18 @@ pub struct Vehicle {
     /// has come in themselves: they let in nobody more there.
     #[serde(default)]
     pub(crate) let_in: Option<LaneId>,
+    /// An emergency vehicle on a call (`Simulation::add_ambulance`), and
+    /// whether it drives between two lanes now (its lane and `lc_from`).
+    #[serde(default)]
+    pub emergency: bool,
+    #[serde(default)]
+    pub(crate) in_gap: bool,
+    /// Or partly in this lane of the oncoming traffic.
+    #[serde(default)]
+    pub(crate) oncoming: Option<LaneId>,
+    /// The driver has moved aside for an emergency vehicle.
+    #[serde(skip)]
+    pub(crate) aside: Option<crate::sim::Aside>,
     /// Lane changes for the turns after the next junction.
     #[serde(skip)]
     pub(crate) lane_plan: LanePlan,
@@ -325,6 +337,10 @@ impl Vehicle {
             delivery: None,
             merge_to: None,
             let_in: None,
+            emergency: false,
+            in_gap: false,
+            oncoming: None,
+            aside: None,
             lane_plan: LanePlan::default(),
             driver,
         }
@@ -344,6 +360,12 @@ impl Vehicle {
     pub fn is_last_link(&self) -> bool {
         self.route_idx + 1 >= self.route.len()
     }
+    /// The link of a planned stop (delivery or passengers) that is still
+    /// ahead: a new route leads over it.
+    pub fn stop_ahead(&self) -> Option<LinkId> {
+        self.delivery.as_ref().filter(|d| d.until.is_none() && self.route[self.route_idx + 1..].contains(&d.link)).map(|d| d.link)
+    }
+
     /// Stopped for a kerb delivery.
     pub fn delivering(&self) -> bool {
         self.delivery.as_ref().is_some_and(|d| d.until.is_some())

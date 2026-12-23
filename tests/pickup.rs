@@ -193,6 +193,7 @@ fn new_road_users_join_the_traffic() {
         NewUser::Vehicle(VehicleClass::Bicycle),
         NewUser::Vehicle(VehicleClass::EScooter),
         NewUser::Person,
+        NewUser::Ambulance,
     ];
     let sim = &mut city.sim;
     assert!(sim.place_new(NewUser::Vehicle(VehicleClass::Bus), Vec2::new(0.0, 0.0)).is_err());
@@ -204,7 +205,8 @@ fn new_road_users_join_the_traffic() {
         for n in 0..200usize {
             // Points spread over the lanes (or sidewalks) of this kind.
             let at = match kind {
-                NewUser::Vehicle(c) => {
+                NewUser::Vehicle(_) | NewUser::Ambulance => {
+                    let c = if let NewUser::Vehicle(c) = kind { c } else { VehicleClass::Car };
                     let l = sim.put_down_lanes(c);
                     let q = l[(n * 7919 + k) % l.len()];
                     sim.net.lane_pose(q, sim.net.lanes[q].length * 0.5, 0.0).0
@@ -290,4 +292,49 @@ fn put_back_keeps_the_street_and_the_level() {
         }
     }
     assert!(tried > 100 && waited * 5 < tried, "{waited} of {tried} waited");
+}
+
+/// A held car and a held person go to the destination that the player chose.
+#[test]
+fn a_new_destination() {
+    let mut city = scenarios::demo_city(Params::default(), 6, 3600.0);
+    city.sim.run_for(150.0);
+    let sim = &mut city.sim;
+    let f = frame_snapshot(sim);
+    let car = f.agents.iter().find(|a| a.id < PED_ID_BASE && a.speed > 3.0 && sim.pick_up(a.id).is_ok()).unwrap().id;
+    let person = f.agents.iter().find(|a| a.id >= PED_ID_BASE).unwrap().id;
+    sim.pick_up(person).unwrap();
+    assert!(sim.set_destination(car, Vec2::new(1e6, 1e6)).is_err());
+    assert!(sim.set_destination(person, Vec2::new(1e6, 1e6)).is_err());
+    assert!(sim.set_destination(1, Vec2::new(0.0, 0.0)).is_err(), "not in the hand");
+    for &x in &city.exits[..6] {
+        let l = sim.net.lanes[sim.net.links[x].lanes[0]].clone();
+        let to = sim.set_destination(car, l.geom.point_at(l.length / 2.0)).unwrap();
+        assert!(to.distance(l.geom.last()) < 6.0);
+        assert_eq!(sim.held_destination(car).unwrap(), to);
+    }
+    // (Not every sidewalk of the city joins the others.)
+    let walks: Vec<Vec2> = city.walk_nodes.iter().map(|&n| sim.net.walk_nodes[n].pos).collect();
+    let walk = *walks.iter().rev().find(|&&w| sim.set_destination(person, w).is_ok()).unwrap();
+    assert!(sim.held_destination(person).unwrap().distance(walk) < 1e-9);
+    let goal = [(car, sim.held_destination(car).unwrap()), (person, walk)];
+    sim.put_back(car).unwrap();
+    sim.put_back(person).unwrap();
+    // Each goes from the map at its new destination.
+    let mut last = [Vec2::new(0.0, 0.0); 2];
+    let mut here = [true; 2];
+    while here != [false; 2] {
+        city.step();
+        assert!(city.sim.time < 1500.0, "{here:?}");
+        let f = frame_snapshot(&city.sim);
+        for (k, (id, _)) in goal.iter().enumerate() {
+            match f.agents.iter().find(|a| a.id == *id) {
+                Some(a) => last[k] = Vec2::new(a.x, a.y),
+                None => here[k] = false,
+            }
+        }
+    }
+    for (k, (_, to)) in goal.iter().enumerate() {
+        assert!(last[k].distance(*to) < 12.0, "{k}: {:?} {to:?}", last[k]);
+    }
 }

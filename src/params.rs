@@ -318,6 +318,10 @@ pub struct SignalParams {
     /// Red + amber interval before green (s). 0 in North America; 1-3 s in
     /// most of Europe (pass 5 Section 3.5). Drivers treat it as red.
     pub red_amber: f64,
+    /// The signals give a green light to an emergency vehicle that comes
+    /// (preemption, MUTCD Part 4).
+    #[serde(default)]
+    pub emergency_preemption: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -827,6 +831,7 @@ impl Default for Params {
                 saturation_flow: 1900.0,
                 turn_on_red: true,
                 red_amber: 0.0,
+                emergency_preemption: true,
             },
             pedestrian: PedestrianParams {
                 speed: Normal::new(1.34, 0.26, 0.6, 2.0),

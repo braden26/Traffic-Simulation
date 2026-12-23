@@ -223,7 +223,8 @@ pub fn network_snapshot(sim: &Simulation) -> NetworkSnapshot {
     // One head per (group, approach lane).
     let mut heads: Vec<SignalHead> = Vec::new();
     for g in &net.signal_groups {
-        for &c in &g.connectors {
+        // (Not those that the player took away.)
+        for &c in g.connectors.iter().filter(|&&c| net.lanes[c].signal_group == Some(g.id)) {
             let from = net.lanes[c].from_lane.unwrap();
             if let Some(h) = heads.iter_mut().find(|h| h.group == g.id && h.controls.iter().any(|&x| net.lanes[x].from_lane == Some(from)))
             {

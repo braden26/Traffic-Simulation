@@ -31,15 +31,34 @@
   #stage.placing canvas#view { cursor: crosshair; }
   #stage.hand canvas#view { cursor: grab; }
   #incHint { color: #ffb000; }
-  #pickBtn, #addBtn { min-height: 40px; }
-  #pickBtn[aria-pressed=true], #addBtn[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
+  #pickBtn, #addBtn, #sigBtn, #junBtn, #destBtn { min-height: 40px; }
+  #pickBtn[aria-pressed=true], #addBtn[aria-pressed=true], #sigBtn[aria-pressed=true], #junBtn[aria-pressed=true], #destBtn[aria-pressed=true] { background: #ffb000; border-color: #ffb000; color: #111; font-weight: 600; }
   #addBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
   #addBox select { min-height: 40px; }
   #zoneBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
   #zoneBox select { min-height: 40px; }
+  #destBtn.hidden { display: none; }
+  #dens #heatBox, #dens #nearBox { flex: 0 1 auto; }
+  #dens #tollBox { flex: 0 1 auto; font-size: 14px; font-weight: 400; }
+  #dens #tollBox.hidden { display: none; }
+  #tollBox input { width: 120px; height: 28px; }
+  #tollOut { min-width: 2.6em; font-weight: 600; }
   #tripCard { position: absolute; top: 8px; left: 8px; max-width: 270px; padding: 8px 10px; border-radius: 8px; background: rgba(11,18,32,0.88); border: 1px solid #2f6fbf; font-size: 13px; line-height: 1.45; pointer-events: none; }
+  #mini { position: absolute; right: 10px; bottom: 10px; border: 1px solid #4a5568; border-radius: 6px; background: rgba(17,22,30,.88); cursor: pointer; touch-action: none; }
+  #mini.hidden { display: none; }
   #tripCard.hidden { display: none; }
   #tripCard b { font-size: 14px; }
+  #sigCard, #junCard { position: absolute; bottom: 8px; left: 8px; width: min(340px, calc(100% - 76px)); max-height: calc(100% - 16px); overflow-y: auto; padding: 10px 12px; border-radius: 8px; background: rgba(11,18,32,0.93); border: 1px solid #ffb000; font-size: 13px; line-height: 1.45; }
+  #sigCard.hidden, #junCard.hidden { display: none; }
+  #sigCard .row, #junCard .row { display: flex; justify-content: space-between; gap: 8px; margin-top: 8px; }
+  #sigCard input { width: 100%; height: 28px; accent-color: #ffb000; }
+  #junCard .kinds { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  #junCard .kinds button { flex: 1 1 90px; min-height: 40px; }
+  #sigCard .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #c0392b; margin-right: 6px; }
+  #sigCard .dot.on { background: #2ecc71; }
+  #sigCard .foot, #junCard .foot { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  #sigCard .foot button, #junCard .foot button { min-height: 40px; }
+  #sigCard .foot span, #junCard .foot span { flex: 1; }
   #skyBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
   #skyBox select { min-height: 40px; }
   #todBox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 14px; }
@@ -105,7 +124,11 @@
     <span id="zoneBox">Speed limit
       <select id="zoneVal" aria-label="Speed limit"></select>
       <button id="zoneBtn" aria-pressed="false" title="Then tap a street: both directions get this speed limit">Set on a street</button></span>
+    <button id="sigBtn" aria-pressed="false" title="Then tap a junction with traffic lights: change how long each direction has green">🚦 Green times</button>
+    <button id="junBtn" aria-pressed="false" title="Then tap a junction: give it stop signs, traffic lights or a roundabout">🛑 Junction type</button>
+    <label id="tollBox" class="hidden" title="What a private car pays to drive into the area. $9 is the charge of today.">Congestion charge <input id="toll" type="range" min="0" max="30" step="1" value="9"> <span id="tollOut">$9</span></label>
     <label id="heatBox" title="Street colour: how fast the traffic on it moves now against the speed limit (green: near the limit, yellow, orange, red: queue)"><input id="heatMap" type="checkbox"> Delay map</label>
+    <label id="nearBox" title="Counts from now on where road users come close to a crash: paths that cross with less than 1.5 s between the two, or less than 1.5 s to the one ahead, at 16 km/h or more. It counts the streets of the full model."><input id="nearMap" type="checkbox"> Near-miss map</label>
     <span id="skyBox">Weather
       <select id="weather" aria-label="Weather" title="Rain and snow slow the drivers and lower the capacity (FHWA values)">
         <option value="0" selected>clear</option>
@@ -118,6 +141,7 @@
         <option value="night">night</option>
       </select></span>
     <button id="pickBtn" aria-pressed="false" title="Tap a car, bicycle or person to pick it up, then tap where to put it down">✋ Pick up</button>
+    <button id="destBtn" class="hidden" aria-pressed="false" title="Then tap the street or sidewalk where the one in your hand must go">🏁 Destination</button>
     <span id="addBox">
       <button id="addBtn" aria-pressed="false" title="Then tap a street or a sidewalk: each tap adds one. Esc stops.">➕ Add</button>
       <select id="addKind" aria-label="What to add">
@@ -126,6 +150,7 @@
         <option value="2">bicycle</option>
         <option value="3">e-scooter</option>
         <option value="4">person</option>
+        <option value="5">ambulance</option>
       </select></span>
     <span id="todBox">Time of day
       <select id="tod" aria-label="Time of day">
@@ -149,7 +174,10 @@
     </div>
     <canvas id="overlay"></canvas>
     <div id="tip"></div>
+    <canvas id="mini" class="hidden" role="img" aria-label="Overview map: tap or drag to move the view"></canvas>
     <div id="tripCard" class="hidden" aria-live="polite"></div>
+    <div id="sigCard" class="hidden" role="group" aria-label="Green times of the traffic light"></div>
+    <div id="junCard" class="hidden" role="group" aria-label="Type of the junction"></div>
     <div id="zoom"><button id="zin" title="Zoom in" aria-label="Zoom in">+</button><button id="zout" title="Zoom out" aria-label="Zoom out">−</button></div>
   </div>
   <div id="bar">

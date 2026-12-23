@@ -33,7 +33,9 @@
         if (m.cmd === "init") {
           const { instance } = await WebAssembly.instantiate(m.bytes, {});
           x = instance.exports;
-          if (x.tl_start(m.scenario, m.seed) !== 0) throw new Error("unknown scenario");
+          if ((m.round == null ? x.tl_start(m.scenario, m.seed) : x.tl_start_demo(m.seed, m.round)) !== 0) throw new Error("unknown scenario");
+          // Junctions that the player changed before.
+          for (const c of m.junctions) if (x.tl_junction_at(c.x, c.y) === 0) x.tl_junction_set(JSON.parse(text()).node, c.kind);
           x.tl_set_demand(m.scale);
           x.tl_time_of_day(m.tod.on, m.tod.clock, m.tod.rate);
           x.tl_weather(m.weather);
@@ -44,7 +46,11 @@
           // before the first frame. The page then sends the real view.
           x.tl_fast_model(m.fast);
           if (m.fast) x.tl_view(1e9, 1e9, 1e9, 1e9);
+          // The people come for the last part only (they need much time).
+          const walks = Math.max(0, m.warmUp - 40);
+          x.tl_walks(0);
           for (let t = 0; t < m.warmUp; t += 10) {
+            if (t >= walks) x.tl_walks(1);
             x.tl_advance(Math.min(10, m.warmUp - t));
             postMessage({ type: "progress", t: Math.min(m.warmUp, t + 10), of: m.warmUp });
           }
@@ -57,6 +63,8 @@
         } else if (m.cmd === "incident") {
           const n = x.tl_add_incident(m.x, m.y, m.whole ? 1 : 0);
           postMessage({ type: "incident", n, whole: m.whole, error: n ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "charge") {
+          x.tl_charge(m.amount);
         } else if (m.cmd === "clearIncidents") {
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
@@ -65,9 +73,27 @@
           if (m.lanes) { x.tl_link_lanes(); postMessage({ type: "linkLanes", lanes: text() }); }
           x.tl_heat();
           postMessage({ type: "heat", heat: text() });
+        } else if (m.cmd === "watchNear") {
+          x.tl_watch_near_misses(m.on);
+        } else if (m.cmd === "near") {
+          x.tl_near_misses();
+          postMessage({ type: "near", near: text() });
         } else if (m.cmd === "speed") {
           const n = x.tl_speed_limit(m.x, m.y, m.limit);
           postMessage({ type: "speed", n, limit: m.limit, error: n ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "signal") {
+          // At a place, a new green time of a phase, as built, or the state.
+          const r = m.x != null ? x.tl_signal_at(m.x, m.y) : m.reset ? x.tl_signal_reset(m.node)
+            : m.phase != null ? x.tl_signal_green(m.node, m.phase, m.green) : x.tl_signal(m.node);
+          const out = JSON.parse(text());
+          postMessage({ type: "signal", open: m.x != null, plan: r === 0 ? out : null, error: r === 0 ? "" : out });
+        } else if (m.cmd === "junction") {
+          // At a place: its type, or a new one (then the network changes).
+          let r = x.tl_junction_at(m.x, m.y), out = JSON.parse(text());
+          if (r === 0 && m.kind != null) { r = x.tl_junction_set(out.node, m.kind); out = JSON.parse(text()); }
+          const reply = { type: "junction", set: m.kind != null, info: r === 0 ? out : null, error: r === 0 ? "" : out };
+          if (r === 0 && reply.set) { x.tl_network(); reply.network = text(); reply.frame = frame(); }
+          postMessage(reply);
         } else if (m.cmd === "pick") {
           const r = x.tl_pick_up(m.id);
           postMessage({ type: "pick", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
@@ -75,6 +101,10 @@
           const r = m.back ? x.tl_put_back(m.id) : x.tl_put_down(m.id, m.x, m.y);
           const out = JSON.parse(text());
           postMessage({ type: "drop", id: m.id, back: !!m.back, ok: r === 0, spot: r === 0 ? out : null, t: x.tl_time(), error: r === 0 ? "" : out });
+        } else if (m.cmd === "dest") {
+          // Where the one in the hand goes; with a place: somewhere else.
+          const r = m.x == null ? x.tl_destination(m.id) : x.tl_set_destination(m.id, m.x, m.y), out = JSON.parse(text());
+          postMessage({ type: "dest", id: m.id, set: m.x != null, at: r === 0 ? out : null, error: r === 0 ? "" : out });
         } else if (m.cmd === "place") {
           const r = x.tl_place_new(m.kind, m.x, m.y), out = JSON.parse(text());
           postMessage({ type: "place", kind: m.kind, ok: r === 0, id: r === 0 ? out[0] : 0, spot: r === 0 ? out[1] : null, t: x.tl_time(), error: r === 0 ? "" : out });
@@ -91,6 +121,7 @@
           x.tl_weather(m.kind);
         } else if (m.cmd === "view") {
           x.tl_view(m.x0, m.y0, m.x1, m.y1);
+          postMessage({ type: "view", t: x.tl_time(), jump: m.jump });
         } else if (m.cmd === "fast") {
           x.tl_fast_model(m.on);
         } else if (m.cmd === "step") {
@@ -115,6 +146,7 @@
   let worker = null, runId = 0;
   let started = false;   // network and first frame are in the viewer
   let sentView = null, sentAt = -1e9; // last view sent to the core (fast model)
+  let skipPast = null;   // the view went to another place: frames after this time show it
   let linkLanes = null, heat = null, heatPending = false, heatAt = -1e9; // delay map
   let trip = null, tripId = null, tripPending = false, tripAt = -1e9;    // follow camera
   let inFlight = 0;      // step requests not answered yet
@@ -125,6 +157,10 @@
   let lastStats = null;
   let hist = [];         // { t, veh, peds, speed, stopped, arrived, scale }
   let seed = 2026;
+  // Junction types that the player chose: places with a roundabout (bits, demo
+  // city; the first is as built), and the junctions with other signs or lights.
+  const ROUND_AS_BUILT = 1;
+  let round = ROUND_AS_BUILT, junctions = [], keepCam = null;
   let profile = null;    // 24 hourly factors of the time-of-day demand
 
   const slider = $("scale"), speedSel = $("liveRate"), playBtn = $("playBtn");
@@ -135,6 +171,7 @@
     started = false; inFlight = 0; lastT = 0; shownT = 0; hist = []; lastStats = null; behind = false;
     linkLanes = null; heat = null; heatPending = false; heatAt = -1e9;
     trip = null; tripId = null; tripPending = false; tripAt = -1e9; $("tripCard").classList.add("hidden");
+    closeSignal(); closeJunction();
     // The new run has nothing in the hand (a reply that was pending is lost).
     held = null; landings = []; inHand.clear(); pickReq = null; pending = false; setTool(null);
     mark = null; checkBusy = false; dropLanes = {};
@@ -154,8 +191,10 @@
     // With time of day on, the warm-up ends at the chosen start time.
     const tod = todSetting();
     if (tod.on) tod.clock = (tod.clock - C.warmUp * tod.rate + 86400 * 1000) % 86400;
-    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0, weather: +$("weather").value }, [copy.buffer]);
-    sentView = null;
+    worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, round: round === ROUND_AS_BUILT ? null : round, junctions, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0, weather: +$("weather").value }, [copy.buffer]);
+    near = null; nearPending = false; nearAt = -1e9;
+    if ($("nearMap").checked) worker.postMessage({ cmd: "watchNear", on: 1 });
+    sentView = null; skipPast = null;
     $("seed").textContent = seed;
   }
 
@@ -178,7 +217,9 @@
           $("prog").textContent = "The simulation output could not be shown: " + e.message;
           return;
         }
-        if (C.view) TV.lookAt(C.view.x, C.view.y, C.view.scale);
+        const at = keepCam || C.view;
+        keepCam = null;
+        if (at) TV.lookAt(at.x, at.y, at.scale);
         started = true;
         shownT = f.t;
       } else {
@@ -193,11 +234,22 @@
     } else if (m.type === "heat") {
       heat = JSON.parse(m.heat);
       heatPending = false;
+    } else if (m.type === "view") {
+      if (m.jump) skipPast = m.t;
+    } else if (m.type === "near") {
+      nearPending = false;
+      if ($("nearMap").checked) { near = JSON.parse(m.near); showStats(); }
     } else if (m.type === "speed") {
       $("incHint").textContent = m.n ? (m.limit < 0 ? "Speed limit back to normal on this street." : `Speed limit ${zoneLabel(m.limit)} on this street (${m.n === 2 ? "both directions" : "one way"}).`)
         : `Not changed: ${m.error}.`;
+    } else if (m.type === "signal") {
+      onSignal(m);
+    } else if (m.type === "junction") {
+      onJunction(m);
     } else if (m.type === "pick" || m.type === "drop" || m.type === "place") {
       onHand(m);
+    } else if (m.type === "dest") {
+      onDest(m);
     } else if (m.type === "check") {
       checkBusy = false;
       if (m.seq === toolSeq && held) mark = m;
@@ -224,6 +276,12 @@
     const speed = +speedSel.value;
     if (playing) {
       if (lastTs != null) shownT += Math.min(0.25, (ts - lastTs) / 1000) * speed;
+      // Go on to the first frame with the road users of the new place.
+      if (skipPast != null && lastT > skipPast + 1e-6) {
+        const f = TV.recording.frames.find((q) => q.t > skipPast + 1e-6);
+        if (f) shownT = Math.max(shownT, f.t);
+        skipPast = null;
+      }
       behind = shownT > lastT + 0.05;
       if (shownT > lastT) shownT = lastT;
       TV.seek(shownT);
@@ -233,8 +291,11 @@
     lastTs = ts;
     drawIncidents();
     drawHeat(ts);
+    drawNear(ts);
+    drawMini(ts);
     drawTrip(ts);
     drawHand(ts);
+    askSignal(ts);
     sendView(ts);
     // Keep frames a little ahead of the shown time. Above 4x, frames are
     // further apart (the viewer interpolates between them).
@@ -275,15 +336,36 @@
   // what it says about it.
   let landings = [];
   const KIND_CODE = { car: 0, truck: 1, bike: 2, e_scooter: 3, pedestrian: 4 };
-  const NEW_KINDS = [["car", 4.6, 1.8], ["truck", 8, 2.5], ["bike", 1.8, 0.65], ["e_scooter", 1.2, 0.6], ["pedestrian", 0.5, 0.5]];
-  const NAMES = ["car", "truck", "bicycle", "e-scooter", "person"];
+  const NEW_KINDS = [["car", 4.6, 1.8], ["truck", 8, 2.5], ["bike", 1.8, 0.65], ["e_scooter", 1.2, 0.6], ["pedestrian", 0.5, 0.5], ["car", 6.7, 2.2]];
+  const NAMES = ["car", "truck", "bicycle", "e-scooter", "person", "ambulance"];
   const FALL = 0.28, BOUNCE = 0.45, SAY = 2.4; // s
   const calm = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
   function handHint(t) { $("incHint").textContent = t; }
   function setHeld(h) {
     held = h; toolSeq++; quietAt = null; mark = null; checkPos = "";
+    destAt = null; setAim(false);
+    $("destBtn").classList.toggle("hidden", !(h && h.id));
+    if (h && h.id) worker.postMessage({ cmd: "dest", id: h.id });
     if (h && h.code !== 4 && !dropLanes[h.code] && worker) worker.postMessage({ cmd: "dropLanes", kind: h.code });
   }
+  // Destination of the one in the hand: a flag on the map. With the
+  // "Destination" button, the next tap on the map moves it.
+  let destAt = null, aiming = false;
+  function setAim(on) { aiming = on; mark = null; checkPos = ""; $("destBtn").setAttribute("aria-pressed", String(on)); }
+  function onDest(m) {
+    pending = false;
+    if (!held || held.id !== m.id) return;
+    if (m.at) destAt = m.at;
+    if (!m.set) return;
+    setAim(!m.at);
+    const them = held.code === 4;
+    handHint(m.at ? `${them ? "They go" : "It goes"} to the flag. Now tap a ${them ? "sidewalk" : "street"} to put ${them ? "them" : "it"} down.` : `Not changed: ${m.error}.`);
+  }
+  $("destBtn").onclick = () => {
+    if (!held || !held.id || pending) return;
+    setAim(!aiming);
+    handHint(aiming ? `Tap the ${held.code === 4 ? "sidewalk where they must" : "street where it must"} go.` : "Tap where to put it down.");
+  };
   function newHeld() {
     const code = +$("addKind").value, [kind, length, width] = NEW_KINDS[code];
     return { id: null, kind, code, length, width, since: performance.now() };
@@ -300,17 +382,18 @@
     $("pickBtn").setAttribute("aria-pressed", String(t === "pick"));
     $("addBtn").setAttribute("aria-pressed", String(t === "add"));
     $("stage").classList.toggle("hand", !!t);
-    if (t && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
+    if (t && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("sigBtn").setAttribute("aria-pressed", "false"); $("junBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
     handHint(t === "pick" ? "Tap a car, bicycle or person to pick it up." : t === "add" ? addHint() : "");
   }
-  function addHint() { return `Tap a ${held.code === 4 ? "sidewalk" : "street"} to add ${held.code === 3 ? "an" : "a"} ${NAMES[held.code]}. Each tap adds one (Esc stops).`; }
+  function addHint() { return `Tap a ${held.code === 4 ? "sidewalk" : "street"} to add ${held.code === 3 || held.code === 5 ? "an" : "a"} ${NAMES[held.code]}. Each tap adds one (Esc stops).${held.code === 5 ? " Drivers near it move aside." : ""}`; }
   $("pickBtn").onclick = () => setTool(tool === "pick" ? null : "pick");
   $("addBtn").onclick = () => setTool(tool === "add" ? null : "add");
   $("addKind").onchange = () => setTool("add");
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (tool) setTool(null);
+    if (aiming) { setAim(false); handHint("Tap where to put it down."); } else if (tool) setTool(null);
     else if (incMode) setIncMode(incMode);
+    else { closeSignal(); closeJunction(); }
   });
   // The road user under a world point in the frame on the screen.
   function agentAt(wx, wy) {
@@ -328,7 +411,7 @@
   }
   function land(h, m, from) {
     const words = h.code === 4 ? (h.id ? ["Whoa!", "Hey!", "Phew!", "Again?!", "Oof!"] : ["Hello!", "Hi!", "Nice day!"])
-      : h.code >= 2 ? ["Ding ding!", "Whoa!", "Phew!"] : h.id ? ["Beep beep!", "Honk!", "Hey!"] : ["Vroom!", "Beep!"];
+      : h.code === 5 ? ["Nee-naw!", "Wee-oo!"] : h.code >= 2 ? ["Ding ding!", "Whoa!", "Phew!"] : h.id ? ["Beep beep!", "Honk!", "Hey!"] : ["Vroom!", "Beep!"];
     landings.push(Object.assign({}, h, {
       id: m.id, length: m.spot.length, width: m.spot.width, spot: m.spot, dropT: m.t, shownAt: TV.time,
       from, since: performance.now(), say: words[Math.floor(Math.random() * words.length)], down: true,
@@ -346,7 +429,7 @@
       // The tool was closed (Esc) while the pick was on its way: put it back.
       if (h.seq !== toolSeq || tool !== "pick") { giveBack(h); return; }
       setHeld(h);
-      handHint(h.code === 4 ? "Picked up! Tap a sidewalk to put them down (Esc puts them back)." : "Picked up! Tap a street to put it down (Esc puts it back).");
+      handHint(h.code === 4 ? "Picked up! Tap a sidewalk to put them down (Esc puts them back), or choose a new destination." : "Picked up! Tap a street to put it down (Esc puts it back), or choose a new destination.");
     } else if (m.type === "drop" && m.back) {
       const h = inHand.get(m.id);
       if (!h) return;
@@ -388,7 +471,7 @@
   window.addEventListener("pointercancel", (e) => { if (e.isTrusted) { fingers.delete(e.pointerId); downAt = null; } }, true);
   $("stage").addEventListener("pointermove", (e) => { if (tool) handPos = { x: e.clientX, y: e.clientY }; }, true);
   $("stage").addEventListener("pointerup", (e) => {
-    if (!tool || !started || e.target.closest("#zoom") || !downAt) return;
+    if (!tool || !started || e.target.closest("#zoom, #mini") || !downAt) return;
     const tap = Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) < 8;
     downAt = null;
     if (!tap) return;
@@ -398,6 +481,11 @@
     handPos = { x: e.clientX, y: e.clientY };
     if (pending) return;
     const [x, y] = worldAt(e);
+    if (aiming && held) {
+      pending = true;
+      worker.postMessage({ cmd: "dest", id: held.id, x, y });
+      return;
+    }
     if (held) {
       pending = true;
       // It falls from the hand (above the pointer) to its place.
@@ -424,7 +512,7 @@
   // Ask the core about the place at the pointer: when the pointer (or the
   // map under it) has moved, and again now and then because traffic moves.
   function askMark(ts) {
-    if (!held || !handPos || pending || checkBusy) return;
+    if (!held || aiming || !handPos || pending || checkBusy) return;
     const [x, y] = worldAt({ clientX: handPos.x, clientY: handPos.y });
     const pos = `${x.toFixed(2)},${y.toFixed(2)}`;
     if (ts - checkAt < (pos === checkPos ? 400 : 60)) return;
@@ -498,7 +586,11 @@
     if (held) drawAllowed(g, r, cam);
     if (held && !quietAt) { askMark(ts); drawMark(g, r, cam, ts); }
     drawLandings(g, r, cam, ts);
-    if (held && handPos && !quietAt) drawHeld(g, r, cam, ts);
+    if (held && destAt) drawFlag(g, (destAt[0] - cam.x) * cam.scale + r.width / 2, (cam.y - destAt[1]) * cam.scale + r.height / 2, "#5aa9ff");
+    if (held && handPos && !quietAt) {
+      if (aiming) drawFlag(g, handPos.x - r.left, handPos.y - r.top, "#ffb000");
+      else drawHeld(g, r, cam, ts);
+    }
   }
   // A vehicle or person seen from above, as the viewer draws it, around the
   // origin; `px` pixels per metre.
@@ -507,7 +599,40 @@
     g.scale(px, -px);
     const a = { id: h.id || 0, kind: h.kind, x: 0, y: 0, heading, length: h.length, width: h.width, speed: 0, accel: 0, flags: 0 };
     window.TrafficDetailed.drawAgent(g, a, { t: 0, now: 0, decor: true }, null);
+    if (h.code === 5) { g.rotate(heading); paintAmbulance(g, h.length, h.width); }
     g.restore();
+  }
+  // An ambulance from above, over the plain vehicle: white, a red stripe on
+  // each side, a cross, and red and white lights that flash in turn. In
+  // metres, front to +x.
+  function paintAmbulance(g, L, W) {
+    const on = calm.matches || performance.now() % 700 < 350;
+    g.fillStyle = "#f6f7f8"; g.beginPath(); g.roundRect(-L / 2, -W / 2, L, W, 0.35); g.fill();
+    g.fillStyle = "#d0021b";
+    g.fillRect(-L / 2 + 0.2, -W / 2 + 0.12, L - 0.6, 0.22); g.fillRect(-L / 2 + 0.2, W / 2 - 0.34, L - 0.6, 0.22);
+    g.fillRect(-1.7, -0.2, 1.4, 0.4); g.fillRect(-1.2, -0.7, 0.4, 1.4);
+    g.fillStyle = "#27323f"; g.beginPath(); g.roundRect(L / 2 - 1.7, -W / 2 + 0.2, 0.75, W - 0.4, 0.15); g.fill();
+    for (const [y, lit] of [[-0.55, on], [0.55, !on || calm.matches]]) {
+      g.fillStyle = lit ? "#ff2a2a" : "#7a1018"; g.beginPath(); g.roundRect(L / 2 - 2.35, y - 0.4, 0.4, 0.8, 0.1); g.fill();
+    }
+  }
+  function drawAmbulances(g, r, cam) {
+    const ids = new Set((lastStats && lastStats.ambulances) || []);
+    if (!ids.size) return;
+    for (const a of agentsNow()) {
+      if (!ids.has(a.id)) continue;
+      const x = (a.x - cam.x) * cam.scale + r.width / 2, y = (cam.y - a.y) * cam.scale + r.height / 2;
+      if (x < -40 || y < -40 || x > r.width + 40 || y > r.height + 40) continue;
+      g.save();
+      g.translate(x, y);
+      // A glow that marks it on the whole map too.
+      const u = calm.matches ? 0.5 : (performance.now() % 1000) / 1000, R = Math.max(9, 5 * cam.scale) * (0.7 + 0.8 * u);
+      g.strokeStyle = `rgba(255,42,42,${0.9 * (1 - u)})`; g.lineWidth = 2.5; g.beginPath(); g.arc(0, 0, R, 0, 7); g.stroke();
+      const px = Math.max(cam.scale, 1.6);
+      g.rotate(-a.heading); g.scale(px, -px);
+      paintAmbulance(g, a.length || 6.7, a.width || 2.2);
+      g.restore();
+    }
   }
   function drawLandings(g, r, cam, ts) {
     const f = shownFrame(), now = landings.length ? agentsNow() : [];
@@ -631,10 +756,116 @@
     g.restore();
   }
 
+  // ------------------------------------------------------------ overview map
+  // A small map of the whole city in the corner, while the view shows only a
+  // part of it: the streets, a dot for each vehicle (red: it stands still)
+  // and a frame around the view. Tap or drag on it to move the view.
+  const mini = $("mini");
+  let miniMap = null; // { net, box, w, h, k, streets, dots, at }
+  function buildMini(net) {
+    const lanes = net.lanes.filter((l) => l.points && l.points.length > 1 && l.kind !== "sidewalk" && l.kind !== "crosswalk" && l.kind !== "rail");
+    const box = [1e9, 1e9, -1e9, -1e9];
+    for (const l of lanes) for (const [x, y] of l.points) { box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], y); }
+    if (box[2] <= box[0] || box[3] <= box[1]) return null;
+    const pad = 0.03 * Math.max(box[2] - box[0], box[3] - box[1]);
+    box[0] -= pad; box[1] -= pad; box[2] += pad; box[3] += pad;
+    const most = stage.clientWidth < 600 ? 120 : 190, k = most / Math.max(box[2] - box[0], box[3] - box[1]);
+    const w = Math.round((box[2] - box[0]) * k), h = Math.round((box[3] - box[1]) * k), dpr = window.devicePixelRatio || 1;
+    const layer = () => { const c = document.createElement("canvas"); c.width = w * dpr; c.height = h * dpr; c.getContext("2d").scale(dpr, dpr); return c; };
+    const m = { net, box, w, h, k, dpr, size: stage.clientWidth < 600, streets: layer(), dots: layer(), at: -1e9 };
+    mini.width = w * dpr; mini.height = h * dpr;
+    mini.style.width = `${w}px`; mini.style.height = `${h}px`;
+    const g = m.streets.getContext("2d");
+    g.strokeStyle = "#77818f"; g.lineCap = "round";
+    for (const l of lanes) {
+      g.lineWidth = Math.max(0.6, (l.width || 3) * k);
+      g.beginPath();
+      l.points.forEach(([x, y], i) => { const px = (x - box[0]) * k, py = (box[3] - y) * k; if (i) g.lineTo(px, py); else g.moveTo(px, py); });
+      g.stroke();
+    }
+    return m;
+  }
+  function drawMini(ts) {
+    const net = TV.recording && TV.recording.network;
+    if (!net) return;
+    if (!miniMap || miniMap.net !== net || miniMap.size !== stage.clientWidth < 600) miniMap = buildMini(net) || { net, size: stage.clientWidth < 600 };
+    const m = miniMap, cam = TV.debugCam(), r = $("view").getBoundingClientRect();
+    const show = m.box && (r.width / cam.scale < 0.75 * (m.box[2] - m.box[0]) || r.height / cam.scale < 0.75 * (m.box[3] - m.box[1]));
+    mini.classList.toggle("hidden", !show);
+    if (!show) return;
+    if (ts - m.at > 500) {
+      m.at = ts;
+      const g = m.dots.getContext("2d"), f = shownFrame();
+      g.clearRect(0, 0, m.w, m.h);
+      for (const a of (f && f.agents) || []) {
+        if (a.kind === "pedestrian" || a.kind === "train") continue;
+        g.fillStyle = a.speed < 0.5 ? "#ff5a4d" : "#8fd0ff";
+        g.fillRect((a.x - m.box[0]) * m.k - 0.75, (m.box[3] - a.y) * m.k - 0.75, 1.5, 1.5);
+      }
+    }
+    const g = mini.getContext("2d");
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, mini.width, mini.height);
+    g.drawImage(m.streets, 0, 0); g.drawImage(m.dots, 0, 0);
+    g.scale(m.dpr, m.dpr);
+    // The view, at least a few pixels, and not outside the map.
+    const vw = Math.max(6, r.width / cam.scale * m.k), vh = Math.max(6, r.height / cam.scale * m.k);
+    const x = (cam.x - m.box[0]) * m.k, y = (m.box[3] - cam.y) * m.k;
+    const x0 = Math.max(1, x - vw / 2), y0 = Math.max(1, y - vh / 2), x1 = Math.min(m.w - 1, x + vw / 2), y1 = Math.min(m.h - 1, y + vh / 2);
+    g.fillStyle = "rgba(255,176,0,0.15)"; g.strokeStyle = "#ffb000"; g.lineWidth = 1.5;
+    if (x1 > x0 && y1 > y0) { g.fillRect(x0, y0, x1 - x0, y1 - y0); g.strokeRect(x0, y0, x1 - x0, y1 - y0); }
+  }
+  function miniMove(e) {
+    if (!miniMap || !miniMap.box) return;
+    const r = mini.getBoundingClientRect(), at = (v, n) => Math.max(0, Math.min(n, v));
+    TV.lookAt(miniMap.box[0] + at(e.clientX - r.left, r.width) / miniMap.k, miniMap.box[3] - at(e.clientY - r.top, r.height) / miniMap.k);
+  }
+  let miniHeld = false;
+  mini.addEventListener("pointerdown", (e) => { miniHeld = true; mini.setPointerCapture(e.pointerId); miniMove(e); e.preventDefault(); });
+  mini.addEventListener("pointermove", (e) => { if (miniHeld) miniMove(e); });
+  for (const type of ["pointerup", "pointercancel"]) mini.addEventListener(type, () => { miniHeld = false; });
+
+  // ------------------------------------------------------------ near-miss map
+  // Spots where road users came close to a crash since the box was ticked:
+  // larger and redder with more of them.
+  let near = null, nearPending = false, nearAt = -1e9;
+  $("nearMap").onchange = () => {
+    near = null;
+    if (worker) worker.postMessage({ cmd: "watchNear", on: $("nearMap").checked ? 1 : 0 });
+    showStats();
+  };
+  const NEAR_COLOURS = ["255,220,0", "255,140,20", "240,40,40", "190,0,90"];
+  const nearSpots = NEAR_COLOURS.map((c) => {
+    const s = document.createElement("canvas"), g = s.getContext("2d");
+    s.width = s.height = 64;
+    const grad = g.createRadialGradient(32, 32, 2, 32, 32, 32);
+    grad.addColorStop(0, `rgba(${c},0.95)`); grad.addColorStop(0.45, `rgba(${c},0.6)`); grad.addColorStop(1, `rgba(${c},0)`);
+    g.fillStyle = grad; g.fillRect(0, 0, 64, 64);
+    return s;
+  });
+  function nearRows() {
+    if (!$("nearMap").checked || !near) return [];
+    const [person, cross, rear] = near.counts, all = person + cross + rear;
+    return [["Near misses", `${fmt(all)} in ${minSec(near.seconds)}`], ["  vehicle and person on foot", fmt(person)], ["  vehicles that cross", fmt(cross)], ["  one behind the other", fmt(rear)]];
+  }
+  function drawNear(ts) {
+    if (!$("nearMap").checked || !started) return;
+    if (!nearPending && ts - nearAt > 1000) { nearPending = true; nearAt = ts; worker.postMessage({ cmd: "near" }); }
+    if (!near) return;
+    const r = $("view").getBoundingClientRect(), g = $("overlay").getContext("2d"), cam = TV.debugCam();
+    // Few first, so that the worst places are on top.
+    for (const [wx, wy, n] of near.cells.sort((a, b) => a[2] - b[2])) {
+      const x = (wx - cam.x) * cam.scale + r.width / 2, y = (cam.y - wy) * cam.scale + r.height / 2;
+      const level = n >= 10 ? 3 : n >= 5 ? 2 : n >= 2 ? 1 : 0, R = Math.max(7, 4 * cam.scale) * (1 + 0.35 * level);
+      if (x < -R || y < -R || x > r.width + R || y > r.height + R) continue;
+      g.drawImage(nearSpots[level], x - R, y - R, 2 * R, 2 * R);
+    }
+  }
+
   // ------------------------------------------------------------ follow camera
   // Tap a road user: the viewer follows it. The page asks the core for its
   // trip once a second, shows a card and draws the path it has left to go.
-  const TRIP_NAMES = { car: "🚗 Car", truck: "🚚 Truck", bus: "🚌 Bus", tram: "🚋 Tram", bicycle: "🚲 Bicycle", e_scooter: "🛴 E-scooter", pedestrian: "🚶 Person" };
+  const TRIP_NAMES = { car: "🚗 Car", ambulance: "🚑 Ambulance", truck: "🚚 Truck", bus: "🚌 Bus", tram: "🚋 Tram", bicycle: "🚲 Bicycle", e_scooter: "🛴 E-scooter", pedestrian: "🚶 Person" };
   function speedText(v) { return C.units === "mph" ? `${fmt(v / MPH)} mph` : `${fmt(v * 3.6)} km/h`; }
   function distText(m) {
     if (C.units === "mph") return m >= 0.1 * 1609.344 ? `${fmt(m / 1609.344, 1)} mi` : `${fmt(m / 0.3048)} ft`;
@@ -656,6 +887,15 @@
     rows.push(`<span class="muted">Blue line: the way it goes. Drag the map or press Esc to stop following.</span>`);
     card.innerHTML = rows.join("<br>");
     card.classList.remove("hidden");
+  }
+  function drawFlag(g, fx, fy, colour) {
+    g.save();
+    g.lineCap = "round";
+    for (const [w, c] of [[5, "rgba(11,18,32,0.7)"], [2, "#e8eefc"]]) { g.strokeStyle = c; g.lineWidth = w; g.beginPath(); g.moveTo(fx, fy); g.lineTo(fx, fy - 26); g.stroke(); }
+    g.fillStyle = colour; g.strokeStyle = "rgba(11,18,32,0.7)"; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(fx + 1, fy - 26); g.lineTo(fx + 18, fy - 20); g.lineTo(fx + 1, fy - 14); g.closePath(); g.stroke(); g.fill();
+    g.fillStyle = "#e8eefc"; g.beginPath(); g.arc(fx, fy, 3, 0, 2 * Math.PI); g.fill();
+    g.restore();
   }
   function drawTrip(ts) {
     const id = started ? TV.debugCam().follow : null;
@@ -681,14 +921,9 @@
       g.stroke();
     }
     // Destination: a small flag.
-    const [fx, fy] = toS(pts[pts.length - 1]);
-    g.setLineDash([]);
-    g.strokeStyle = "#e8eefc"; g.lineWidth = 2;
-    g.beginPath(); g.moveTo(fx, fy); g.lineTo(fx, fy - 22); g.stroke();
-    g.fillStyle = "#5aa9ff";
-    g.beginPath(); g.moveTo(fx, fy - 22); g.lineTo(fx + 14, fy - 17); g.lineTo(fx, fy - 12); g.closePath(); g.fill();
-    g.fillStyle = "#e8eefc"; g.beginPath(); g.arc(fx, fy, 3, 0, 2 * Math.PI); g.fill();
     g.restore();
+    const [fx, fy] = toS(pts[pts.length - 1]);
+    drawFlag(g, fx, fy, "#5aa9ff");
   }
 
   // ------------------------------------------------------------ weather and night
@@ -820,8 +1055,10 @@
     const v = { x0: cam.x - hw, y0: cam.y - hh, x1: cam.x + hw, y1: cam.y + hh };
     const tol = 0.1 * Math.min(v.x1 - v.x0, v.y1 - v.y0);
     if (sentView && ["x0", "y0", "x1", "y1"].every((k) => Math.abs(v[k] - sentView[k]) < tol)) return;
+    // To another place: the frames made ahead have nobody there.
+    const o = sentView, jump = !!o && (v.x0 > o.x1 || v.x1 < o.x0 || v.y0 > o.y1 || v.y1 < o.y0);
     sentView = v; sentAt = ts;
-    worker.postMessage(Object.assign({ cmd: "view" }, v));
+    worker.postMessage(Object.assign({ cmd: "view", jump }, v));
   }
   $("fastModel").onchange = () => {
     if (worker) worker.postMessage({ cmd: "fast", on: $("fastModel").checked ? 1 : 0 });
@@ -847,6 +1084,17 @@
     const m = Math.floor(t / 60), s = Math.floor(t % 60);
     return `${m}:${String(s).padStart(2, "0")}`;
   }
+  function chargeRows(s) {
+    $("tollBox").classList.toggle("hidden", s.road_charge < 0);
+    if (s.road_charge < 0) return [];
+    if (s.t < tollT) toll.blur(); // a new run starts with the charge of today
+    tollT = s.t;
+    if (!toll.matches(":active, :focus")) { toll.value = s.road_charge; $("tollOut").textContent = `$${s.road_charge}`; }
+    return [
+      ["Congestion charge", s.road_charge ? `$${s.road_charge}: ${fmt((1 - s.charge_effect) * 100)} % fewer cars and trucks` : "none"],
+      ["  New York, 2025 (measured)", "$9: 11 % fewer vehicles"],
+    ];
+  }
   function showStats() {
     const s = lastStats;
     if (!s) return;
@@ -870,6 +1118,8 @@
       ["Trips finished per hour", rate],
       ["Mean trip time", s.vehicles_arrived ? `${fmt(s.mean_trip_time / 60, 1)} min` : "–"],
       ["Transit boardings", fmt(s.boardings)],
+      ...chargeRows(s),
+      ...nearRows(),
     ];
     $("liveStats").innerHTML = rows.map(([k, v]) => `<tr><td>${k.startsWith("  ") ? "&nbsp;&nbsp;" + k.trim() : k}</td><td>${v}</td></tr>`).join("");
     const faults = s.overlaps + s.conflict_overlaps + s.ped_conflicts;
@@ -961,8 +1211,10 @@
     $("incLane").setAttribute("aria-pressed", String(incMode === "lane"));
     $("incStreet").setAttribute("aria-pressed", String(incMode === "street"));
     $("zoneBtn").setAttribute("aria-pressed", String(incMode === "speed"));
+    $("sigBtn").setAttribute("aria-pressed", String(incMode === "signal"));
+    $("junBtn").setAttribute("aria-pressed", String(incMode === "junction"));
     stage.classList.toggle("placing", !!incMode);
-    $("incHint").textContent = incMode ? "Tap a street on the map." : "";
+    $("incHint").textContent = incMode === "signal" ? "Tap a junction with traffic lights." : incMode === "junction" ? "Tap a junction." : incMode ? "Tap a street on the map." : "";
   }
   function worldAt(e) {
     const r = $("view").getBoundingClientRect(), cam = TV.debugCam();
@@ -970,17 +1222,114 @@
   }
   for (const type of ["pointerdown", "pointermove", "pointerup", "click", "wheel"]) {
     stage.addEventListener(type, (e) => {
-      if (!incMode || tool || e.target.closest("#zoom") || type === "wheel" || type === "pointermove") return;
+      if (!incMode || tool || e.target.closest("#zoom, #mini, #sigCard, #junCard") || type === "wheel" || type === "pointermove") return;
       e.stopPropagation();
       e.preventDefault();
       if (type === "pointerup" && started) {
         const [x, y] = worldAt(e);
         if (incMode === "speed") worker.postMessage({ cmd: "speed", x, y, limit: +$("zoneVal").value });
+        else if (incMode === "signal") worker.postMessage({ cmd: "signal", x, y });
+        else if (incMode === "junction") worker.postMessage({ cmd: "junction", x, y });
         else worker.postMessage({ cmd: "incident", x, y, whole: incMode === "street" });
         setIncMode(incMode); // one placement per press: the mode goes off
       }
     }, true);
   }
+  // Green times: the card of one signal, with a slider for each phase. The
+  // core sends the queues once a second.
+  let signal = null, signalAt = -1e9;
+  function closeSignal() { signal = null; $("sigCard").classList.add("hidden"); }
+  function phaseName(headings) {
+    const on = [["North", 0, 1], ["South", 0, -1], ["East", 1, 0], ["West", -1, 0]]
+      .filter(([, x, y]) => headings.some((h) => h[0] * x + h[1] * y > 0.71)).map((q) => q[0]);
+    if (!on.length) return "People on foot only";
+    return on.map((n, i) => (i ? n.toLowerCase() : n) + (i < on.length - 1 ? "-" : "bound")).join(" and ");
+  }
+  function onSignal(m) {
+    if (!m.plan) { if (m.open) $("incHint").textContent = `Not opened: ${m.error}. Tap nearer to the middle of a junction.`; return; }
+    const card = $("sigCard"), p = m.plan;
+    if (m.open) {
+      closeJunction();
+      $("incHint").textContent = "";
+      card.innerHTML = "<b>Green times of this traffic light</b>"
+        + p.phases.map((q, i) => `<div class="row"><label for="sig${i}"><span class="dot"></span>${phaseName(p.headings[i])}</label><span id="sigV${i}"></span></div>`
+          + `<input id="sig${i}" type="range" step="1" min="${Math.ceil(q.least)}" max="${Math.floor(q.most)}"><div class="muted" id="sigQ${i}"></div>`).join("")
+        + `<div class="foot"><span id="sigC" class="muted"></span><button id="sigReset">Reset</button><button id="sigClose">Close</button></div>`;
+      p.phases.forEach((q, i) => {
+        const el = $("sig" + i);
+        el.oninput = () => { $("sigV" + i).textContent = `${el.value} s`; };
+        el.onchange = () => { if (signal) worker.postMessage({ cmd: "signal", node: signal.node, phase: i, green: +el.value }); };
+      });
+      $("sigReset").onclick = () => { if (signal) { p.phases.forEach((q, i) => $("sig" + i).blur()); worker.postMessage({ cmd: "signal", node: signal.node, reset: true }); } };
+      $("sigClose").onclick = closeSignal;
+      card.classList.remove("hidden");
+    } else if (!signal || signal.node !== p.node) return; // closed since
+    signal = p;
+    p.phases.forEach((q, i) => {
+      const el = $("sig" + i);
+      if (!el.matches(":active")) { el.value = Math.round(q.green); $("sigV" + i).textContent = `${Math.round(q.green)} s`; }
+      card.querySelectorAll(".dot")[i].classList.toggle("on", q.on);
+      $("sigQ" + i).textContent = q.links.length ? `${q.queue} vehicle${q.queue === 1 ? "" : "s"} standing` : "";
+    });
+    $("sigC").textContent = (p.adapts ? "Adapts to the traffic. Longest cycle " : "Cycle ") + `${Math.round(p.cycle)} s${p.changed ? " (changed)" : ""}`;
+    $("sigReset").disabled = !p.changed;
+  }
+  function askSignal(ts) {
+    if (!signal || ts - signalAt < 1000) return;
+    signalAt = ts;
+    worker.postMessage({ cmd: "signal", node: signal.node });
+  }
+
+  // Junction type: stop signs and traffic lights change in the moving traffic.
+  // A roundabout has other roads: the city starts again with it.
+  let junction = null;
+  function closeJunction() { junction = null; $("junCard").classList.add("hidden"); }
+  function onJunction(m) {
+    if (!m.info) { $("incHint").textContent = `Not ${m.set ? "changed" : "opened"}: ${m.error}.`; return; }
+    if (m.set) {
+      // The same moment with the new junction; the replay starts here.
+      const cam = TV.debugCam(), f = JSON.parse(m.frame.frame);
+      network = JSON.parse(m.network);
+      lastStats = JSON.parse(m.frame.stats);
+      closeSignal();
+      TV.liveStart(network, f, C.name, { keep: 600 });
+      TV.lookAt(cam.x, cam.y, cam.scale);
+      lastT = f.t; shownT = Math.min(shownT, f.t);
+    }
+    closeSignal();
+    const j = junction = m.info, card = $("junCard");
+    const kinds = [["stop", "🛑 Stop signs"], ["signal", "🚦 Traffic lights"]];
+    if (j.place != null) kinds.push(["roundabout", "↻ Roundabout"]);
+    $("incHint").textContent = "";
+    card.innerHTML = "<b>Type of this junction</b>"
+      + `<div class="kinds">${kinds.map(([k, t]) => `<button data-kind="${k}" aria-pressed="${j.kind === k}">${t}</button>`).join("")}</div>`
+      + `<div class="muted">${j.kind === "signs" ? "Now: the smaller street waits, or there are no signs. " : ""}`
+      + `${j.place != null ? "A change to or from a roundabout builds the roads again: the traffic starts new." : "The traffic goes on."}</div>`
+      + `<div class="foot"><span></span><button id="junReset"${j.changed ? "" : " disabled"}>As built</button><button id="junClose">Close</button></div>`;
+    for (const b of card.querySelectorAll("[data-kind]")) b.onclick = () => setJunction(b.dataset.kind);
+    $("junReset").onclick = () => setJunction("built");
+    $("junClose").onclick = closeJunction;
+    card.classList.remove("hidden");
+  }
+  function setJunction(kind) {
+    const j = junction;
+    if (!j || kind === j.kind) return;
+    const bit = j.place != null ? 1 << j.place : 0;
+    const toRound = kind === "roundabout" || kind === "built" && (bit & ROUND_AS_BUILT) !== 0;
+    junctions = junctions.filter((c) => c.x !== j.x || c.y !== j.y);
+    const code = kind === "stop" ? 0 : kind === "signal" ? 1 : 2;
+    if (toRound !== (j.kind === "roundabout")) {
+      round = toRound ? round | bit : round & ~bit;
+      if (!toRound && code < 2) junctions.push({ x: j.x, y: j.y, kind: code });
+      const cam = TV.debugCam();
+      keepCam = { x: cam.x, y: cam.y, scale: cam.scale };
+      start();
+      return;
+    }
+    if (code < 2) junctions.push({ x: j.x, y: j.y, kind: code });
+    worker.postMessage({ cmd: "junction", x: j.x, y: j.y, kind: code });
+  }
+
   // Speed limits in the page's units; -1 = the limit as built.
   const MPH = 0.44704, KMH = 1 / 3.6;
   const ZONES = C.units === "mph" ? [10, 15, 20, 25, 30, 35, 40].map((v) => [v * MPH, `${v} mph`])
@@ -988,6 +1337,13 @@
   function zoneLabel(v) { const z = ZONES.find((q) => Math.abs(q[0] - v) < 1e-6); return z ? z[1] : `${(v * 3.6).toFixed(0)} km/h`; }
   $("zoneVal").innerHTML = ZONES.map(([v, t], i) => `<option value="${v}"${i === 1 ? " selected" : ""}>${t}</option>`).join("") + `<option value="-1">normal (as built)</option>`;
   $("zoneBtn").onclick = () => setIncMode("speed");
+  $("sigBtn").onclick = () => setIncMode("signal");
+  $("junBtn").onclick = () => setIncMode("junction");
+  // Congestion charge (Midtown).
+  const toll = $("toll");
+  let tollT = 0;
+  toll.oninput = () => { $("tollOut").textContent = `$${toll.value}`; };
+  toll.onchange = () => { if (worker) worker.postMessage({ cmd: "charge", amount: +toll.value }); };
   $("incLane").onclick = () => setIncMode("lane");
   $("incStreet").onclick = () => setIncMode("street");
   $("incClear").onclick = () => { if (worker) worker.postMessage({ cmd: "clearIncidents" }); $("incHint").textContent = ""; };
@@ -1040,6 +1396,16 @@
         g.fillStyle = "#111"; g.font = "bold 11px system-ui, sans-serif"; g.fillText(String(n), sx, sy + 4);
       }
     }
+    // Junctions with changed green times, and the one on the card.
+    const ring = (x, y, colour, width) => {
+      g.strokeStyle = colour; g.lineWidth = width;
+      g.beginPath(); g.arc((x - cam.x) * cam.scale + r.width / 2, (cam.y - y) * cam.scale + r.height / 2, Math.max(9, 16 * cam.scale), 0, 7); g.stroke();
+    };
+    for (const [x, y] of (lastStats && lastStats.changed_signals) || []) ring(x, y, "rgba(255,176,0,0.8)", 2);
+    if (signal) ring(signal.x, signal.y, "#ffb000", 4);
+    for (const [x, y] of (lastStats && lastStats.changed_junctions) || []) ring(x, y, "rgba(90,169,255,0.8)", 2);
+    if (junction) ring(junction.x, junction.y, "#5aa9ff", 4);
+    drawAmbulances(g, r, cam);
     if (!list.length) return;
     for (const i of list) {
       const sx = (i.x - cam.x) * cam.scale + r.width / 2, sy = (cam.y - i.y) * cam.scale + r.height / 2;
@@ -1091,7 +1457,7 @@
     if ((tag === "INPUT" && e.target.type !== "range") || tag === "TEXTAREA" || tag === "SELECT") return;
     if (e.key === "," || e.key === ".") playing = false;
   });
-  $("restart").onclick = () => { seed = (seed * 1103515245 + 12345) % 2147483648; start(); };
+  $("restart").onclick = () => { seed = (seed * 1103515245 + 12345) % 2147483648; round = ROUND_AS_BUILT; junctions = []; start(); };
   const canvas = $("view");
   const zoom = (dy) => {
     const r = canvas.getBoundingClientRect();

@@ -25,6 +25,9 @@
 //!    [`VIEW_MARGIN`]) in the fast queue model (`Simulation::set_meso_view`);
 //!    on = 0 runs every link in the full model. Default: on, with no view
 //!    yet (all links full until the first `tl_view`).
+//!    `tl_walks(on)`: on = 0 stops the pedestrian flows; on = 1 starts them
+//!    again, with the full crowd on its way at once (`Simulation::set_walks`:
+//!    for a short warm-up).
 //!    Pick-up tool (`Simulation::pick_up`): `tl_pick_up(id)` lifts the road
 //!    user with snapshot id `id` (as in the frames) out of the traffic;
 //!    `tl_put_down(id, x, y)` puts it down near (x, y) m, and it goes on to
@@ -32,10 +35,14 @@
 //!    returns 0, or 1 when refused (output = the reason as JSON text). A
 //!    successful `tl_put_down` or `tl_put_back` writes where the road user
 //!    stands (`PutSpot` JSON: x, y, heading, length, width).
+//!    `tl_destination(id)`: output = where a held road user goes (JSON
+//!    [x, y]); `tl_set_destination(id, x, y)`: send it to another street or
+//!    sidewalk (same output, or the reason).
 //!    `tl_check(id, x, y)`: the same answer as `tl_put_down`, but nothing
 //!    changes (for a mark at the pointer).
 //!    `tl_place_new(kind, x, y)` adds a new road user near (x, y) m: kind
-//!    0 = car, 1 = truck, 2 = bicycle, 3 = e-scooter, 4 = person. It goes to
+//!    0 = car, 1 = truck, 2 = bicycle, 3 = e-scooter, 4 = person,
+//!    5 = ambulance on a call. It goes to
 //!    a destination of the demand. Output = [snapshot id, `PutSpot`], or the
 //!    reason. `tl_check_new(kind, x, y)`: where it would stand, or the
 //!    reason; nothing changes. `tl_drop_lanes(kind)`: output = the lane ids
@@ -45,10 +52,24 @@
 //!    directions) gets the speed limit `limit` m/s; `limit` < 0 puts back
 //!    the limit as built. Returns the number of streets changed, or 0
 //!    (output = the reason as JSON text).
+//!    Signals: `tl_signal_at(x, y)`: output = the plan of the signal nearest
+//!    to (x, y) m ([`SignalInfo`] JSON). `tl_signal(node)`: the same for the
+//!    signal at junction `node`. `tl_signal_green(node, phase, seconds)`: set
+//!    one green time; `tl_signal_reset(node)`: as built; output = the new
+//!    plan. All return 0, or 1 (output = the reason as JSON text).
+//!    Junctions: `tl_junction_at(x, y)`: output = the junction nearest to
+//!    (x, y) m that can change ([`JunctionInfo`] JSON).
+//!    `tl_junction_set(node, kind)`: stop signs (0), traffic lights (1), or
+//!    as built (2); then call `tl_network` again. A roundabout needs a new
+//!    run: `tl_start_demo(seed, places)` in place of `tl_start`.
+//!    `tl_charge(dollars)`: the congestion charge of Midtown (0 = done).
 //!    Delay map: `tl_link_lanes()`: output = the lane ids of each link (JSON
 //!    list of lists, by link id); `tl_heat()`: output = per link the mean
 //!    speed of its road users now over its speed limit, or -1 when it is
 //!    empty (JSON list, see [`LiveRun::heat`]).
+//!    Near misses: `tl_watch_near_misses(on)`: count from now on (1) or stop
+//!    (0); `tl_near_misses()`: output = the counts and the map
+//!    ([`NearMissMap`] JSON).
 //!    `tl_trip(id)`: output = the trip of the road user with snapshot id
 //!    `id` (`TripInfo` JSON: kind, speeds, trip time, path left), for a
 //!    follow camera. Returns 0, or 1 when it is not on the road.
@@ -69,13 +90,14 @@ use std::sync::Once;
 
 use traffic_sim::demand::DemandProfile;
 use traffic_sim::geom::Vec2;
+use traffic_sim::network::NodeControl;
 use traffic_sim::params::WeatherParams;
 use traffic_sim::scenarios::DemoCity;
 use traffic_sim::sim::NewUser;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
 use traffic_sim::{manhattan, scenarios, Params};
-use traffic_view_api::{round_frame, FrameView, NetworkView};
+use traffic_view_api::{round_frame, AgentKind, AgentView, FrameView, NetworkView};
 
 /// Demand runs to this time (s): 30 days, longer than any page visit.
 pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
@@ -83,6 +105,55 @@ pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
 /// Links within this distance (m) of the view stay in the full model, so
 /// that vehicles near the edge of the screen do not come and go.
 pub const VIEW_MARGIN: f64 = 60.0;
+
+/// A tap this near (m) to the centre of a junction means its signal.
+const SIGNAL_REACH: f64 = 45.0;
+
+/// The plan of a signal, with its place (m) and the travel directions of the
+/// streets of each phase (unit vectors).
+#[derive(serde::Serialize)]
+pub struct SignalInfo {
+    pub x: f64,
+    pub y: f64,
+    pub headings: Vec<Vec<[f64; 2]>>,
+    #[serde(flatten)]
+    pub plan: traffic_sim::sim::SignalPlan,
+}
+
+/// How a junction is controlled, for the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JunctionKind {
+    /// Stop signs for everyone.
+    Stop,
+    /// Traffic lights.
+    Signal,
+    /// Signs on the smaller streets, or no signs.
+    Signs,
+    Roundabout,
+}
+
+/// A junction that the player can change.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct JunctionInfo {
+    /// Its number in the network (none for a roundabout, which has many).
+    pub node: Option<usize>,
+    pub x: f64,
+    pub y: f64,
+    pub kind: JunctionKind,
+    pub changed: bool,
+    /// Its bit in the list of roundabouts of `tl_start_demo`, if there is
+    /// room for one.
+    pub place: Option<usize>,
+}
+
+/// People this far (m) outside the view still go to the page, and still
+/// avoid each other.
+const PED_MARGIN: f64 = 20.0;
+/// In a view of a larger area (m2) people are too small to see how they walk.
+const PED_DETAIL_AREA: f64 = 0.6e6;
+/// Most people in one frame.
+const MAX_PEOPLE: usize = 5000;
 
 /// A click up to this distance (m) beside a street lane is on that lane.
 const CLICK_REACH: f64 = 4.0;
@@ -115,6 +186,9 @@ impl Scenario {
 pub struct LiveRun {
     pub city: DemoCity,
     pub bridge: ViewBridge,
+    scenario: Scenario,
+    /// Bits of the places with a roundabout (demo city).
+    roundabouts: u32,
     /// Fast queue model outside the view.
     pub fast_model: bool,
     /// The view: lower-left and upper-right corners (m).
@@ -158,6 +232,11 @@ pub struct LiveStats {
     /// the page multiplies by `demand_scale` to show the current demand.
     pub base_vehicles_per_hour: f64,
     pub base_peds_per_hour: f64,
+    /// Charge ($) for a private car to drive into the area, or -1 when the
+    /// scenario has none, and the number of car and truck trips under the
+    /// charge over the number with no charge.
+    pub road_charge: f64,
+    pub charge_effect: f64,
     /// Vehicles in the network now, by class.
     pub cars: usize,
     pub buses: usize,
@@ -187,6 +266,12 @@ pub struct LiveStats {
     pub deliveries: u64,
     /// Streets with a changed speed limit: a sign at the start of each.
     pub speed_zones: Vec<ZoneView>,
+    /// Places (m) of the junctions whose green times the player changed.
+    pub changed_signals: Vec<[f64; 2]>,
+    /// Places (m) of the junctions with another control than as built.
+    pub changed_junctions: Vec<[f64; 2]>,
+    /// Ambulances on a call now (agent ids).
+    pub ambulances: Vec<u64>,
     /// Incidents now (broken-down cars).
     pub incidents: Vec<IncidentView>,
     /// Fault counters (must stay 0).
@@ -203,10 +288,28 @@ impl LiveRun {
             Scenario::DemoCity => scenarios::demo_city(p, seed, DEMAND_UNTIL),
             Scenario::Midtown => manhattan::midtown(p, seed, DEMAND_UNTIL),
         };
+        Self::of(city, scenario, 1)
+    }
+
+    /// The demo city with roundabouts at the junctions of `places` (bit `k`:
+    /// `scenarios::DEMO_ROUNDABOUTS[k]`).
+    pub fn demo_with(seed: u64, places: u32) -> Self {
+        let all = scenarios::DEMO_ROUNDABOUTS.iter().enumerate();
+        let at: Vec<_> = all
+            .filter(|(k, _)| places >> k & 1 == 1)
+            .map(|(_, &r)| r)
+            .collect();
+        let city = scenarios::demo_city_with(Params::default(), seed, DEMAND_UNTIL, 1.0, &at);
+        Self::of(city, Scenario::DemoCity, places)
+    }
+
+    fn of(city: scenarios::DemoCity, scenario: Scenario, roundabouts: u32) -> Self {
         let bridge = ViewBridge::new(&city.sim);
         LiveRun {
             city,
             bridge,
+            scenario,
+            roundabouts,
             fast_model: true,
             view: None,
         }
@@ -219,6 +322,16 @@ impl LiveRun {
         self.fast_model = fast_model;
         let v = if fast_model { view } else { None };
         self.city.sim.set_meso_view(v, VIEW_MARGIN);
+        // People avoid each other only where the screen shows it.
+        // (A small crowd costs little: then everywhere.)
+        let v = v.filter(|_| self.city.sim.active_peds() > MAX_PEOPLE);
+        self.city.sim.set_ped_detail(v.map(|(lo, hi)| {
+            if (hi.x - lo.x) * (hi.y - lo.y) > PED_DETAIL_AREA {
+                return (Vec2::ZERO, Vec2::ZERO);
+            }
+            let m = Vec2::new(PED_MARGIN, PED_MARGIN);
+            (lo - m, hi + m)
+        }));
     }
 
     pub fn network(&self) -> &NetworkView {
@@ -318,6 +431,82 @@ impl LiveRun {
         Ok(links)
     }
 
+    /// The junction nearest to a point that the player can change.
+    pub fn junction_at(&self, p: Vec2) -> Result<JunctionInfo, String> {
+        if self.scenario == Scenario::DemoCity {
+            for (k, &r) in scenarios::DEMO_ROUNDABOUTS.iter().enumerate() {
+                let at = scenarios::demo_junction(r);
+                if self.roundabouts >> k & 1 == 1 && at.distance(p) <= SIGNAL_REACH {
+                    return Ok(JunctionInfo {
+                        node: None,
+                        x: at.x,
+                        y: at.y,
+                        kind: JunctionKind::Roundabout,
+                        changed: k != 0,
+                        place: Some(k),
+                    });
+                }
+            }
+        }
+        let n = self.city.sim.junction_at(p, SIGNAL_REACH);
+        self.junction(n.ok_or("no junction here that can change")?)
+    }
+
+    pub fn junction(&self, node: usize) -> Result<JunctionInfo, String> {
+        let sim = &self.city.sim;
+        if !sim.can_change_junction(node) {
+            return Err("this junction cannot change".into());
+        }
+        let n = &sim.net.nodes[node];
+        let place = scenarios::DEMO_ROUNDABOUTS
+            .iter()
+            .position(|&r| scenarios::demo_junction(r).distance(n.pos) < 1.0);
+        let place = place.filter(|_| self.scenario == Scenario::DemoCity);
+        Ok(JunctionInfo {
+            node: Some(node),
+            x: n.pos.x,
+            y: n.pos.y,
+            kind: match n.control {
+                NodeControl::AllWayStop => JunctionKind::Stop,
+                NodeControl::Signal => JunctionKind::Signal,
+                _ => JunctionKind::Signs,
+            },
+            changed: sim.changed_junctions().contains(&node) || place == Some(0),
+            place,
+        })
+    }
+
+    /// Give junction `node` stop signs (0), traffic lights (1), or its
+    /// control as built (2). The network of the page changes.
+    pub fn set_junction(&mut self, node: usize, kind: u32) -> Result<(), String> {
+        let sim = &mut self.city.sim;
+        match kind {
+            0 => sim.set_junction_control(node, NodeControl::AllWayStop)?,
+            1 => sim.set_junction_control(node, NodeControl::Signal)?,
+            _ => sim.reset_junction(node)?,
+        }
+        self.bridge = ViewBridge::new(&self.city.sim);
+        Ok(())
+    }
+
+    /// The green times and queues of the signal at junction `node`.
+    pub fn signal(&self, node: usize) -> Result<SignalInfo, String> {
+        let sim = &self.city.sim;
+        let plan = sim.signal_plan(node)?;
+        let p = sim.net.nodes[node].pos;
+        // Travel directions of the streets with green, for the labels.
+        let headings = plan.phases.iter().map(|q| {
+            let dir = |&l: &usize| sim.net.links[l].reference.end_dir();
+            q.links.iter().map(dir).map(|d| [d.x, d.y]).collect()
+        });
+        Ok(SignalInfo {
+            x: p.x,
+            y: p.y,
+            headings: headings.collect(),
+            plan,
+        })
+    }
+
     /// Delay map: per link, the mean speed of the motor vehicles and riders
     /// on it now (micro and fast model) over its speed limit, rounded to
     /// 0.01; -1 for a link with nobody on it. Incidents and double-parked
@@ -350,8 +539,29 @@ impl LiveRun {
             .collect()
     }
 
+    /// Leave out the people that are not on screen, and show at most
+    /// [`MAX_PEOPLE`] of the others (always the same ones): a frame with the
+    /// whole crowd of Midtown (about 40,000) takes too long to send.
+    fn thin_people(&self, f: &mut FrameView) {
+        let person = |a: &AgentView| a.kind == AgentKind::Pedestrian;
+        if let Some((lo, hi)) = self.view {
+            let (x, y) = (
+                lo.x - PED_MARGIN..hi.x + PED_MARGIN,
+                lo.y - PED_MARGIN..hi.y + PED_MARGIN,
+            );
+            f.agents
+                .retain(|a| !person(a) || (x.contains(&a.x) && y.contains(&a.y)));
+        }
+        let n = f.agents.iter().filter(|a| person(a)).count();
+        if n > MAX_PEOPLE {
+            let one_in = n.div_ceil(MAX_PEOPLE).next_power_of_two() as u64;
+            f.agents.retain(|a| !person(a) || a.id % one_in == 0);
+        }
+    }
+
     pub fn frame(&self) -> FrameView {
         let mut f = self.bridge.frame(&self.city.sim);
+        self.thin_people(&mut f);
         round_frame(&mut f);
         f
     }
@@ -370,6 +580,10 @@ impl LiveRun {
             demand_factor: sim.demand_factor(),
             base_vehicles_per_hour: base_veh,
             base_peds_per_hour: base_peds,
+            road_charge: sim.road_charge().map_or(-1.0, |c| c.amount),
+            charge_effect: sim.road_charge().map_or(1.0, |c| {
+                sim.charged_trips(c.amount) / sim.charged_trips(0.0)
+            }),
             cars: 0,
             buses: 0,
             trams: 0,
@@ -406,6 +620,17 @@ impl LiveRun {
                 .collect(),
             deliveries_now: sim.deliveries_now().len(),
             deliveries: sim.stats.deliveries,
+            ambulances: sim.emergency_vehicles().iter().map(|v| v.0).collect(),
+            changed_junctions: sim
+                .changed_junctions()
+                .iter()
+                .map(|&n| [sim.net.nodes[n].pos.x, sim.net.nodes[n].pos.y])
+                .collect(),
+            changed_signals: sim
+                .changed_signals()
+                .iter()
+                .map(|&n| [sim.net.nodes[n].pos.x, sim.net.nodes[n].pos.y])
+                .collect(),
             speed_zones: sim
                 .speed_zones()
                 .iter()
@@ -507,6 +732,15 @@ pub extern "C" fn tl_start(scenario: u32, seed: u32) -> u32 {
         return 1;
     };
     let run = LiveRun::new(sc, seed as u64);
+    STATE.with(|s| s.borrow_mut().run = Some(run));
+    0
+}
+
+/// The demo city with roundabouts at the places of the bits of `places`.
+#[no_mangle]
+pub extern "C" fn tl_start_demo(seed: u32, places: u32) -> u32 {
+    keep_panics();
+    let run = LiveRun::demo_with(seed as u64, places);
     STATE.with(|s| s.borrow_mut().run = Some(run));
     0
 }
@@ -649,6 +883,31 @@ pub extern "C" fn tl_trip(id: f64) -> u32 {
     })
 }
 
+/// Pedestrian flows: 0 = off, 1 = on, with the full crowd at once.
+#[no_mangle]
+pub extern "C" fn tl_walks(on: u32) -> u32 {
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            run.city.sim.set_walks(on != 0);
+            0
+        }
+        None => 2,
+    })
+}
+
+/// Charge ($) for a private car to drive into the area; 1 when the scenario
+/// has none or the amount is not valid.
+#[no_mangle]
+pub extern "C" fn tl_charge(amount: f64) -> u32 {
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) if amount.is_finite() && amount >= 0.0 => {
+            !run.city.sim.set_charge_amount(amount) as u32
+        }
+        Some(_) => 1,
+        None => 2,
+    })
+}
+
 /// Weather: 0 = clear, 1 = rain, 2 = snow.
 #[no_mangle]
 pub extern "C" fn tl_weather(kind: u32) -> u32 {
@@ -707,6 +966,89 @@ pub extern "C" fn tl_speed_limit(x: f64, y: f64, limit: f64) -> u32 {
     })
 }
 
+/// The plan of a signal, after `change` (see the module documentation).
+fn signal_reply(
+    node: impl FnOnce(&LiveRun) -> Result<usize, String>,
+    change: impl FnOnce(&mut LiveRun, usize) -> Result<(), String>,
+) -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 2 };
+        let info = node(run).and_then(|n| {
+            change(run, n)?;
+            run.signal(n)
+        });
+        let (code, out) = match &info {
+            Ok(i) => (0, serde_json::to_vec(i)),
+            Err(e) => (1, serde_json::to_vec(e)),
+        };
+        s.out = out.unwrap();
+        code
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal_at(x: f64, y: f64) -> u32 {
+    let near = |r: &LiveRun| {
+        let at = r.city.sim.signal_at(Vec2::new(x, y), SIGNAL_REACH);
+        at.ok_or_else(|| "no traffic light here".to_string())
+    };
+    signal_reply(near, |_, _| Ok(()))
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal(node: u32) -> u32 {
+    signal_reply(|_| Ok(node as usize), |_, _| Ok(()))
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal_green(node: u32, phase: u32, seconds: f64) -> u32 {
+    signal_reply(
+        |_| Ok(node as usize),
+        |r, n| {
+            let plan = r.city.sim.signal_plan(n)?;
+            let mut greens: Vec<f64> = plan.phases.iter().map(|p| p.green).collect();
+            *greens.get_mut(phase as usize).ok_or("no such phase")? = seconds;
+            // (A longest time as built can be above the limit.)
+            for (g, p) in greens.iter_mut().zip(&plan.phases) {
+                *g = g.clamp(p.least, p.most);
+            }
+            r.city.sim.set_signal_greens(n, &greens)
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal_reset(node: u32) -> u32 {
+    signal_reply(|_| Ok(node as usize), |r, n| r.city.sim.reset_signal(n))
+}
+
+fn junction_reply(info: impl FnOnce(&mut LiveRun) -> Result<JunctionInfo, String>) -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 2 };
+        let (code, out) = match &info(run) {
+            Ok(i) => (0, serde_json::to_vec(i)),
+            Err(e) => (1, serde_json::to_vec(e)),
+        };
+        s.out = out.unwrap();
+        code
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_junction_at(x: f64, y: f64) -> u32 {
+    junction_reply(|r| r.junction_at(Vec2::new(x, y)))
+}
+
+#[no_mangle]
+pub extern "C" fn tl_junction_set(node: u32, kind: u32) -> u32 {
+    junction_reply(|r| {
+        r.set_junction(node as usize, kind)?;
+        r.junction(node as usize)
+    })
+}
+
 /// Lane ids of each link (JSON list of lists).
 #[no_mangle]
 pub extern "C" fn tl_link_lanes() -> u32 {
@@ -730,6 +1072,43 @@ pub extern "C" fn tl_heat() -> u32 {
     })
 }
 
+/// The near misses so far, for the page.
+#[derive(serde::Serialize)]
+pub struct NearMissMap {
+    /// Time of the count (s).
+    pub seconds: f64,
+    /// Vehicle and person, crossing vehicles, one behind the other.
+    pub counts: [u32; 3],
+    /// Per cell with near misses: middle (m) and number.
+    pub cells: Vec<(f64, f64, u32)>,
+}
+
+/// Count near misses from now on (1), or stop (0).
+#[no_mangle]
+pub extern "C" fn tl_watch_near_misses(on: u32) -> u32 {
+    hand(|sim| {
+        sim.watch_near_misses(on != 0);
+        Ok(())
+    })
+}
+
+/// The near misses since the start of the count ([`NearMissMap`] JSON).
+#[no_mangle]
+pub extern "C" fn tl_near_misses() -> u32 {
+    hand(|sim| {
+        let (counts, seconds) = sim.near_miss_counts();
+        let cells = sim.near_miss_cells();
+        Ok(NearMissMap {
+            seconds,
+            counts,
+            cells: cells
+                .iter()
+                .map(|(p, n)| (p[0], p[1], n.iter().sum()))
+                .collect(),
+        })
+    })
+}
+
 /// Lift road user `id` (a snapshot id; exact in an f64 below 2^53).
 #[no_mangle]
 pub extern "C" fn tl_pick_up(id: f64) -> u32 {
@@ -746,6 +1125,27 @@ pub extern "C" fn tl_put_down(id: f64, x: f64, y: f64) -> u32 {
         return 1;
     }
     hand(|sim| sim.put_down(id as u64, Vec2::new(x, y)))
+}
+
+/// Where held road user `id` goes.
+#[no_mangle]
+pub extern "C" fn tl_destination(id: f64) -> u32 {
+    if !(0.0..9.0e15).contains(&id) {
+        return bad_argument();
+    }
+    hand(|sim| sim.held_destination(id as u64).map(|p| [p.x, p.y]))
+}
+
+/// Send held road user `id` to the street or sidewalk near (x, y).
+#[no_mangle]
+pub extern "C" fn tl_set_destination(id: f64, x: f64, y: f64) -> u32 {
+    if !((0.0..9.0e15).contains(&id) && x.is_finite() && y.is_finite()) {
+        return bad_argument();
+    }
+    hand(|sim| {
+        sim.set_destination(id as u64, Vec2::new(x, y))
+            .map(|p| [p.x, p.y])
+    })
 }
 
 /// Put held road user `id` back where it was picked up.
@@ -774,6 +1174,7 @@ fn new_user(kind: u32) -> Option<NewUser> {
         2 => NewUser::Vehicle(VehicleClass::Bicycle),
         3 => NewUser::Vehicle(VehicleClass::EScooter),
         4 => NewUser::Person,
+        5 => NewUser::Ambulance,
         _ => return None,
     })
 }
@@ -806,6 +1207,7 @@ pub extern "C" fn tl_check_new(kind: u32, x: f64, y: f64) -> u32 {
 pub extern "C" fn tl_drop_lanes(kind: u32) -> u32 {
     match new_user(kind) {
         Some(NewUser::Vehicle(c)) => hand(|sim| Ok(sim.put_down_lanes(c))),
+        Some(NewUser::Ambulance) => hand(|sim| Ok(sim.put_down_lanes(VehicleClass::Car))),
         Some(NewUser::Person) => hand(|_| Ok(Vec::<usize>::new())),
         None => bad_argument(),
     }

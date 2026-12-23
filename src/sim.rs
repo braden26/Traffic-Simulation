@@ -34,18 +34,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 mod blockers;
+mod emergency;
+mod junction_type;
 mod kerb;
 pub(crate) mod lane_plan;
 mod meso;
+pub mod near_miss;
 mod pickup;
+mod road_charge;
+mod signal_plan;
 mod swept;
 mod trip;
 mod weather;
 mod zones;
+pub(crate) use emergency::Aside;
 
 pub(crate) use blockers::{EITHER_SIDE, NO_WAY};
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
 pub use pickup::{Held, HeldBody, NewUser, PutSpot, PED_ID_BASE};
+pub use signal_plan::{PhasePlan, SignalPlan};
 pub use trip::TripInfo;
 
 /// One entry of the per-lane occupancy index.
@@ -117,6 +124,9 @@ pub struct Stats {
     /// Kerb deliveries started (double-parked trucks).
     #[serde(default)]
     pub deliveries: u64,
+    /// Passenger stops of cars in the kerb lane started.
+    #[serde(default)]
+    pub passenger_stops: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +134,8 @@ struct SpawnReq {
     class: VehicleClass,
     route: Vec<LinkId>,
     line: Option<LineId>,
+    /// Link of the address where a passenger gets in or out on the way.
+    via: Option<LinkId>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +147,8 @@ struct Flow {
     start: f64,
     end: f64,
     id: u64,
+    /// The road charge applies (see `set_road_charge`).
+    charged: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -145,10 +159,16 @@ struct PendingTrip {
     dest: LinkId,
 }
 
+#[derive(Clone)]
 pub struct Simulation {
     pub params: Params,
     pub net: Network,
     pub signals: Signals,
+    /// Signals that the player changed, as built (`set_signal_greens`).
+    built_signals: Vec<signal_plan::BuiltSignal>,
+    near_misses: Option<Box<near_miss::NearMissWatch>>,
+    /// Junctions with another control than as built.
+    built_junctions: Vec<junction_type::BuiltJunction>,
     pub time: f64,
     pub tick: u64,
     pub seed: u64,
@@ -199,6 +219,23 @@ pub struct Simulation {
     zone_limits: Vec<(LinkId, f64)>,
     /// Share of trucks that double-park for a delivery.
     kerb_share: f64,
+    /// The pedestrian flows bring people (`set_walks`).
+    pub(crate) walks_on: bool,
+    /// No free pedestrian id is below this one.
+    pub(crate) free_ped_from: usize,
+    /// Paths of the walks so far, by (start, end); the walk graph is fixed.
+    pub(crate) walk_paths: crate::rng::FastMap<(usize, usize), Option<Vec<usize>>>,
+    /// Where people avoid each other (None: everywhere).
+    pub(crate) ped_detail: Option<(Vec2, Vec2)>,
+    /// Share of cars that stop in the kerb lane for passengers.
+    passenger_share: f64,
+    /// Emergency vehicles in this step (see `sim::emergency`).
+    pub(crate) sirens: Vec<emergency::Siren>,
+    any_emergency: bool,
+    /// Charge to drive into the area (see `set_road_charge`).
+    road_charge: Option<crate::demand::RoadCharge>,
+    /// Addresses of passengers: links with the sum of the weights up to each.
+    addresses: Vec<(LinkId, f64)>,
     /// Incidents and trucks on their delivery stop (with `occ`).
     blockers: Vec<blockers::Blocker>,
     /// Lanes with an incident close to their start.
@@ -269,11 +306,23 @@ impl Simulation {
             base_link_limits: Vec::new(),
             zone_limits: Vec::new(),
             kerb_share: 0.0,
+            walks_on: true,
+            free_ped_from: 0,
+            walk_paths: Default::default(),
+            ped_detail: None,
+            passenger_share: 0.0,
+            road_charge: None,
+            sirens: Vec::new(),
+            any_emergency: false,
+            addresses: Vec::new(),
             blockers: Vec::new(),
             entry_blocked: Vec::new(),
             reach,
             params,
             signals,
+            built_signals: Vec::new(),
+            near_misses: None,
+            built_junctions: Vec::new(),
             time: 0.0,
             tick: 0,
             seed,
@@ -384,7 +433,7 @@ impl Simulation {
     /// `add_ped_flow`) that run at `t`.
     pub fn base_demand_at(&self, t: f64) -> (f64, f64) {
         let active = |start: f64, end: f64| start <= t && t < end;
-        let veh: f64 = self.flows.iter().filter(|f| active(f.start, f.end)).map(|f| f.rate * 3600.0).sum();
+        let veh: f64 = self.flows.iter().filter(|f| active(f.start, f.end)).map(|f| f.rate * self.charge_factor(f) * 3600.0).sum();
         let peds: f64 = self.ped_flows.iter().filter(|f| active(f.3, f.4)).map(|f| f.2 * 3600.0).sum();
         (veh, peds)
     }
@@ -392,7 +441,7 @@ impl Simulation {
     /// Poisson flow of vehicles (veh/h) between start and end time.
     pub fn add_flow(&mut self, class: VehicleClass, origin: LinkId, dest: LinkId, veh_per_hour: f64, start: f64, end: f64) {
         let id = self.flows.len() as u64;
-        self.flows.push(Flow { origin, dest, class, rate: veh_per_hour / 3600.0, start, end, id });
+        self.flows.push(Flow { origin, dest, class, rate: veh_per_hour / 3600.0, start, end, id, charged: false });
     }
 
     pub fn add_stop(&mut self, name: &str, lane: LaneId, pos: f64, bay: bool) -> StopId {
@@ -423,7 +472,7 @@ impl Simulation {
     pub fn dispatch(&mut self, line: LineId) {
         let l = &self.lines[line];
         let origin = l.route[0];
-        self.spawn_queue[origin].push_back(SpawnReq { class: l.class, route: l.route.clone(), line: Some(line) });
+        self.spawn_queue[origin].push_back(SpawnReq { class: l.class, route: l.route.clone(), line: Some(line), via: None });
     }
 
     // ------------------------------------------------------------------
@@ -437,6 +486,7 @@ impl Simulation {
         self.drift_desired_speeds(dt);
         self.rebuild_occupancy();
         self.update_plans();
+        self.update_sirens();
         self.build_crossing_occ();
         self.update_signals(dt);
         self.update_peds(dt);
@@ -460,6 +510,7 @@ impl Simulation {
         let t = self.time;
         self.rail.step(dt, t, &self.params, self.seed);
         self.safety_check();
+        self.find_near_misses();
         self.time += dt;
         self.tick += 1;
         if self.tick.is_multiple_of(FADE_TICKS) {
@@ -539,7 +590,7 @@ impl Simulation {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, f.id, self.tick]);
-            let n = rng.poisson(f.rate * factor * dt);
+            let n = rng.poisson(f.rate * self.charge_factor(&f) * factor * dt);
             for _ in 0..n {
                 self.queue_trip(f.class, f.origin, f.dest);
             }
@@ -547,7 +598,7 @@ impl Simulation {
         // Pedestrian flows.
         for i in 0..self.ped_flows.len() {
             let (a, b, rate, start, end) = self.ped_flows[i];
-            if self.time < start || self.time >= end {
+            if !self.walks_on || self.time < start || self.time >= end {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, 1_000_000 + i as u64, self.tick]);
@@ -569,10 +620,23 @@ impl Simulation {
         }
     }
 
+    /// Route from one link to another, by way of link `via` if any.
+    pub(crate) fn route_over(&self, m: ModeMask, from: LinkId, via: Option<LinkId>, to: LinkId, key: u64) -> Option<Vec<LinkId>> {
+        let find = |a: LinkId, b: LinkId| route(&self.net, &self.travel_times, &self.params.routing, m, a, b, self.seed, key);
+        let Some(via) = via.filter(|&w| w != from && w != to) else { return find(from, to) };
+        let mut r = find(from, via)?;
+        r.extend(&find(via, to)?[1..]);
+        Some(r)
+    }
+
     fn queue_trip(&mut self, class: VehicleClass, origin: LinkId, dest: LinkId) {
         let key = self.next_key;
-        match route(&self.net, &self.travel_times, &self.params.routing, class.mask(), origin, dest, self.seed, key) {
-            Some(r) => self.spawn_queue[origin].push_back(SpawnReq { class, route: r, line: None }),
+        // Some cars go to an address on the way (see `kerb`).
+        let via = self.address_for(class, key).filter(|&a| a != origin && a != dest);
+        let by_address = via.and_then(|_| self.route_over(class.mask(), origin, via, dest, key));
+        let via = via.filter(|_| by_address.is_some());
+        match by_address.or_else(|| self.route_over(class.mask(), origin, None, dest, key)) {
+            Some(r) => self.spawn_queue[origin].push_back(SpawnReq { class, route: r, line: None, via }),
             None => self.stats.unroutable += 1,
         }
         self.next_key += 1;
@@ -674,7 +738,7 @@ impl Simulation {
         self.stats.spawned += 1;
         let pn = self.next_on_route(id, lane, 0);
         self.vehicles[id].plan_next = pn;
-        self.plan_delivery(id);
+        self.plan_delivery(id, req.via);
         self.push_occ(id);
     }
 
@@ -717,6 +781,11 @@ impl Simulation {
             let spacing = self.net.lane_spacing(from, v.lane);
             let e = Occ { pos: self.net.map_pos(v.lane, v.s, from), lat: v.lat + v.lc_side * spacing, main: false, ..base };
             self.occ[from].push(e);
+        } else if let Some(q) = v.oncoming {
+            // Its lane runs the other way: the front is the far end.
+            let rear = self.net.map_pos(v.lane, v.s, q);
+            let e = Occ { pos: rear + v.driver.length, main: false, v: 0.0, a: 0.0, ..self.occ_beside(base, v.lane, q) };
+            self.occ[q].push(e);
         } else if v.class.is_micro() {
             // A rider whose body sticks out of its lane (two riders side by
             // side in a narrow cycle lane) is also in the neighbour lane on
@@ -827,6 +896,9 @@ impl Simulation {
 
     /// Lateral overlap test between a vehicle and an occupancy entry.
     pub(crate) fn lat_overlap(&self, me: &Vehicle, my_lat: f64, o: &Occ) -> bool {
+        if let Some(touch) = self.siren_overlap(me, my_lat, o) {
+            return touch;
+        }
         // Two motor vehicles in one lane always interact: a car that has begun a
         // lane change is committed to the target lane (MOBIL assumes the new
         // follower reacts at once), and its shadow stays in the old lane until
@@ -1579,6 +1651,9 @@ impl Simulation {
                 }
             }
         }
+        if !self.sirens.is_empty() {
+            a = self.siren_accel(id, a);
+        }
         a
     }
 
@@ -1642,7 +1717,11 @@ impl Simulation {
                 v.lane = next;
                 let was_changing = v.lc_from.take().is_some();
                 v.lc_aborted = false;
-                if !v.class.is_micro() {
+                self.vehicles[id].oncoming = None;
+                let v = &mut self.vehicles[id];
+                if v.emergency || v.aside.is_some() {
+                    // It moves back to its lane on the way (`lateral_update`).
+                } else if !v.class.is_micro() {
                     v.lat = 0.0;
                 } else {
                     // The body moves into the new lane: always for a rider
@@ -1811,10 +1890,13 @@ impl Simulation {
         let v = &self.vehicles[id];
         let m = v.class.mask();
         let dest = *v.route.last().unwrap();
+        let stop = v.stop_ahead();
         let key = hash_words(&[v.agent_key, self.tick, 0x5752]);
         let mut best: Option<(f64, Vec<LinkId>)> = None;
         for &nl in links {
-            let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, m, nl, dest, self.seed, key) else { continue };
+            // Still by way of its stop, if there is a way.
+            let by_stop = stop.and_then(|_| self.route_over(m, nl, stop, dest, key));
+            let Some(r) = by_stop.or_else(|| self.route_over(m, nl, None, dest, key)) else { continue };
             let cost: f64 = r.iter().map(|&l| self.travel_times.ema[l]).sum();
             if best.as_ref().is_none_or(|(c, _)| cost < *c) {
                 best = Some((cost, r));
@@ -1846,7 +1928,7 @@ impl Simulation {
         let cur = v.current_link();
         let dest = *v.route.last().unwrap();
         let key = hash_words(&[v.agent_key, self.tick]);
-        if let Some(r) = route(&self.net, &self.travel_times, &self.params.routing, v.class.mask(), cur, dest, self.seed, key) {
+        if let Some(r) = self.route_over(v.class.mask(), cur, v.stop_ahead(), dest, key) {
             self.vehicles[id].set_route(r);
         }
     }
@@ -1870,7 +1952,7 @@ impl Simulation {
         self.next_key += 1;
         let mut rng = SplitMix64::keyed(&[self.seed, stream::SPAWN_PARAMS, key]);
         let driver = Driver::sample(class, &self.params, &mut rng);
-        self.insert_vehicle(SpawnReq { class, route, line: None }, driver, lane, v, key);
+        self.insert_vehicle(SpawnReq { class, route, line: None, via: None }, driver, lane, v, key);
         let id = self.vehicles.iter().rposition(|x| x.alive && x.agent_key == key).unwrap();
         self.vehicles[id].s = s.max(self.vehicles[id].driver.length);
         self.rebuild_occupancy();

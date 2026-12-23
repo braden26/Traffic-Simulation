@@ -280,6 +280,13 @@ impl Polyline {
 
     /// Closest point: returns (arc length s, signed lateral offset, positive left).
     pub fn project(&self, p: Vec2) -> (f64, f64) {
+        // Most lines (sidewalks, crossings, straight lanes) are one segment.
+        if let [a, b] = self.pts[..] {
+            let ab = b - a;
+            let len2 = ab.length_sq();
+            let t = if len2 > 0.0 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            return (t * len2.sqrt(), ab.normalized().cross(p - a));
+        }
         self.project_in(p, 0.0, f64::INFINITY)
     }
 
@@ -301,6 +308,7 @@ impl Polyline {
     fn project_in(&self, p: Vec2, lo: f64, hi: f64) -> (f64, f64) {
         let mut best = (f64::NAN, f64::NAN);
         let mut best_d2 = f64::INFINITY;
+        let mut seg = usize::MAX;
         for i in 0..self.pts.len() - 1 {
             if self.cum[i + 1] < lo || self.cum[i] > hi {
                 continue;
@@ -314,9 +322,13 @@ impl Polyline {
             let d2 = (p - q).length_sq();
             if d2 < best_d2 {
                 best_d2 = d2;
-                let lat = ab.normalized().cross(p - a);
-                best = (self.cum[i] + t * len2.sqrt(), lat);
+                best.0 = self.cum[i] + t * len2.sqrt();
+                seg = i;
             }
+        }
+        if seg != usize::MAX {
+            let a = self.pts[seg];
+            best.1 = (self.pts[seg + 1] - a).normalized().cross(p - a);
         }
         best
     }
