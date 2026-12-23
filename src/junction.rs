@@ -19,6 +19,7 @@
 //! Section 3.3, "oldest wait goes first").
 
 use crate::car_following::time_to_cover;
+use crate::lane_sim::QUEUE_SPEED;
 use crate::network::{ConflictKind, CrossingControl, LaneId, NodeControl, PathRef, Sign, Turn};
 use crate::rng::{keyed_u01, stream};
 use crate::signals::Aspect;
@@ -675,6 +676,7 @@ impl Simulation {
         // 4. Conflicts.
         let h = jp.conflict_headway;
         let has_token = self.token[node] == Some(id);
+        let slow_queue = control == NodeControl::Priority && v.v < QUEUE_SPEED;
         let mut t_c = gap.t_c * v.driver.tc_factor;
         if v.driver.heavy {
             t_c += if conn.major_lanes >= 2 { jp.heavy_tc_add_multi_lane } else { jp.heavy_tc_add_one_lane };
@@ -725,8 +727,10 @@ impl Simulation {
                         // one-lane street) starves the riders that merge
                         // beside them. (Not on a roundabout: a circulating
                         // vehicle that stops for an entrant blocks the ring.)
+                        // At a stop or yield sign only from a slow queue, and
+                        // only for a foe that has nobody else to wait for.
                         if k.kind == ConflictKind::Merge
-                            && control == NodeControl::Signal
+                            && (control == NodeControl::Signal || (slow_queue && self.only_merges(o)))
                             && !k.i_yield
                             && w.committed.is_none()
                             && w.v < 0.5
@@ -786,7 +790,7 @@ impl Simulation {
                         // Merge courtesy, my side: after a long wait a
                         // stopped, uncommitted priority foe lets me go next.
                         if k.kind == ConflictKind::Merge
-                            && control == NodeControl::Signal
+                            && (control == NodeControl::Signal || (control == NodeControl::Priority && self.only_merges(c)))
                             && w.v < 0.5
                             && self.vehicles[id].wait_time > MERGE_COURTESY_WAIT
                         {
@@ -819,6 +823,12 @@ impl Simulation {
             }
         }
         true
+    }
+
+    /// The drivers on connector `c` give way only to those that go into the
+    /// same lane (a near-side turn, a ramp), and cross no other path.
+    fn only_merges(&self, c: LaneId) -> bool {
+        self.net.lanes[c].conflicts.iter().all(|k| !k.i_yield || k.kind == ConflictKind::Merge || matches!(k.other, PathRef::Crossing(_)))
     }
 
     pub(crate) fn conflicts_with(&self, a: LaneId, b: LaneId) -> bool {

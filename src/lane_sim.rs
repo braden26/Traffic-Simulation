@@ -30,7 +30,7 @@ const CLAIM_TIME_GAP: f64 = 1.0;
 
 /// A follower slower than this (m/s) and closer than this (m) to a vehicle
 /// that changes in ahead of it is in a queue: it has let that vehicle in.
-const QUEUE_SPEED: f64 = 3.0;
+pub(crate) const QUEUE_SPEED: f64 = 3.0;
 const QUEUE_GAP: f64 = 10.0;
 
 impl Simulation {
