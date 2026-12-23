@@ -48,6 +48,15 @@ lanes, junction paths and sidewalks exactly as the core builds them.
   stops at that time; the others go on for 24 simulated hours. The slider
   does not change the scenario file.
 
+**Junctions** (in the side panel; on a phone, tap **Results**) shows for each
+junction, and for each road into it, the vehicles per hour, the mean delay,
+the level of service (HCM, A to F) and the longest queue. The worst junction
+is first; click one to see it and its roads. A run measures the recording
+time; a live run measures the last 10 minutes. A "+" after a queue means that
+it filled the road, so the true queue is longer. **Copy table** copies all
+values for a spreadsheet. `scenario summary` prints the same values. How they
+are measured: `crates/traffic-scenario/src/junctions.rs`.
+
 ## Check
 
 After each change the core checks the scenario in a background worker, so

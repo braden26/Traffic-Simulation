@@ -337,6 +337,12 @@ pub extern "C" fn tw_live_stats() -> u32 {
     live_out(|l| l.stats())
 }
 
+/// Output: delay and queues at each junction (`JunctionTable`).
+#[no_mangle]
+pub extern "C" fn tw_live_junctions() -> u32 {
+    live_out(|l| l.junctions())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,11 +8,24 @@ use traffic_sim::Params;
 use traffic_view_api::{round_frame, FrameView, NetworkView};
 
 use crate::format::Scenario;
+use crate::junctions::{JunctionMeter, JunctionReport};
 use crate::load::{load, Loaded, Problem};
 
 /// Flows without an end time send traffic for this long after the warm-up (s).
 /// It is the longest duration that the loader takes.
 pub const LIVE_DEMAND: f64 = 24.0 * 3600.0;
+
+/// The junction table of a live run covers the last so many seconds, so that
+/// it follows a change of the demand.
+pub const JUNCTION_WINDOW: f64 = 600.0;
+
+/// Delay and queues at the junctions.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct JunctionTable {
+    /// Seconds that the measures cover.
+    pub time: f64,
+    pub junctions: Vec<JunctionReport>,
+}
 
 /// State of the traffic now, and totals since the start.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -42,6 +55,8 @@ pub struct LiveStats {
 pub struct Live {
     pub run: Loaded,
     bridge: ViewBridge,
+    /// Starts after the warm-up.
+    meter: Option<JunctionMeter>,
 }
 
 impl Live {
@@ -55,7 +70,11 @@ impl Live {
         let mut run = load(&long, params)?;
         run.warnings = warnings;
         let bridge = ViewBridge::new(&run.sim);
-        Ok(Live { run, bridge })
+        Ok(Live {
+            run,
+            bridge,
+            meter: None,
+        })
     }
 
     /// Time to simulate before the first frame is of interest (s).
@@ -81,7 +100,17 @@ impl Live {
     pub fn advance(&mut self, seconds: f64) -> f64 {
         let until = self.run.sim.time + seconds.max(0.0);
         while self.run.sim.time < until - 1e-9 {
+            if self.meter.is_none() && self.run.sim.time >= self.run.warm_up - 1e-9 {
+                self.meter = Some(JunctionMeter::new(
+                    &self.run.sim,
+                    &self.run.links,
+                    Some(JUNCTION_WINDOW),
+                ));
+            }
             self.run.step();
+            if let Some(m) = &mut self.meter {
+                m.step(&self.run.sim);
+            }
         }
         self.run.sim.time
     }
@@ -91,6 +120,15 @@ impl Live {
         let mut f = self.bridge.frame(&self.run.sim);
         round_frame(&mut f);
         f
+    }
+
+    /// Delay and queues at each junction in the last [`JUNCTION_WINDOW`].
+    pub fn junctions(&self) -> JunctionTable {
+        let m = self.meter.as_ref();
+        JunctionTable {
+            time: m.map_or(0.0, |m| m.time_measured()),
+            junctions: m.map(|m| m.report(&self.run.sim)).unwrap_or_default(),
+        }
     }
 
     pub fn stats(&self) -> LiveStats {

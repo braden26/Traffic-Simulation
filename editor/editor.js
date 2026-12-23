@@ -2071,6 +2071,8 @@
         `mean trip ${s.mean_travel_time.toFixed(0)} s, ${s.overlap_faults} overlap faults · simulated in ${((performance.now() - t0) / 1000).toFixed(1)} s`;
       showPlay(true);
       window.trafficViewer.load(lastRecording, fileName() + ".jsonl");
+      table.open = null;
+      showJunctions(s.junctions, S.duration);
     };
     worker.onerror = (e) => { stopWorker(); toast("Run failed: " + e.message, 8000); };
     const text = snapshot();
@@ -2090,7 +2092,7 @@
   const live = { worker: null, on: false, playing: false, shown: 0, last: 0, waiting: 0, ts: null, okAt: 0, behind: false };
   function liveWorkerSource() {
     return `
-    let x = null;
+    let x = null, next = 0; // next: time of the next junction table
     const need = (code) => { if (code !== 0) throw new Error("no live run (" + code + ")"); return out(x); };
     const state = () => ({ frame: need(x.tw_live_frame()), stats: need(x.tw_live_stats()) });
     // Messages that arrive while the module starts wait for it.
@@ -2109,8 +2111,9 @@
         } else if (m.cmd === "demand") {
           x.tw_live_demand(m.scale);
         } else if (m.cmd === "step") {
-          x.tw_live_advance(m.seconds);
-          postMessage({ kind: "frame", ...state() });
+          const t = x.tw_live_advance(m.seconds);
+          postMessage({ kind: "frame", ...state(), junctions: t >= next ? need(x.tw_live_junctions()) : null });
+          if (t >= next) next = t + 5;
         }
       } catch (e) { postMessage({ kind: "error", message: fault(x, e) }); }
     }`;
@@ -2141,11 +2144,14 @@
         $("runBox").style.display = "none";
         showPlay(true, true);
         window.trafficViewer.liveStart(JSON.parse(m.network), f, S.name || "Scenario", { keep: 600 });
+        table.open = null;
+        showJunctions([], 0);
         Object.assign(live, { on: true, playing: true, shown: f.t, waiting: 0, ts: null, okAt: performance.now(), behind: false });
         requestAnimationFrame(liveTick);
       } else {
         live.waiting--;
         window.trafficViewer.livePush(f);
+        if (m.junctions) { const j = JSON.parse(m.junctions); showJunctions(j.junctions, j.time); }
       }
       live.last = f.t;
       showLiveStats(JSON.parse(m.stats));
@@ -2195,6 +2201,56 @@
     $("liveStats").innerHTML = "";
     for (const [k, v] of rows) $("liveStats").append(h("tr", {}, h("td", {}, k), h("td", { class: k === "Safety faults" && v ? "bad" : "" }, String(v))));
   }
+  // ------------------------------------------------------------ junction table
+  const LEVEL_COLOUR = { A: "#5ad17a", B: "#a0e05a", C: "#f2e14e", D: "#f2c14e", E: "#ff9d4d", F: "#ff5a5a" };
+  // The junctions of the core, worst delay first. (The scenario cannot change
+  // while it plays, so `node` is an index in S.nodes.)
+  const table = { list: [], open: null };
+  function showJunctions(list, seconds) {
+    table.list = list.slice().sort((a, b) => (b.delay || 0) - (a.delay || 0) || a.node - b.node);
+    $("junctionInfo").textContent = !list.length && seconds ? "This scenario has no junctions."
+      : !seconds ? "The first results come after some seconds."
+      : `${seconds >= 120 ? Math.round(seconds / 60) + " minutes" : Math.round(seconds) + " s"} measured. Delay: seconds lost for each vehicle. Queue: the longest one. Level: A (good) to F (HCM).`;
+    drawJunctions();
+  }
+  function junctionCells(m, full) {
+    const lv = h("span", { class: "los" }, m.level || "–");
+    if (m.level) lv.style.background = LEVEL_COLOUR[m.level];
+    else lv.style.color = "inherit";
+    return [h("td", {}, String(Math.round(m.vehicles_per_hour))), h("td", {}, m.delay == null ? "–" : m.delay.toFixed(0)), h("td", {}, lv),
+      h("td", full ? { class: "bad", title: "The queue filled the road, so the true queue is longer." } : {}, m.queue_max.toFixed(0) + (full ? "+" : ""))];
+  }
+  function drawJunctions() {
+    const box = $("junctionTable");
+    // The table is drawn again while the focus can be on one of its buttons.
+    const focus = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.node : undefined;
+    box.innerHTML = "";
+    $("junctionCopy").disabled = !table.list.length;
+    if (!table.list.length) return;
+    box.append(h("tr", {}, h("th", {}, "Node"), h("th", {}, "Veh/h"), h("th", {}, "Delay s"), h("th", {}, "Level"), h("th", {}, "Queue m")));
+    for (const j of table.list) {
+      const n = S.nodes[j.node], open = table.open === j.node;
+      const b = h("button", { "data-node": j.node, "aria-expanded": String(open), title: "Show this junction and its roads", onclick: () => {
+        table.open = open ? null : j.node;
+        if (!open) window.trafficViewer.lookAt(n.x, n.y, 6);
+        drawJunctions();
+      } }, (open ? "▾ " : "▸ ") + n.id);
+      box.append(h("tr", {}, h("td", {}, b), ...junctionCells(j, j.approaches.some((a) => a.full))));
+      if (open) for (const a of j.approaches) box.append(h("tr", { class: "road" }, h("td", {}, "from " + refName(a.road)), ...junctionCells(a, a.full)));
+      if (focus === String(j.node)) b.focus();
+    }
+  }
+  function junctionText() {
+    const line = (node, road, m) => [node, road, m.vehicles, m.vehicles_per_hour, m.delay == null ? "" : m.delay, m.level || "", m.queue_mean, m.queue_max].join("\t");
+    const out = [["Node", "Road", "Vehicles", "Vehicles/h", "Mean delay (s)", "Level", "Mean queue (vehicles)", "Longest queue (m)"].join("\t")];
+    for (const j of table.list) {
+      const id = S.nodes[j.node].id;
+      out.push(line(id, "all", j));
+      for (const a of j.approaches) out.push(line(id, refName(a.road), a));
+    }
+    return out.join("\n") + "\n";
+  }
+
   function setLiveDemand() {
     const v = +$("liveScale").value;
     $("liveScaleOut").textContent = v.toFixed(2) + " ×";
@@ -2214,11 +2270,13 @@
   const playing = () => $("play").style.display === "grid";
 
   // ------------------------------------------------------------ wiring
+  function copyText(t, done, other = "") {
+    Promise.resolve().then(() => navigator.clipboard.writeText(t)).then(() => toast(done), () => toast(("Copy was refused by the browser. " + other).trim()));
+  }
   // No confirm dialog (sandboxed pages refuse it): Undo brings the old scenario back.
   $("newBtn").onclick = () => { edit(() => { S = emptyScenario(); sel = null; draft = null; }); fit(); toast("New scenario. Undo brings back the previous one."); };
   $("copyBtn").onclick = () => {
-    const t = JSON.stringify(S, null, 2) + "\n";
-    Promise.resolve().then(() => navigator.clipboard.writeText(t)).then(() => toast("Scenario JSON copied."), () => toast("Copy was refused by the browser. Use Save."));
+    copyText(JSON.stringify(S, null, 2) + "\n", "Scenario JSON copied.", "Use Save.");
   };
   $("edOpen").onclick = () => $("edFile").click();
   $("edFile").onchange = () => { const f = $("edFile").files[0]; if (f) f.text().then((t) => openText(t, f.name)); $("edFile").value = ""; };
@@ -2238,6 +2296,12 @@
   $("runBtn").onclick = run;
   $("liveBtn").onclick = runLive;
   $("liveRestart").onclick = runLive;
+  $("junctionCopy").onclick = () => copyText(junctionText(), "Junction table copied.");
+  $("resultsBtn").onclick = () => {
+    const on = $("play").classList.toggle("results");
+    $("resultsBtn").setAttribute("aria-pressed", String(on));
+    window.dispatchEvent(new Event("resize")); // the map gets another size
+  };
   $("liveScale").oninput = setLiveDemand;
   $("goLive").onclick = () => { live.shown = live.last; live.playing = true; };
   // The viewer owns these controls; in a live run they work on the live time.
@@ -2329,6 +2393,7 @@
     setDrawMode: (v) => setDrawMode(v),
     get draft() { return draft; },
     runLive,
+    junctionText,
     get live() { return { on: live.on, playing: live.playing, shown: live.shown, last: live.last }; },
     // Internals for editor/test/editor.test.js.
     internals: { LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
