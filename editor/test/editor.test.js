@@ -779,6 +779,91 @@ check("road tool: a bridge that is too short or too low is refused; an end in th
   E.set("level", "ground");
 });
 
+check("grid tool: blocks, avenues and outer ends; it joins the streets that are there", () => {
+  const E = start();
+  E.scenario = { nodes: [], roads: [] };
+  E.setDrawMode("grid");
+  E.lookAt(0, 0, 1);
+  E.setTool("grid");
+  E.click(0, 0); // 3 x 3 blocks of 120 m
+  let S = E.scenario;
+  assert.strictEqual(S.nodes.length, 16 + 16);
+  assert.strictEqual(S.roads.length, 24 + 16);
+  assert.strictEqual(S.nodes.filter((q) => q.control === "signal").length, 12, "avenues on both sides of the grid");
+  if (core) eq(core.check(S).problems, []);
+  // A second grid beside it: its outer ends lie on the outer ends of the first one.
+  E.set("gridStub", 0);
+  E.click(480, 0);
+  S = E.scenario;
+  coreClean(S, "two grids");
+  // At an angle over the first one: junctions, no plain crossings.
+  E.undo(); E.undo();
+  E.set("gridX", 1); E.set("gridY", 1); E.set("gridAngle", 30);
+  E.click(0, 0); E.set("gridAngle", 0); E.set("gridW", 300); E.set("gridD", 40);
+  E.click(0, 0);
+  if (core) assert.ok(!core.check(E.scenario).problems.some((q) => q.message.includes("without a junction")));
+  for (const [k, v] of [["gridStub", 100], ["gridX", 3], ["gridY", 3], ["gridW", 120], ["gridD", 120]]) E.set(k, v);
+});
+
+check("area tool: move, copy, change all and delete; everything on the roads goes with them", () => {
+  const E = start();
+  E.scenario = example("crossroads.json");
+  E.setDrawMode("grid");
+  E.lookAt(0, 0, 0.7);
+  E.setTool("area");
+  const count = (S) => ["nodes", "roads", "flows", "vehicles", "stops", "lines", "pedestrian_flows", "rail_lines"].map((k) => S[k].length);
+  const one = count(E.scenario), before = JSON.stringify(E.scenario);
+  drag(E, [[-420, -300], [0, 0], [420, 300]]);
+  assert.strictEqual(E.internals.area.nodes.size, one[0]);
+  // Move all of it: the same results, at another place.
+  drag(E, [[100, 100], [130, 100], [151, 99]]);
+  assert.strictEqual(E.scenario.nodes[0].x, JSON.parse(before).nodes[0].x + 50);
+  coreClean(E.scenario, "a moved scenario");
+  E.undo();
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+  assert.strictEqual(E.internals.area, null, "an undo ends the selection");
+  // Copy.
+  drag(E, [[-420, -300], [0, 0], [420, 300]]);
+  key("Escape"); assert.strictEqual(E.internals.area, null);
+  drag(E, [[-420, -300], [0, 0], [420, 300]]);
+  E.internals.area.paste = true;
+  E.click(0, 700);
+  eq(count(E.scenario), one.map((k) => 2 * k));
+  coreClean(E.scenario, "a copy");
+  // The copy is selected: delete it.
+  key("Delete");
+  eq(count(E.scenario), one);
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
+check("area tool: a copy beside its original joins it", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.internals.edit(() => E.scenario.roads.push({ id: "r3", from: "b", to: "d", forward: [{ type: "road" }], backward: [{ type: "road" }] }));
+  E.setTool("area");
+  E.lookAt(100, 50, 1);
+  drag(E, [[-20, -20], [100, 50], [220, 120]]);
+  E.internals.area.paste = true;
+  E.click(300, 50);
+  assert.strictEqual(E.scenario.nodes.length, 4 + 2, "two nodes are shared");
+  assert.strictEqual(E.scenario.roads.length, 3 + 3);
+  coreClean(E.scenario, "a joined copy");
+});
+
+check("area tool: a new road type takes away only what cannot use it", () => {
+  const E = start();
+  E.scenario = { ...twoRoads(), vehicles: [{ class: "car", at: { road: "r1" }, pos: 0.5 }, { class: "bicycle", at: { road: "r1", dir: "backward" }, pos: 0.5 }],
+    flows: [{ class: "car", from: { road: "r2" }, to: { road: "r2" }, per_hour: 100 }], stops: [{ id: "s", at: { road: "r1" }, pos: 0.3 }] };
+  const I = E.internals;
+  I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[0], "bikes"), 0));
+  assert.strictEqual(E.scenario.vehicles[0].lane, 1, "the car leaves the cycle lane");
+  assert.strictEqual(E.scenario.stops[0].lane, 1);
+  coreClean(E.scenario, "a street with cycle lanes");
+  I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[0], "oneway"), 1, "the bicycle on the other side goes"));
+  I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[1], "track"), 1, "the car flow goes"));
+  coreClean(E.scenario, "a tram track");
+});
+
 check("keys do not change the scenario while a node is dragged", () => {
   const E = start();
   E.scenario = twoRoads();

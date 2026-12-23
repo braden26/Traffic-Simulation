@@ -41,6 +41,8 @@
     { id: "select", key: "v", icon: "↖", name: "Select", hint: "Click to select. Drag a node, a bend point or an agent to move it. Drag empty space to pan." },
     { id: "road", key: "r", icon: "═", name: "Road", hint: "Click a node to start a street, then click where it ends. Drag to move the camera. Esc cancels. G switches grid snap and free form." },
     { id: "roundabout", key: "o", icon: "⟳", name: "Roundabout", short: "Ring", hint: "Click a junction to change it into a roundabout. Or click a road or empty ground: the new roundabout has free ends for more streets." },
+    { id: "grid", key: "b", icon: "▦", name: "Street grid", short: "Grid", hint: "Click to make a grid of streets with its middle there. Its nodes join streets that are already there." },
+    { id: "area", key: "a", icon: "⬚", name: "Area", hint: "Drag a box around roads and nodes. Then drag inside the box to move them, or copy, delete or change them all. Two fingers or the right mouse button move the camera." },
     { id: "vehicle", key: "c", icon: "🚗", name: "Vehicle", hint: "Click a lane to place a vehicle (front at the click point, facing the lane direction)." },
     { id: "flow", key: "d", icon: "⇢", name: "Flow", hint: "Click the lane side where vehicles enter, then the lane side where they leave." },
     { id: "ped", key: "p", icon: "🚶", name: "Walk", hint: "Click a start point near a sidewalk, then an end point. Pedestrians walk between them." },
@@ -72,6 +74,7 @@
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
     prate: 120, ptrip: false, lclass: "bus", headway: 300, ldemand: 240,
     drawMode: "grid", snapCells: 4, ringRadius: 40, ringLegs: 4, ringTrucks: true,
+    gridX: 3, gridY: 3, gridW: 120, gridD: 120, gridStub: 100, gridAngle: 0, gridMain: 3, gridControl: "auto",
     level: "ground", height: 5, stayUp: false,
   };
   const CELL = 5; // grid cell (m)
@@ -160,6 +163,7 @@
   let checkTimer = null;
   function changed() {
     geoGen++;
+    if (!keepArea) area = null;
     const text = snapshot();
     try { localStorage.setItem(STORE_KEY, text); } catch (e) { /* private mode */ }
     // The problems shown are for an older scenario until the next check ends.
@@ -934,6 +938,269 @@
     return plan;
   }
 
+  // ------------------------------------------------------------ insert many roads
+  // Put nodes and roads into the scenario (a street grid, a copy). A new node
+  // on an old node or on an old road of the same height joins it, and new
+  // roads get junctions where they cross old ones. `nodes` are node objects
+  // with the ids that `roads` use. Returns maps from these ids to the new ids
+  // (null for a road: that street was there before) and the new roads.
+  const JOIN_NEAR = 2; // m
+  function insertRoads(nodes, roads) {
+    const nodeOf = new Map(), roadOf = new Map();
+    let joined = 0;
+    const old = S.nodes.length;
+    for (const q of nodes) {
+      const p = V(q.x, q.y), near = (z) => Math.abs(z - (q.z || 0)) < 1;
+      let n = S.nodes.find((o, i) => i < old && near(o.z || 0) && dist(p, V(o.x, o.y)) < JOIN_NEAR);
+      if (!n) {
+        const i = S.roads.findIndex((r) => {
+          const g = geo(r);
+          if (!g || boxDist(g.box, p) > JOIN_NEAR) return false;
+          const at = project(g.pts, p);
+          return at.d < JOIN_NEAR && near(heightAt(r, at.s));
+        });
+        if (i >= 0) n = splitRoad(i, p);
+      }
+      if (n) joined++;
+      else {
+        const { id, ...rest } = q;
+        n = addNode(p);
+        Object.assign(n, rest, { x: n.x, y: n.y });
+      }
+      nodeOf.set(q.id, n.id);
+    }
+    const straight = (r) => !(r.shape && r.shape.length);
+    const pair = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+    const pairs = new Set(S.roads.filter(straight).map((r) => pair(r.from, r.to)));
+    const added = [];
+    for (const q of roads) {
+      const from = nodeOf.get(q.from), to = nodeOf.get(q.to);
+      if (from === to || (straight(q) && pairs.has(pair(from, to)))) { roadOf.set(q.id, null); continue; }
+      const r = { ...JSON.parse(JSON.stringify(q)), id: newId("r", S.roads), from, to };
+      S.roads.push(r);
+      added.push(r);
+      roadOf.set(q.id, r.id);
+    }
+    return { nodeOf, roadOf, added, joined };
+  }
+  // Junctions where these new roads cross others (after everything that uses their ids is in).
+  function joinAll(added) {
+    let made = 0;
+    for (const r of added) { const k = joinCrossings(r); if (typeof k === "number") made += k; }
+    return made;
+  }
+
+  // ------------------------------------------------------------ street grid
+  function gridAt(c) {
+    const nx = opt.gridX, ny = opt.gridY, w = opt.gridW, d = opt.gridD, a = (opt.gridAngle * Math.PI) / 180;
+    const ux = unit(a), uy = V(-ux.y, ux.x);
+    const at = (x, y) => add(c, add(mul(ux, x - (nx * w) / 2), mul(uy, y - (ny * d) / 2)));
+    const main = (k) => opt.gridMain > 0 && k % opt.gridMain === 0;
+    const nodes = [], roads = [];
+    const put = (id, p, control, crossings) => nodes.push({ id, x: p.x, y: p.y, control, crossings });
+    const street = (from, to, big) => {
+      const { forward, backward, sidewalk, priority } = templateLanes(big ? "avenue" : opt.template);
+      roads.push({ id: "g" + roads.length, from, to, forward, backward, priority, sidewalk });
+    };
+    const walks = TEMPLATES[opt.template].sidewalk > 0;
+    for (let i = 0; i <= nx; i++) for (let j = 0; j <= ny; j++) {
+      const control = opt.gridControl !== "auto" ? opt.gridControl : main(i) || main(j) ? "signal" : "all_way_stop";
+      put(`${i},${j}`, at(i * w, j * d), control, !walks ? "none" : control === "signal" ? "signal" : "zebra");
+      if (i) street(`${i - 1},${j}`, `${i},${j}`, main(j));
+      if (j) street(`${i},${j - 1}`, `${i},${j}`, main(i));
+    }
+    if (opt.gridStub > 0) {
+      const e = opt.gridStub;
+      const stub = (id, on, x, y, big) => { put(id, at(x, y), "priority", "none"); street(id, on, big); };
+      for (let j = 0; j <= ny; j++) { stub("w" + j, `0,${j}`, -e, j * d, main(j)); stub("e" + j, `${nx},${j}`, nx * w + e, j * d, main(j)); }
+      for (let i = 0; i <= nx; i++) { stub("s" + i, `${i},0`, i * w, -e, main(i)); stub("n" + i, `${i},${ny}`, i * w, ny * d + e, main(i)); }
+    }
+    return { nodes, roads };
+  }
+  function clickGrid(w) {
+    const { nodes, roads } = gridAt(snapPt(w));
+    edit(() => {
+      const { added, joined } = insertRoads(nodes, roads);
+      const made = joinAll(added);
+      sel = null;
+      toast(`Made ${added.length} streets.` + (joined + made ? ` ${joined + made} junction${joined + made > 1 ? "s" : ""} with the streets that were there.` : ""));
+    });
+  }
+
+  // ------------------------------------------------------------ area selection
+  // { rect, nodes: Set of ids, shapes: [road id, k], peds: [{type, i, end}], rail: [i, k], paste }.
+  // It lasts until the next change that does not come from the Area tool.
+  let area = null, keepArea = false;
+  const inRect = (q, p) => p.x >= q.x0 && p.x <= q.x1 && p.y >= q.y0 && p.y <= q.y1;
+  const rectOf = (a, b) => ({ x0: Math.min(a.x, b.x), y0: Math.min(a.y, b.y), x1: Math.max(a.x, b.x), y1: Math.max(a.y, b.y) });
+  function selectArea(rect) {
+    const nodes = new Set(S.nodes.filter((n) => inRect(rect, n)).map((n) => n.id));
+    const shapes = [], peds = [], rail = [];
+    for (const r of S.roads) {
+      const whole = nodes.has(r.from) && nodes.has(r.to);
+      (r.shape || []).forEach((q, k) => { if (whole || inRect(rect, P(q))) shapes.push([r.id, k]); });
+    }
+    for (const type of ["pedflow", "pedtrip"]) listOf(type).forEach((o, i) => { for (const end of ["from", "to"]) if (inRect(rect, P(o[end]))) peds.push({ type, i, end }); });
+    S.rail_lines.forEach((l, i) => l.points.forEach((q, k) => { if (inRect(rect, P(q))) rail.push([i, k]); }));
+    area = nodes.size + shapes.length + peds.length + rail.length ? { rect, nodes, shapes, peds, rail, paste: false } : null;
+    if (!area) toast("There is nothing in this area.");
+  }
+  const areaRoads = () => S.roads.filter((r) => area.nodes.has(r.from) && area.nodes.has(r.to));
+  function editArea(fn) {
+    keepArea = true;
+    try { edit(fn); } finally { keepArea = false; }
+    renderSide(); draw();
+  }
+  // Everything of the area at its old place plus (dx, dy); `was` = areaPlaces() at the start.
+  function areaPlaces() {
+    return {
+      rect: area.rect,
+      nodes: [...area.nodes].map((id) => { const n = nodeById(id); return [n, n.x, n.y]; }),
+      points: [
+        ...area.shapes.map(([id, k]) => [roadById(id).shape, k]),
+        ...area.rail.map(([i, k]) => [S.rail_lines[i].points, k]),
+        ...area.peds.map((e) => [objectOf(e), e.end]),
+      ].map(([list, k]) => [list, k, list[k]]),
+    };
+  }
+  function moveArea(was, dx, dy) {
+    for (const [n, x, y] of was.nodes) { n.x = round(x + dx); n.y = round(y + dy); }
+    for (const [list, k, q] of was.points) list[k] = [round(q[0] + dx), round(q[1] + dy)];
+    const r = was.rect;
+    area.rect = { x0: r.x0 + dx, y0: r.y0 + dy, x1: r.x1 + dx, y1: r.y1 + dy };
+  }
+  function snapMove(d) {
+    const s = (v) => (opt.drawMode === "free" ? v : Math.round(v / CELL) * CELL);
+    return V(s(d.x), s(d.y));
+  }
+  // Put a copy of the area with its middle at c.
+  function pasteArea(c) {
+    const a = area, r = a.rect;
+    const d = snapMove(sub(c, V((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)));
+    const shift = (q) => [round(q[0] + d.x), round(q[1] + d.y)];
+    const clone = (o) => JSON.parse(JSON.stringify(o));
+    const roads = areaRoads(), ids = new Set(roads.map((q) => q.id));
+    const has = (ref) => !ref || ids.has(ref.road);
+    // Take the copy first: the insert can split roads of the area.
+    const take = {
+      nodes: S.nodes.filter((n) => a.nodes.has(n.id)).map((n) => ({ ...clone(n), x: n.x + d.x, y: n.y + d.y })),
+      roads: roads.map((q) => { const o = clone(q); if (o.shape) o.shape = o.shape.map(shift); return o; }),
+      flows: clone(S.flows.filter((f) => has(f.from) && has(f.to))),
+      trips: clone(S.trips.filter((f) => has(f.from) && has(f.to))),
+      vehicles: clone(S.vehicles.filter((v) => has(v.at) && has(v.to))),
+      stops: clone(S.stops.filter((st) => has(st.at))),
+      lines: clone(S.lines.filter((l) => l.route.length && l.route.every(has))),
+      peds: ["pedflow", "pedtrip"].map((type) => clone(listOf(type).filter((_, i) => a.peds.filter((e) => e.type === type && e.i === i).length === 2))),
+      rail: clone(S.rail_lines.filter((l, i) => a.rail.filter((e) => e[0] === i).length === l.points.length)),
+    };
+    editArea(() => {
+      const { roadOf, added, joined } = insertRoads(take.nodes, take.roads);
+      // What stands on a street that was there before is not put there twice.
+      const ok = (...refs) => refs.every((x) => !x || roadOf.get(x.road));
+      const to = (x) => ({ ...x, road: roadOf.get(x.road) });
+      for (const k of ["flows", "trips"]) for (const f of take[k]) if (ok(f.from, f.to)) S[k].push({ ...f, from: to(f.from), to: to(f.to) });
+      for (const v of take.vehicles) if (ok(v.at, v.to)) { v.at = to(v.at); if (v.to) v.to = to(v.to); S.vehicles.push(v); }
+      const stopOf = new Map();
+      for (const st of take.stops) if (ok(st.at)) { const id = newId("s", S.stops); stopOf.set(st.id, id); S.stops.push({ ...st, id, at: to(st.at) }); }
+      for (const l of take.lines) if (ok(...l.route)) S.lines.push({ ...l, route: l.route.map(to), stops: l.stops.filter((x) => stopOf.has(x)).map((x) => stopOf.get(x)) });
+      take.peds.forEach((list, k) => { for (const o of list) S[k ? "pedestrian_trips" : "pedestrian_flows"].push({ ...o, from: shift(o.from), to: shift(o.to) }); });
+      for (const l of take.rail) S.rail_lines.push({ ...l, points: l.points.map(shift) });
+      const n = joined + joinAll(added);
+      toast(`Copied ${added.length} roads.` + (n ? ` ${n} junction${n > 1 ? "s" : ""} with the streets that were there.` : ""));
+      // The copy is the new area, so that it can be moved.
+      selectArea({ x0: r.x0 + d.x, y0: r.y0 + d.y, x1: r.x1 + d.x, y1: r.y1 + d.y });
+    });
+  }
+  function deleteArea() {
+    const n = area.nodes.size, whole = (type, i) => area.peds.filter((e) => e.type === type && e.i === i).length;
+    const before = area;
+    edit(() => {
+      let k = 0;
+      for (const r of S.roads.filter((q) => before.nodes.has(q.from) || before.nodes.has(q.to))) { deleteRoad(r.id); k++; }
+      S.nodes = S.nodes.filter((q) => !before.nodes.has(q.id));
+      S.pedestrian_flows = S.pedestrian_flows.filter((_, i) => !whole("pedflow", i));
+      S.pedestrian_trips = S.pedestrian_trips.filter((_, i) => !whole("pedtrip", i));
+      const gone = new Set(before.rail.map((e) => e[0]));
+      S.rail_lines = S.rail_lines.filter((_, i) => !gone.has(i));
+      sel = null;
+      toast(`Deleted ${n} nodes and ${k} roads. Undo brings them back.`);
+    });
+  }
+  function areaPanel() {
+    if (!area) return [];
+    const roads = areaRoads(), many = (n, s) => `${n} ${s}${n === 1 ? "" : "s"}`;
+    const choose = (label, options, fn) => row(label, selectEl("", [["", "Change all…"], ...options], (v) => { if (v) editArea(() => fn(v)); }));
+    const ends = new Map();
+    for (const r of S.roads) for (const id of [r.from, r.to]) ends.set(id, (ends.get(id) || 0) + 1);
+    const junctions = [...area.nodes].map(nodeById).filter((n) => ends.get(n.id) > 2 && n.control !== "roundabout");
+    return [
+      h("div", {}, `${many(area.nodes.size, "node")} and ${many(roads.length, "road")} in the area, ${many(junctions.length, "junction")}.`),
+      h("div", { class: "row" },
+        h("button", { onclick: () => { area.paste = !area.paste; renderSide(); draw(); } }, area.paste ? "Cancel the copy" : "Copy (Ctrl+C)"),
+        h("button", { class: "danger", onclick: deleteArea }, "Delete (Del)")),
+      area.paste ? h("div", { class: "warn" }, "Click where the copy goes. Nodes that meet a street join it.") : null,
+      choose("Road type", Object.entries(TEMPLATES).map(([k, v]) => [k, v.label]), (v) => {
+        const lost = roads.reduce((n, r) => n + setRoadType(r, v), 0);
+        if (lost) toast(`Removed ${lost} flows, vehicles, stops or lines that cannot use the new lanes.`, 5000);
+      }),
+      choose("Speed km/h", [20, 30, 40, 50, 60, 80, 100].map((v) => [String(v), String(v)]), (v) => { for (const r of roads) for (const l of [...r.forward, ...(r.backward || [])]) l.speed_kmh = +v; }),
+      choose("Junctions", [["priority", "Priority (signs)"], ["signal", "Traffic signals"], ["all_way_stop", "All-way stop"]], (v) => {
+        for (const n of junctions) { n.control = v; if (v !== "signal") { delete n.signal; if (n.crossings === "signal") n.crossings = "zebra"; } else if ((n.crossings || "none") !== "none") n.crossings = "signal"; }
+      }),
+      choose("Crossings", [["none", "None"], ["zebra", "Zebra, or with signals"]], (v) => { for (const n of junctions) n.crossings = v === "none" ? v : n.control === "signal" ? "signal" : "zebra"; }),
+    ].filter(Boolean);
+  }
+  // Give a road the lanes of a template. Vehicles, stops and flows that have
+  // no lane then go; returns their number.
+  function setRoadType(r, template) {
+    const t = templateLanes(template);
+    Object.assign(r, { forward: t.forward, backward: t.backward, priority: t.priority, sidewalk: t.sidewalk });
+    const fits = (ref, cls) => !ref || ref.road !== r.id || refAllows(ref, cls || "car");
+    const count = () => S.flows.length + S.trips.length + S.vehicles.length + S.stops.length + S.lines.length;
+    const n = count();
+    for (const k of ["flows", "trips"]) S[k] = S[k].filter((f) => fits(f.from, f.class) && fits(f.to, f.class));
+    const place = (o, cls) => {
+      if (o.at.road !== r.id) return true;
+      const lanes = lanesOf(o.at), k = Math.min(o.lane || 0, lanes.length - 1);
+      const lane = lanes.length && allows(lanes[k], cls) ? k : lanes.findIndex((l) => allows(l, cls));
+      if (lane >= 0) o.lane = lane;
+      return lane >= 0;
+    };
+    S.vehicles = S.vehicles.filter((v) => fits(v.to, v.class) && place(v, v.class || "car"));
+    S.lines = S.lines.filter((l) => l.route.every((ref) => fits(ref, l.class || "bus")));
+    S.stops = S.stops.filter((st) => place(st, (S.lines.find((l) => l.stops.includes(st.id)) || {}).class || "bus"));
+    const left = new Set(S.stops.map((st) => st.id));
+    for (const l of S.lines) l.stops = l.stops.filter((x) => left.has(x));
+    return n - count();
+  }
+  function drawArea() {
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "#5aa9ff";
+    const box = (q, fill) => {
+      const a = toScreen(V(q.x0, q.y1)), b = toScreen(V(q.x1, q.y0));
+      ctx.fillStyle = fill;
+      ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
+      ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+    };
+    ctx.setLineDash([6, 4]);
+    if (ptr && ptr.kind === "box" && hover) box(rectOf(ptr.world, hover), "rgba(90,169,255,.12)");
+    if (tool === "grid" && hover && !ptr) {
+      const { nodes, roads } = gridAt(snapPt(hover)), at = new Map(nodes.map((n) => [n.id, n]));
+      for (const r of roads) { path([at.get(r.from), at.get(r.to)]); ctx.stroke(); }
+    }
+    if (area) {
+      box(area.rect, area.paste ? "transparent" : "rgba(90,169,255,.1)");
+      ctx.setLineDash([]);
+      for (const id of area.nodes) { const n = nodeById(id), s = toScreen(n); ctx.beginPath(); ctx.arc(s.x, s.y, 7, 0, Math.PI * 2); ctx.stroke(); }
+      if (area.paste && hover) {
+        const r = area.rect, d = snapMove(sub(hover, V((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)));
+        ctx.globalAlpha = 0.7;
+        for (const q of areaRoads()) { path(roadPts(q).map((p) => add(p, d))); ctx.stroke(); }
+        ctx.globalAlpha = 1;
+      }
+    }
+    ctx.setLineDash([]);
+  }
+
   // Remove lane k of a road direction. Vehicles and stops stay on their lanes,
   // whose numbers change; those on the removed lane go to the next lane.
   function removeLane(r, side, k) {
@@ -1109,7 +1376,7 @@
 
   // ------------------------------------------------------------ tools: pointer
   let ptr = null; // active pointer gesture
-  const DRAGS = ["dragNode", "dragShape", "dragPed", "dragVehicle"];
+  const DRAGS = ["dragArea", "dragNode", "dragShape", "dragPed", "dragVehicle"];
   const pointers = new Map();
   let pinch = null;
   function localXY(e) { const r = canvas.getBoundingClientRect(); return V(e.clientX - r.left, e.clientY - r.top); }
@@ -1133,6 +1400,10 @@
     const sp = localXY(e);
     const w = toWorld(sp.x, sp.y);
     ptr = { kind: "click", start: sp, world: w, cx: cam.x, cy: cam.y, moved: false, before: snapshot() };
+    if (tool === "area" && !(area && area.paste)) {
+      if (area && inRect(area.rect, w)) { ptr.kind = "dragArea"; ptr.was = areaPlaces(); } else ptr.kind = "box";
+      return;
+    }
     if (tool === "select") {
       const k = hitShapePoint(w);
       if (k != null) { ptr.kind = "dragShape"; ptr.k = k; return; }
@@ -1170,6 +1441,7 @@
       switch (ptr.kind) {
         case "sketch": if (dist(hover, ptr.pts[ptr.pts.length - 1]) >= Math.max(1, PX(6))) ptr.pts.push(hover); break;
         case "pan": cam.x = ptr.cx - (sp.x - ptr.start.x) / cam.scale; cam.y = ptr.cy + (sp.y - ptr.start.y) / cam.scale; break;
+        case "dragArea": { const d = snapMove(sub(hover, ptr.world)); moveArea(ptr.was, d.x, d.y); break; }
         case "dragNode": { const q = snapPt(hover); ptr.node.x = round(q.x); ptr.node.y = round(q.y); break; }
         case "dragShape": { const q = snapPt(hover); S.roads[sel.i].shape[ptr.k] = [round(q.x), round(q.y)]; break; }
         case "dragPed": { const o = objectOf(ptr.pe); o[ptr.pe.end] = [round(hover.x), round(hover.y)]; break; }
@@ -1189,7 +1461,13 @@
     if (!ptr) return;
     const g = ptr;
     ptr = null;
+    if (g.kind === "dragArea") { if (g.moved) { keepArea = true; commit(g.before); keepArea = false; } draw(); return; }
     if (DRAGS.includes(g.kind)) { if (g.moved) commit(g.before); else draw(); return; }
+    if (g.kind === "box") {
+      if (e.type !== "pointercancel") { area = null; if (g.moved) selectArea(rectOf(g.world, hover)); }
+      renderSide(); draw();
+      return;
+    }
     if (g.kind === "sketch") { if (e.type !== "pointercancel") { g.pts.push(hover || g.pts[g.pts.length - 1]); sketchRoad(g.pts); } return; }
     if (g.kind === "pan" || g.moved) return;
     if (e.type === "pointercancel") return;
@@ -1214,6 +1492,8 @@
       case "select": return clickSelect(w);
       case "road": return clickRoad(w);
       case "roundabout": return clickRoundabout(w);
+      case "grid": return clickGrid(w);
+      case "area": if (area && area.paste) pasteArea(w); return;
       case "vehicle": return clickVehicle(w);
       case "flow": return clickFlow(w);
       case "ped": return clickPed(w);
@@ -1529,6 +1809,7 @@
     S.pedestrian_trips.forEach((f, i) => drawPed(f, sel && sel.type === "pedtrip" && sel.i === i, bad.has("pedestrian_trips:" + i), `t=${f.depart || 0}s`));
     S.vehicles.forEach((v, i) => drawVehicle(v, sel && sel.type === "vehicle" && sel.i === i, bad.has("vehicles:" + i)));
     if (tool === "road" || tool === "roundabout") drawSnapPoints(view);
+    drawArea();
     drawDraft();
     drawHover();
   }
@@ -2149,6 +2430,20 @@
         out.push(h("label", {}, h("input", { type: "checkbox", checked: opt.ringTrucks, onchange: (e) => { opt.ringTrucks = e.target.checked; draw(); } }), "Room for trucks and buses (a larger ring)"));
         out.push(h("div", { class: "muted" }, "Where the junction has fewer streets, the roundabout gets free ends: join a street to them with the Road tool. The ring has one lane. Vehicles on the ring go first. The radius grows when the streets need more room."));
         break;
+      case "grid": {
+        const n = (k, min, max) => h("input", { type: "number", min, max, value: opt[k],
+          onchange: (e) => { opt[k] = Math.round(Math.min(max, Math.max(min, +e.target.value || 0))); renderSide(); draw(); } });
+        out.push(row("Blocks", n("gridX", 1, 20), h("span", {}, "×"), n("gridY", 1, 20)));
+        out.push(row("Block size m", n("gridW", 40, 1000), h("span", {}, "×"), n("gridD", 40, 1000)));
+        out.push(row("Angle °", n("gridAngle", -90, 90)));
+        out.push(row("Outer ends m", n("gridStub", 0, 500)));
+        out.push(row("Street type", selectEl(opt.template, Object.entries(TEMPLATES).map(([k, v]) => [k, v.label]), (v) => { o("template", v); draw(); })));
+        out.push(row("Avenue every", n("gridMain", 0, 20), h("span", { class: "muted" }, "streets (0: none)")));
+        out.push(row("Junctions", selectEl(opt.gridControl, [["auto", "Signals on avenues, else stop signs"], ["signal", "Traffic signals"], ["all_way_stop", "All-way stop"], ["priority", "Priority (signs)"]], (v) => o("gridControl", v))));
+        out.push(h("div", { class: "muted" }, "The outer ends are where vehicles come in and go out. For traffic, use the Flow tool: \"Add flows between all road ends\"."));
+        break;
+      }
+      case "area": out.push(...areaPanel()); break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
         out.push(row("Speed km/h", h("input", { type: "number", value: opt.vspeed, onchange: (e) => o("vspeed", e.target.value) })));
@@ -2343,6 +2638,7 @@
   }
   function setTool(id) {
     if (draft && tool !== id) finishDraft();
+    if (tool !== id) area = null;
     tool = id;
     for (const t of TOOLS) $("tool-" + t.id).classList.toggle("on", t.id === id);
     canvas.style.cursor = id === "select" ? "default" : "crosshair";
@@ -2702,7 +2998,10 @@
     if (ptr && ptr.kind !== "pan" && ptr.kind !== "click") { e.preventDefault(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
+    if ((e.ctrlKey || e.metaKey) && (k === "c" || k === "v") && area) { e.preventDefault(); area.paste = true; renderSide(); draw(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (area && k === "escape") { if (area.paste) area.paste = false; else area = null; renderSide(); draw(); return; }
+    if (area && (k === "delete" || k === "backspace")) { e.preventDefault(); deleteArea(); return; }
     // Esc cancels a street; it finishes a line or a rail line (as Enter does).
     if (k === "escape") { if (draft && draft.tool === "road") cancelRoad(); else if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
     if (k === "enter") { finishDraft(); return; }
@@ -2757,6 +3056,6 @@
     junctionText,
     get live() { return { on: live.on, playing: live.playing, shown: live.shown, last: live.last }; },
     // Internals for editor/test/editor.test.js.
-    internals: { planRoundabout, roundaboutAt, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
+    internals: { setRoadType, get area() { return area; }, pasteArea, deleteArea, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();
