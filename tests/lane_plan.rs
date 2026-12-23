@@ -4,7 +4,7 @@
 use traffic_sim::geom::Vec2;
 use traffic_sim::network::{LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl};
 use traffic_sim::vehicle::VehicleClass;
-use traffic_sim::{Params, Simulation};
+use traffic_sim::{scenarios, Params, Simulation};
 
 /// A one-way avenue of `lanes` lanes and `blocks` blocks of 80 m (as in
 /// Manhattan) to the north, with a one-way street to the west (the far side) after each block.
@@ -103,4 +103,27 @@ fn drivers_in_a_queue_let_in_one_car_at_a_time() {
     let line: String = order.iter().map(|o| if o.1 { 'F' } else { 'k' }).collect();
     eprintln!("{line} {longest:?} stranded {}", sim.stats.stranded_reroutes);
     assert!(longest <= Some(2), "order at the turn: {line}");
+}
+
+/// A driver that goes over the stop line in the middle of a lane change does
+/// not jump to the side: the car moves into the lane on its way.
+#[test]
+fn no_car_jumps_to_the_side_at_the_stop_line() {
+    let mut c = scenarios::demo_city_scaled(Params::default(), 7, 1e6, 1.6);
+    let mut last = std::collections::HashMap::new();
+    let mut across = 0;
+    while c.sim.time < 600.0 {
+        let changes: Vec<bool> = c.sim.vehicles.iter().map(|v| v.alive && v.lc_from.is_some()).collect();
+        c.step();
+        for v in c.sim.vehicles.iter().filter(|v| v.alive && !v.class.is_micro()) {
+            let (p, _) = c.sim.net.lane_pose(v.lane, v.s, v.lat);
+            if let Some(q) = last.insert(v.agent_key, p) {
+                let more = p.distance(q) - v.v * c.sim.dt();
+                assert!(more < 0.6, "{:?} {} jumps {more:.2} m to {p:?} at {}", v.class, v.agent_key, c.sim.time);
+            }
+            let line = c.sim.net.lanes[v.lane].is_connector() && v.s < v.v * c.sim.dt();
+            across += (line && changes.get(v.id) == Some(&true)) as u32;
+        }
+    }
+    assert!(across > 0, "somebody goes over the line in a lane change");
 }
