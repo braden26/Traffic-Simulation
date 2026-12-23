@@ -1831,13 +1831,7 @@ impl Network {
                 .iter()
                 .filter(|&&o| o != c && self.lanes[o].from_lane != cf && self.lanes[o].to_lane != ct)
                 .map(|&o| (o, 0.0, self.lanes[o].length))
-                // Not the lanes beside the from-lane or the to-lane: there
-                // the straight extension of the path (see `swept_poses`)
-                // is not where the body is.
-                .chain(ends.iter().copied().filter(|&(q, _, _)| {
-                    let ql = self.lanes[q].link;
-                    ql != cf.and_then(|l| self.lanes[l].link) && ql != ct.and_then(|l| self.lanes[l].link)
-                }));
+                .chain(ends.iter().copied().filter(|&(q, _, _)| Some(q) != cf && Some(q) != ct));
             let mut zones = Vec::new();
             for (o, t0, t1) in others {
                 let ol = &self.lanes[o];
@@ -1868,6 +1862,23 @@ impl Network {
                         other_begin: tmin - PIECE / 2.0,
                         other_end: tmax + PIECE / 2.0,
                     });
+                }
+            }
+            // A zone over the start of a lane beside the to-lane: those who
+            // come into that lane get a zone at the end of their connector.
+            let to_link = ct.and_then(|l| self.lanes[l].link);
+            let starts: Vec<SweptZone> =
+                zones.iter().filter(|z| to_link.is_some() && self.lanes[z.other].link == to_link).cloned().collect();
+            for start in &starts {
+                for &o in conns.iter().filter(|&&o| self.lanes[o].to_lane == Some(start.other) && self.lanes[o].from_lane != cf) {
+                    let len = self.lanes[o].length;
+                    if let Some(z) = zones.iter_mut().find(|z| z.other == o) {
+                        z.my_begin = z.my_begin.min(start.my_begin);
+                        z.my_end = z.my_end.max(start.my_end);
+                        z.other_end = len + start.other_end;
+                    } else {
+                        zones.push(SweptZone { other: o, other_begin: len, other_end: len + start.other_end, ..start.clone() });
+                    }
                 }
             }
             for (i, z) in zones.iter().enumerate() {

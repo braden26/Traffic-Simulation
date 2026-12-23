@@ -420,6 +420,28 @@ impl Simulation {
         Some(free)
     }
 
+    /// The last free place in lane `n` is for a driver at the junction before
+    /// it that several green lights did not let in (see `STARVED_WAIT`):
+    /// vehicle `id` does not take it with a lane change.
+    pub(crate) fn place_is_kept(&self, id: VehicleId, n: LaneId) -> bool {
+        let need = |v: &crate::vehicle::Vehicle| v.driver.length + v.driver.idm_s0;
+        self.net.lanes[n].prev.iter().any(|&c| {
+            let conn = &self.net.lanes[c];
+            if conn.signal_group.is_none() {
+                return false;
+            }
+            let Some(from) = conn.from_lane else { return false };
+            let Some(first) = self.occ[from].iter().find(|o| o.main) else { return false };
+            let w = &self.vehicles[first.veh];
+            w.id != id
+                && w.plan_next == Some(c)
+                && w.committed.is_none()
+                && w.v < 0.5
+                && w.wait_time > STARVED_WAIT
+                && self.exit_room(w.id, c).is_none_or(|free| free < need(w) + need(&self.vehicles[id]))
+        })
+    }
+
     /// Vehicle `id` cannot enter connector `c` now, whatever the vehicles that
     /// wait at the other lines do: there is no room after it, or someone is in
     /// the area that a truck or a bus sweeps there, or a rider has to let the

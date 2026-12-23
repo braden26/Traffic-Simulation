@@ -80,7 +80,8 @@ impl Simulation {
         best
     }
 
-    pub(crate) fn lane_changes(&mut self) -> bool {
+    /// Returns the changes made: vehicle, old lane, new lane.
+    pub(crate) fn lane_changes(&mut self) -> Vec<(VehicleId, LaneId, LaneId)> {
         let mp = self.params.mobil.clone();
         let mut changes: Vec<(VehicleId, LaneId, f64)> = Vec::new();
         // Claimed intervals in target lanes this step: (lane, rear, front, speed).
@@ -167,6 +168,9 @@ impl Simulation {
                         true
                     }
                 };
+                if !v.class.is_micro() && self.place_is_kept(id, n) {
+                    continue;
+                }
                 if blocked || claims.iter().any(claim_clash) || self.swept_at(id, n, pos_n) {
                     if mandatory && urgent {
                         courtesy.push((n, id));
@@ -284,11 +288,14 @@ impl Simulation {
             self.vehicles[id].merge_to = Some(n);
         }
         self.courtesy = courtesy;
-        let mut any = false;
+        let mut made = Vec::new();
         for (id, n, pos_n) in changes {
-            any |= self.change_lane(id, n, pos_n);
+            let old = self.vehicles[id].lane;
+            if self.change_lane(id, n, pos_n) {
+                made.push((id, old, n));
+            }
         }
-        any
+        made
     }
 
     /// Start the change of vehicle `id` to lane `n`, front at `pos_n` there.
