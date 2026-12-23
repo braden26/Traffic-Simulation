@@ -25,6 +25,9 @@
 //!    [`VIEW_MARGIN`]) in the fast queue model (`Simulation::set_meso_view`);
 //!    on = 0 runs every link in the full model. Default: on, with no view
 //!    yet (all links full until the first `tl_view`).
+//!    `tl_walks(on)`: on = 0 stops the pedestrian flows; on = 1 starts them
+//!    again, with the full crowd on its way at once (`Simulation::set_walks`:
+//!    for a short warm-up).
 //!    Pick-up tool (`Simulation::pick_up`): `tl_pick_up(id)` lifts the road
 //!    user with snapshot id `id` (as in the frames) out of the traffic;
 //!    `tl_put_down(id, x, y)` puts it down near (x, y) m, and it goes on to
@@ -75,7 +78,7 @@ use traffic_sim::sim::NewUser;
 use traffic_sim::vehicle::VehicleClass;
 use traffic_sim::view::ViewBridge;
 use traffic_sim::{manhattan, scenarios, Params};
-use traffic_view_api::{round_frame, FrameView, NetworkView};
+use traffic_view_api::{round_frame, AgentKind, AgentView, FrameView, NetworkView};
 
 /// Demand runs to this time (s): 30 days, longer than any page visit.
 pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
@@ -83,6 +86,14 @@ pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
 /// Links within this distance (m) of the view stay in the full model, so
 /// that vehicles near the edge of the screen do not come and go.
 pub const VIEW_MARGIN: f64 = 60.0;
+
+/// People this far (m) outside the view still go to the page, and still
+/// avoid each other.
+const PED_MARGIN: f64 = 20.0;
+/// In a view of a larger area (m2) people are too small to see how they walk.
+const PED_DETAIL_AREA: f64 = 0.6e6;
+/// Most people in one frame.
+const MAX_PEOPLE: usize = 5000;
 
 /// A click up to this distance (m) beside a street lane is on that lane.
 const CLICK_REACH: f64 = 4.0;
@@ -219,6 +230,16 @@ impl LiveRun {
         self.fast_model = fast_model;
         let v = if fast_model { view } else { None };
         self.city.sim.set_meso_view(v, VIEW_MARGIN);
+        // People avoid each other only where the screen shows it.
+        // (A small crowd costs little: then everywhere.)
+        let v = v.filter(|_| self.city.sim.active_peds() > MAX_PEOPLE);
+        self.city.sim.set_ped_detail(v.map(|(lo, hi)| {
+            if (hi.x - lo.x) * (hi.y - lo.y) > PED_DETAIL_AREA {
+                return (Vec2::ZERO, Vec2::ZERO);
+            }
+            let m = Vec2::new(PED_MARGIN, PED_MARGIN);
+            (lo - m, hi + m)
+        }));
     }
 
     pub fn network(&self) -> &NetworkView {
@@ -350,8 +371,29 @@ impl LiveRun {
             .collect()
     }
 
+    /// Leave out the people that are not on screen, and show at most
+    /// [`MAX_PEOPLE`] of the others (always the same ones): a frame with the
+    /// whole crowd of Midtown (about 40,000) takes too long to send.
+    fn thin_people(&self, f: &mut FrameView) {
+        let person = |a: &AgentView| a.kind == AgentKind::Pedestrian;
+        if let Some((lo, hi)) = self.view {
+            let (x, y) = (
+                lo.x - PED_MARGIN..hi.x + PED_MARGIN,
+                lo.y - PED_MARGIN..hi.y + PED_MARGIN,
+            );
+            f.agents
+                .retain(|a| !person(a) || (x.contains(&a.x) && y.contains(&a.y)));
+        }
+        let n = f.agents.iter().filter(|a| person(a)).count();
+        if n > MAX_PEOPLE {
+            let one_in = n.div_ceil(MAX_PEOPLE).next_power_of_two() as u64;
+            f.agents.retain(|a| !person(a) || a.id % one_in == 0);
+        }
+    }
+
     pub fn frame(&self) -> FrameView {
         let mut f = self.bridge.frame(&self.city.sim);
+        self.thin_people(&mut f);
         round_frame(&mut f);
         f
     }
@@ -646,6 +688,18 @@ pub extern "C" fn tl_trip(id: f64) -> u32 {
             }
             None => 1,
         }
+    })
+}
+
+/// Pedestrian flows: 0 = off, 1 = on, with the full crowd at once.
+#[no_mangle]
+pub extern "C" fn tl_walks(on: u32) -> u32 {
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) => {
+            run.city.sim.set_walks(on != 0);
+            0
+        }
+        None => 2,
     })
 }
 

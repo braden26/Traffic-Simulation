@@ -20,6 +20,8 @@ const SQUEEZE_SPEED: f64 = 0.4;
 /// Time after which an unused crossing commit expires (s). [D]
 const COMMIT_EXPIRY: f64 = 4.0;
 
+/// Mean wait (s) at a crossing, for the number of people in `fill_walks` [D].
+const FILL_WAIT: f64 = 20.0;
 /// Radius (m) for the local density.
 const CLOSE: f64 = 1.5;
 /// People step this far (m) onto a crossing in the step that leaves the kerb.
@@ -170,6 +172,70 @@ impl Simulation {
         }
         self.stats.ped_spawned += 1;
         Some(id)
+    }
+
+    /// Switch the pedestrian flows off (nobody new comes), or on. Switched on
+    /// again, each flow has at once the people who would be on their way in
+    /// steady state (`fill_walks`). Use it to warm up the traffic of a town
+    /// with a large crowd in a short time.
+    pub fn set_walks(&mut self, on: bool) {
+        if on && !self.walks_on {
+            self.fill_walks();
+        }
+        self.walks_on = on;
+    }
+
+    /// Put people of all pedestrian flows of now on their way, each at a random
+    /// place of the walk: as many as the flow brings in the time of a walk.
+    fn fill_walks(&mut self) {
+        let factor = self.demand_factor();
+        for i in 0..self.ped_flows.len() {
+            let (a, b, rate, start, end) = self.ped_flows[i];
+            if self.time < start || self.time >= end {
+                continue;
+            }
+            let Some(path) = walk_path(&self.net, a, b) else { continue };
+            let length: f64 = path.iter().map(|&e| self.net.walk_edges[e].geom.length()).sum();
+            let crossings = path.iter().filter(|&&e| self.net.walk_edges[e].crossing.is_some()).count() as f64;
+            let time = length / self.params.pedestrian.speed.mean + FILL_WAIT * crossings;
+            let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, 2_000_000 + i as u64, self.tick]);
+            for _ in 0..rng.poisson(rate * factor * time) {
+                let at = rng.unit() * length;
+                if let Some(id) = self.spawn_ped(a, b, None) {
+                    self.advance_ped(id, at);
+                }
+            }
+        }
+    }
+
+    /// Move a new pedestrian `at` metres on along its path. Not onto a
+    /// crossing: from there it goes to the end of the sidewalk before it.
+    fn advance_ped(&mut self, id: usize, mut at: f64) {
+        let p = &self.peds[id];
+        let mut place = (0, 0.0);
+        for (q, &e) in p.path.iter().enumerate() {
+            let edge = &self.net.walk_edges[e];
+            let len = edge.geom.length();
+            if edge.crossing.is_none() {
+                place = (q, at.min((len - 2.0).max(0.0)));
+            }
+            if at <= len {
+                break;
+            }
+            at -= len;
+        }
+        let edge = &self.net.walk_edges[p.path[place.0]];
+        let forward = p.path_from[place.0] == edge.a;
+        let s = if forward { place.1 } else { edge.geom.length() - place.1 };
+        let t = edge.geom.tangent_at(s) * if forward { 1.0 } else { -1.0 };
+        let half = (edge.width / 2.0 - p.radius).max(0.0);
+        let u = keyed_u01(self.seed, stream::PED_SIDE, p.key, 0);
+        let side = if self.net.left_hand_traffic { 1.0 } else { -1.0 };
+        let pos = edge.geom.point_at(s) + t.perp_left() * (side * half * (0.1 + 0.8 * u));
+        let p = &mut self.peds[id];
+        p.edge_idx = place.0;
+        p.pos = pos;
+        p.vel = t * p.v_pref;
     }
 
     /// Walking direction and progress of a pedestrian on its current edge.

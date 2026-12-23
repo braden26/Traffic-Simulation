@@ -202,6 +202,8 @@ pub struct Simulation {
     zone_limits: Vec<(LinkId, f64)>,
     /// Share of trucks that double-park for a delivery.
     kerb_share: f64,
+    /// The pedestrian flows bring people (`set_walks`).
+    pub(crate) walks_on: bool,
     /// No free pedestrian id is below this one.
     pub(crate) free_ped_from: usize,
     /// Paths of the walks so far, by (start, end); the walk graph is fixed.
@@ -273,6 +275,7 @@ impl Simulation {
             base_link_limits: Vec::new(),
             zone_limits: Vec::new(),
             kerb_share: 0.0,
+            walks_on: true,
             free_ped_from: 0,
             walk_paths: Default::default(),
             ped_detail: None,
@@ -552,7 +555,7 @@ impl Simulation {
         // Pedestrian flows.
         for i in 0..self.ped_flows.len() {
             let (a, b, rate, start, end) = self.ped_flows[i];
-            if self.time < start || self.time >= end {
+            if !self.walks_on || self.time < start || self.time >= end {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, 1_000_000 + i as u64, self.tick]);

@@ -44,7 +44,11 @@
           // before the first frame. The page then sends the real view.
           x.tl_fast_model(m.fast);
           if (m.fast) x.tl_view(1e9, 1e9, 1e9, 1e9);
+          // The people come for the last part only (they need much time).
+          const walks = Math.max(0, m.warmUp - 40);
+          x.tl_walks(0);
           for (let t = 0; t < m.warmUp; t += 10) {
+            if (t >= walks) x.tl_walks(1);
             x.tl_advance(Math.min(10, m.warmUp - t));
             postMessage({ type: "progress", t: Math.min(m.warmUp, t + 10), of: m.warmUp });
           }
