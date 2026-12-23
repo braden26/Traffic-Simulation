@@ -28,7 +28,7 @@ SD is 14 % of the mean (before: 19 %): 3.6 mph at a 25 mph limit, 5.0 mph at
 | Vehicles into the CBD, fall weekday | 727,934 (2019), 618,970 (2024) | NYMTC Hub Bound, doc 10 [V] |
 | Effect of the toll on entries, 2025 | -11 % | New York State, January 2026 [V] |
 | Turn bans on the THRU Streets | 36, 37, 45, 46, 49, 50, 53, 54 St | NYC DOT 2002 [V] |
-| Taxi and FHV stops, 12:00-13:00 | about 5,100 pick-ups and 5,100 drop-offs per hour | TLC trips 2023 [V], not modelled |
+| Taxi and FHV stops, 12:00-13:00 | about 5,100 pick-ups and 5,100 drop-offs per hour | TLC trips 2023 [V] |
 
 `data/midtown_targets.json` holds the counts and speeds. The median count is
 from 2017, so the counts are multiplied by 0.77 (0.85 x 0.89 = 0.76) [D: one
@@ -36,18 +36,36 @@ value for all].
 
 ## 3. Model against data
 
-| | Before | Now (demand 1.0) |
-|---|---|---|
-| Vehicles after 30 min | about 1,600 | about 3,900 |
-| Cars, trucks and buses per lane-km | 8.5 | 14.9 |
-| Avenue volumes / old counts (target 0.77) | 0.45 | 0.83 |
-| Cross street volumes / old counts (target 0.77) | 0.29 | 0.48 |
-| Median speed on the avenue parts | 9.7 mph | 11.0 mph |
-| Mean speed of all cars | - | 8.4 mph |
+`examples/midtown_check`, full model, warm-up 1,500 s, then 400 s, seeds 1
+and 2. "First step" is the model of PR 36, with too few people on foot and no
+passenger stops.
 
-The avenues still flow faster than the E-ZPass data (which also counts the
-stops of taxis and of vehicles that stand). Taxi stops at the kerb are the
-next step to close this gap.
+| | First step | Now (demand 1.0) | Data |
+|---|---|---|---|
+| Mean speed of all cars, junctions included | 9.3 mph | 6.0 mph | 5.7 mph (taxi trips 11:00-14:00, doc 13) |
+| Median speed on the avenue parts | 11.0 mph | 7.0-7.2 mph | 4.9 mph |
+| Cars, trucks and buses per lane-km | 14.9 | 17.5 | - |
+| Avenue volumes / old counts | 0.83 | 0.50 | 0.77 |
+| Cross street volumes / old counts | 0.48 | 0.50 | 0.77 |
+
+What changed:
+
+- **People on foot**: each avenue and street has its measured number of
+  people (doc 13): about 45,000 people are on the streets at one time.
+- **Passenger stops**: 70 % of the cars go to an address inside the area on
+  their way, and 60 % of them stop in the kerb lane there [D].
+- **Fast model**: a turn loses capacity to the people on the crosswalk (HCM
+  pedestrian adjustment), and a stop in the lane blocks that lane.
+- **Demand 1.0** is now 0.6 of the volume of today (`VOLUME_CARRIED`). With
+  the full volume the queues grow from the start.
+
+Open:
+
+- The speeds are near the data, but the streets carry only about two thirds of
+  the volume of today at these speeds. Probable causes: too few cars per green
+  light where many turn, no bus lanes, no early walk signal (LPI).
+- At demand 1.0 the number of vehicles still grows slowly: about 4,700 after
+  one hour and 5,900 after two hours (fast model).
 
 ## 4. Faults of the model that heavy traffic showed (corrected)
 
@@ -59,6 +77,15 @@ next step to close this gap.
   their green lights.
 - Crowd forces pushed pedestrians who waited between two lanes back into the
   lane that they had left.
+
+- Crowds in both directions on one crosswalk locked for ever. People now keep
+  to their own side, and people who are stuck squeeze past each other.
+- Some walks started on a crosswalk, without a look at the signal.
+- People at a red signal stepped out in front of cars that had a green light,
+  and held them for the whole green time.
+- Cars that chose a new route forgot their passenger stop (54 % of the stops).
+- A turning truck that waited for people stopped with its front corner on the
+  crosswalk.
 
 ## 5. Sources
 

@@ -135,7 +135,9 @@ token). Into a micro link it comes back 40 m before the stop line
 A link that leaves the meso model puts its vehicles back where they have
 got to, where there is room. Signal detection counts due meso vehicles.
 Transit vehicles stay micro; links with stops or incidents stay micro.
-Meso vehicles do not meet pedestrians and do not take the random en-route
+A turn in the meso model loses capacity to the people per hour on its
+crosswalk (HCM pedestrian adjustment), and a planned stop in the lane takes its
+time and blocks one lane. Meso vehicles do not take the random en-route
 re-route. Checks: `tests/meso.rs` (all-micro vs. meso on a 4x4 grid:
 trips +3 %, mean trip time -12 %; no footprint overlap while the view
 moves; determinism) and `live_check` (view moves every minute). Midtown
@@ -307,6 +309,15 @@ Gaps (pass 7): HCM two-way stop values; roundabout single-lane t_c 4.98 s,
 t_f 2.61 s; multilane 4.55 s / 2.54 s.
 
 ## 6. Pedestrians
+
+Large crowds: `set_walks(false)` stops the pedestrian flows, and
+`set_walks(true)` starts them with the full crowd on its way at once (a short
+warm-up). `set_ped_detail(area)` limits the crowd forces to one area; people
+outside it walk at their own speed and still obey the signals. The live page
+sends only the people in the view, at most 5,000. Passenger stops:
+`set_passenger_stops(share)` and `set_addresses` (cars drive by way of an
+address and 60 % of them stop there in the kerb lane). Checks:
+`tests/crowds.rs`.
 
 Walk graph: sidewalks along roads, corner walkways that follow the kerb, and
 crossings. Sidewalk ends and crossing ends keep clear of every connector lane
@@ -487,7 +498,7 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
   Demand 1.0 is a weekday midday of today (research doc 12): the measured
   volumes of the avenues, the tunnels and the cross streets x 0.77. At 1.0
-  the network holds about 3,900 vehicles after 30 minutes (15 motor
+  the network holds about 4,300 vehicles after 30 minutes (17 motor
   vehicles per lane-km, mean speed 8 mph) and grows to about 5,000 after 90 minutes; at 0.9 it is
   steady for 2 hours; from 1.2 the queues grow from the start. Cross
   streets carry only half of their counts: trips start and end at the edges
