@@ -395,16 +395,19 @@ impl Simulation {
             .map(|o| o.len + self.vehicles[o.veh].driver.idm_s0)
             .sum();
         // Reservations of vehicles that are still moving count the same way:
-        // they flow through. Slow or stopped holders keep their full space.
-        let reserved_slow: f64 = self.reserved_by[exit]
+        // they flow through, but not on a lane that ends at a signal, where
+        // they can have to stop (the last of them would then stand in the
+        // junction). Slow or stopped holders keep their full space.
+        let flows = self.net.lanes[exit].next.iter().all(|&n| self.net.lanes[n].signal_group.is_none());
+        let reserved: f64 = self.reserved_by[exit]
             .iter()
             .map(|&u| &self.vehicles[u])
-            .filter(|w| w.id != id && w.v < jp.stop_speed.max(1.0))
+            .filter(|w| w.id != id && (!flows || w.v < jp.stop_speed.max(1.0)))
             .filter_map(|w| w.reservation.map(|r| r.1))
             .sum();
         // Vehicles in the meso model on the exit link use room too.
         let meso = self.net.lanes[exit].link.map_or(0.0, |l| self.meso_used_per_lane(l));
-        let free = exit_len - used - reserved_slow - meso;
+        let free = exit_len - used - reserved - meso;
         if free < need {
             return None;
         }

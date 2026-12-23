@@ -137,10 +137,7 @@ pub fn route(
                 continue;
             }
             let turn = net.classify_turn(d_in, net.links[nxt].reference.start_dir());
-            let mut pen = if turn == Turn::Far { p.far_turn_penalty } else { 0.0 };
-            if node != from {
-                pen += tt.turn_delay(node, nxt);
-            }
+            let pen = if turn == Turn::Far { p.far_turn_penalty } else { 0.0 } + tt.turn_delay(node, nxt);
             let cost = tt.ema[nxt] * noise(seed, agent, nxt, p.cost_noise) + pen;
             let ng = gc + cost;
             if ng < g[nxt] {
