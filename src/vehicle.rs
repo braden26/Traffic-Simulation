@@ -270,6 +270,10 @@ pub struct Vehicle {
     /// The lane that the driver must change into soon but cannot yet.
     #[serde(default)]
     pub(crate) merge_to: Option<LaneId>,
+    /// The lane in which the driver, in a queue, has let in a vehicle, or
+    /// has come in themselves: they let in nobody more there.
+    #[serde(default)]
+    pub(crate) let_in: Option<LaneId>,
     /// Lane changes for the turns after the next junction.
     #[serde(skip)]
     pub(crate) lane_plan: LanePlan,
@@ -320,6 +324,7 @@ impl Vehicle {
             disabled: false,
             delivery: None,
             merge_to: None,
+            let_in: None,
             lane_plan: LanePlan::default(),
             driver,
         }

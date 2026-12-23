@@ -28,6 +28,11 @@ const TURN_POSITION_ZONE: f64 = 30.0;
 const CLAIM_MIN_GAP: f64 = 2.0;
 const CLAIM_TIME_GAP: f64 = 1.0;
 
+/// A follower slower than this (m/s) and closer than this (m) to a vehicle
+/// that changes in ahead of it is in a queue: it has let that vehicle in.
+const QUEUE_SPEED: f64 = 3.0;
+const QUEUE_GAP: f64 = 10.0;
+
 impl Simulation {
     // ------------------------------------------------------------------
     // Lane changes (MOBIL + mandatory changes)
@@ -324,6 +329,11 @@ impl Simulation {
         v.lat -= side * spacing;
         v.last_lc_time = time;
         v.tail = [None, None];
+        let (v, rear) = (&self.vehicles[id], pos_n - self.vehicles[id].driver.length);
+        if let Some(f) = self.follower_in(n, rear, v, v.lat).filter(|f| f.v < QUEUE_SPEED && rear - f.pos < QUEUE_GAP) {
+            self.vehicles[f.veh].let_in = Some(n);
+            self.vehicles[id].let_in = Some(n);
+        }
         self.stats.lane_changes += 1;
         true
     }

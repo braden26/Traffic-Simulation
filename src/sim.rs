@@ -1335,8 +1335,10 @@ impl Simulation {
         // Fall back behind a vehicle beside that moves at `vl`.
         let fall_back = |vl: f64| (vl - FALL_BACK_SPEED - speed).max(-self.params.mobil.courtesy_decel);
         // Courtesy: let a mandatory lane changer in.
+        // As a zipper: each driver in the queue lets in one vehicle.
+        let gave_way = v.let_in == Some(lane0);
         let from = self.courtesy.partition_point(|c| c.0 < lane0);
-        for &(_, other) in self.courtesy[from..].iter().take_while(|c| c.0 == lane0) {
+        for &(_, other) in self.courtesy[from..].iter().take_while(|c| c.0 == lane0 && !gave_way) {
             if other == id || !self.vehicles[other].alive {
                 continue;
             }

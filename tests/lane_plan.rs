@@ -64,3 +64,43 @@ fn a_driver_goes_in_behind_the_car_beside() {
         assert_eq!(sim.stats.overlaps, 0);
     }
 }
+
+/// Two full lanes before a turn from the far lane: the drivers in the far
+/// lane let in one car at a time, so no driver there is passed again and
+/// again.
+#[test]
+fn drivers_in_a_queue_let_in_one_car_at_a_time() {
+    let mut b = NetworkBuilder::new();
+    let n: Vec<_> = [(0.0, 0.0), (0.0, 250.0), (0.0, 400.0), (-300.0, 250.0)]
+        .iter()
+        .map(|&(x, y)| b.add_node(Vec2::new(x, y), NodeControl::Priority))
+        .collect();
+    let road = b.add_link(LinkSpec::new(n[0], n[1], vec![LaneSpec::motor(); 2]));
+    b.add_link(LinkSpec::new(n[1], n[2], vec![LaneSpec::motor(); 2]));
+    let street = b.add_link(LinkSpec::new(n[1], n[3], vec![LaneSpec::motor().with_speed(2.0)]));
+    let net = b.build(&Params::default()).expect("valid network");
+    let mut sim = Simulation::new(net, Params::default(), 1);
+    let lanes = sim.net.links[road].lanes.clone();
+    // (id, starts in the far lane), 12 cars in each lane.
+    let cars: Vec<_> = (0..24)
+        .map(|i| {
+            let far = i % 2 == 1;
+            let s = 235.0 - 9.0 * (i / 2) as f64;
+            (sim.spawn_vehicle_at(VehicleClass::Car, vec![road, street], lanes[far as usize], s, 0.0), far)
+        })
+        .collect();
+    let mut order = Vec::new();
+    while sim.time < 400.0 {
+        sim.step();
+        for &(id, far) in &cars {
+            let on_street = sim.vehicles[id].alive && sim.net.lanes[sim.vehicles[id].lane].link == Some(street);
+            if on_street && !order.contains(&(id, far)) {
+                order.push((id, far));
+            }
+        }
+    }
+    let longest = order.chunk_by(|a, b| !a.1 && !b.1).filter(|c| !c[0].1).map(|c| c.len()).max();
+    let line: String = order.iter().map(|o| if o.1 { 'F' } else { 'k' }).collect();
+    eprintln!("{line} {longest:?} stranded {}", sim.stats.stranded_reroutes);
+    assert!(longest <= Some(2), "order at the turn: {line}");
+}
