@@ -161,6 +161,16 @@ impl Simulation {
         })
     }
 
+    /// The front of vehicle `id` at `pos` of road lane `lane` is past the
+    /// start of a swept zone that a committed heavy vehicle has not passed:
+    /// it is too late to change into that lane.
+    pub(crate) fn swept_at(&self, id: VehicleId, lane: LaneId, pos: f64) -> bool {
+        self.net.lanes[lane].swept_by.iter().any(|&(hc, i)| {
+            let z = &self.net.lanes[hc].swept[i];
+            pos > z.other_begin && self.lane_enters(lane, hc) && self.heavy_sweepers(hc, z.my_end, id).next().is_some()
+        })
+    }
+
     /// Stop point (distance from the start of lane `lane`) for vehicle `id`
     /// with front at `pos` (None: not on this lane yet) because of a swept
     /// zone over or on `lane` that is in use; None if it may go on.

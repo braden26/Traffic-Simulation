@@ -162,7 +162,7 @@ impl Simulation {
                         true
                     }
                 };
-                if blocked || claims.iter().any(claim_clash) {
+                if blocked || claims.iter().any(claim_clash) || self.swept_at(id, n, pos_n) {
                     if mandatory && urgent {
                         courtesy.push((n, id));
                     }
