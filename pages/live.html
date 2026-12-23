@@ -37,6 +37,8 @@
   #addBox select { min-height: 40px; }
   #zoneBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
   #zoneBox select { min-height: 40px; }
+  #destBtn.hidden { display: none; }
+  #dens #heatBox, #dens #nearBox { flex: 0 1 auto; }
   #dens #tollBox { flex: 0 1 auto; font-size: 14px; font-weight: 400; }
   #dens #tollBox.hidden { display: none; }
   #tollBox input { width: 120px; height: 28px; }
@@ -124,6 +126,7 @@
     <button id="junBtn" aria-pressed="false" title="Then tap a junction: give it stop signs, traffic lights or a roundabout">🛑 Junction type</button>
     <label id="tollBox" class="hidden" title="What a private car pays to drive into the area. $9 is the charge of today.">Congestion charge <input id="toll" type="range" min="0" max="30" step="1" value="9"> <span id="tollOut">$9</span></label>
     <label id="heatBox" title="Street colour: how fast the traffic on it moves now against the speed limit (green: near the limit, yellow, orange, red: queue)"><input id="heatMap" type="checkbox"> Delay map</label>
+    <label id="nearBox" title="Counts from now on where road users come close to a crash: paths that cross with less than 1.5 s between the two, or less than 1.5 s to the one ahead, at 16 km/h or more. It counts the streets of the full model."><input id="nearMap" type="checkbox"> Near-miss map</label>
     <span id="skyBox">Weather
       <select id="weather" aria-label="Weather" title="Rain and snow slow the drivers and lower the capacity (FHWA values)">
         <option value="0" selected>clear</option>

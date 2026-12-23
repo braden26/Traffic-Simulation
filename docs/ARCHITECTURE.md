@@ -333,6 +333,11 @@ Destination of a road user in the hand (`src/sim/pickup.rs`,
 pedestrian to the nearer end of the sidewalk. Refused when there is no route
 from the place where it was picked up, so that it can always go back.
 
+Near misses (`src/sim/near_miss.rs`, `watch_near_misses`): counts, per cell of
+4 m, where road users come close to a crash (limits: `docs/research/15`). It
+costs 8 to 9 % of the time of a step and is off by default. Checks:
+`tests/near_miss.rs`, `examples/near_misses.rs`.
+
 Emergency vehicles (`src/sim/emergency.rs`, `add_ambulance`): the ambulance
 drives between two lanes or on the centre line where the traffic is slow, goes
 past red lights slowly, and calls its green light

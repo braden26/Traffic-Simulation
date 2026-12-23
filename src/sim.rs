@@ -39,6 +39,7 @@ mod junction_type;
 mod kerb;
 pub(crate) mod lane_plan;
 mod meso;
+pub mod near_miss;
 mod pickup;
 mod road_charge;
 mod signal_plan;
@@ -165,6 +166,7 @@ pub struct Simulation {
     pub signals: Signals,
     /// Signals that the player changed, as built (`set_signal_greens`).
     built_signals: Vec<signal_plan::BuiltSignal>,
+    near_misses: Option<Box<near_miss::NearMissWatch>>,
     /// Junctions with another control than as built.
     built_junctions: Vec<junction_type::BuiltJunction>,
     pub time: f64,
@@ -319,6 +321,7 @@ impl Simulation {
             params,
             signals,
             built_signals: Vec::new(),
+            near_misses: None,
             built_junctions: Vec::new(),
             time: 0.0,
             tick: 0,
@@ -507,6 +510,7 @@ impl Simulation {
         let t = self.time;
         self.rail.step(dt, t, &self.params, self.seed);
         self.safety_check();
+        self.find_near_misses();
         self.time += dt;
         self.tick += 1;
         if self.tick.is_multiple_of(FADE_TICKS) {

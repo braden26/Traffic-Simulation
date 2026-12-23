@@ -67,6 +67,9 @@
 //!    list of lists, by link id); `tl_heat()`: output = per link the mean
 //!    speed of its road users now over its speed limit, or -1 when it is
 //!    empty (JSON list, see [`LiveRun::heat`]).
+//!    Near misses: `tl_watch_near_misses(on)`: count from now on (1) or stop
+//!    (0); `tl_near_misses()`: output = the counts and the map
+//!    ([`NearMissMap`] JSON).
 //!    `tl_trip(id)`: output = the trip of the road user with snapshot id
 //!    `id` (`TripInfo` JSON: kind, speeds, trip time, path left), for a
 //!    follow camera. Returns 0, or 1 when it is not on the road.
@@ -1066,6 +1069,43 @@ pub extern "C" fn tl_heat() -> u32 {
         let Some(run) = &s.run else { return 2 };
         s.out = serde_json::to_vec(&run.heat()).unwrap();
         0
+    })
+}
+
+/// The near misses so far, for the page.
+#[derive(serde::Serialize)]
+pub struct NearMissMap {
+    /// Time of the count (s).
+    pub seconds: f64,
+    /// Vehicle and person, crossing vehicles, one behind the other.
+    pub counts: [u32; 3],
+    /// Per cell with near misses: middle (m) and number.
+    pub cells: Vec<(f64, f64, u32)>,
+}
+
+/// Count near misses from now on (1), or stop (0).
+#[no_mangle]
+pub extern "C" fn tl_watch_near_misses(on: u32) -> u32 {
+    hand(|sim| {
+        sim.watch_near_misses(on != 0);
+        Ok(())
+    })
+}
+
+/// The near misses since the start of the count ([`NearMissMap`] JSON).
+#[no_mangle]
+pub extern "C" fn tl_near_misses() -> u32 {
+    hand(|sim| {
+        let (counts, seconds) = sim.near_miss_counts();
+        let cells = sim.near_miss_cells();
+        Ok(NearMissMap {
+            seconds,
+            counts,
+            cells: cells
+                .iter()
+                .map(|(p, n)| (p[0], p[1], n.iter().sum()))
+                .collect(),
+        })
     })
 }
 

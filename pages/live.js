@@ -73,6 +73,11 @@
           if (m.lanes) { x.tl_link_lanes(); postMessage({ type: "linkLanes", lanes: text() }); }
           x.tl_heat();
           postMessage({ type: "heat", heat: text() });
+        } else if (m.cmd === "watchNear") {
+          x.tl_watch_near_misses(m.on);
+        } else if (m.cmd === "near") {
+          x.tl_near_misses();
+          postMessage({ type: "near", near: text() });
         } else if (m.cmd === "speed") {
           const n = x.tl_speed_limit(m.x, m.y, m.limit);
           postMessage({ type: "speed", n, limit: m.limit, error: n ? "" : JSON.parse(text()) });
@@ -185,6 +190,8 @@
     const tod = todSetting();
     if (tod.on) tod.clock = (tod.clock - C.warmUp * tod.rate + 86400 * 1000) % 86400;
     worker.postMessage({ cmd: "init", bytes: copy.buffer, scenario: C.scenario, round: round === ROUND_AS_BUILT ? null : round, junctions, seed, scale: +slider.value, tod, warmUp: C.warmUp, fast: $("fastModel").checked ? 1 : 0, weather: +$("weather").value }, [copy.buffer]);
+    near = null; nearPending = false; nearAt = -1e9;
+    if ($("nearMap").checked) worker.postMessage({ cmd: "watchNear", on: 1 });
     sentView = null;
     $("seed").textContent = seed;
   }
@@ -225,6 +232,9 @@
     } else if (m.type === "heat") {
       heat = JSON.parse(m.heat);
       heatPending = false;
+    } else if (m.type === "near") {
+      nearPending = false;
+      if ($("nearMap").checked) { near = JSON.parse(m.near); showStats(); }
     } else if (m.type === "speed") {
       $("incHint").textContent = m.n ? (m.limit < 0 ? "Speed limit back to normal on this street." : `Speed limit ${zoneLabel(m.limit)} on this street (${m.n === 2 ? "both directions" : "one way"}).`)
         : `Not changed: ${m.error}.`;
@@ -271,6 +281,7 @@
     lastTs = ts;
     drawIncidents();
     drawHeat(ts);
+    drawNear(ts);
     drawTrip(ts);
     drawHand(ts);
     askSignal(ts);
@@ -734,6 +745,43 @@
     g.restore();
   }
 
+  // ------------------------------------------------------------ near-miss map
+  // Spots where road users came close to a crash since the box was ticked:
+  // larger and redder with more of them.
+  let near = null, nearPending = false, nearAt = -1e9;
+  $("nearMap").onchange = () => {
+    near = null;
+    if (worker) worker.postMessage({ cmd: "watchNear", on: $("nearMap").checked ? 1 : 0 });
+    showStats();
+  };
+  const NEAR_COLOURS = ["255,220,0", "255,140,20", "240,40,40", "190,0,90"];
+  const nearSpots = NEAR_COLOURS.map((c) => {
+    const s = document.createElement("canvas"), g = s.getContext("2d");
+    s.width = s.height = 64;
+    const grad = g.createRadialGradient(32, 32, 2, 32, 32, 32);
+    grad.addColorStop(0, `rgba(${c},0.95)`); grad.addColorStop(0.45, `rgba(${c},0.6)`); grad.addColorStop(1, `rgba(${c},0)`);
+    g.fillStyle = grad; g.fillRect(0, 0, 64, 64);
+    return s;
+  });
+  function nearRows() {
+    if (!$("nearMap").checked || !near) return [];
+    const [person, cross, rear] = near.counts, all = person + cross + rear;
+    return [["Near misses", `${fmt(all)} in ${minSec(near.seconds)}`], ["  vehicle and person on foot", fmt(person)], ["  vehicles that cross", fmt(cross)], ["  one behind the other", fmt(rear)]];
+  }
+  function drawNear(ts) {
+    if (!$("nearMap").checked || !started) return;
+    if (!nearPending && ts - nearAt > 1000) { nearPending = true; nearAt = ts; worker.postMessage({ cmd: "near" }); }
+    if (!near) return;
+    const r = $("view").getBoundingClientRect(), g = $("overlay").getContext("2d"), cam = TV.debugCam();
+    // Few first, so that the worst places are on top.
+    for (const [wx, wy, n] of near.cells.sort((a, b) => a[2] - b[2])) {
+      const x = (wx - cam.x) * cam.scale + r.width / 2, y = (cam.y - wy) * cam.scale + r.height / 2;
+      const level = n >= 10 ? 3 : n >= 5 ? 2 : n >= 2 ? 1 : 0, R = Math.max(7, 4 * cam.scale) * (1 + 0.35 * level);
+      if (x < -R || y < -R || x > r.width + R || y > r.height + R) continue;
+      g.drawImage(nearSpots[level], x - R, y - R, 2 * R, 2 * R);
+    }
+  }
+
   // ------------------------------------------------------------ follow camera
   // Tap a road user: the viewer follows it. The page asks the core for its
   // trip once a second, shows a card and draws the path it has left to go.
@@ -989,6 +1037,7 @@
       ["Mean trip time", s.vehicles_arrived ? `${fmt(s.mean_trip_time / 60, 1)} min` : "–"],
       ["Transit boardings", fmt(s.boardings)],
       ...chargeRows(s),
+      ...nearRows(),
     ];
     $("liveStats").innerHTML = rows.map(([k, v]) => `<tr><td>${k.startsWith("  ") ? "&nbsp;&nbsp;" + k.trim() : k}</td><td>${v}</td></tr>`).join("");
     const faults = s.overlaps + s.conflict_overlaps + s.ped_conflicts;
