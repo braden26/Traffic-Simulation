@@ -937,6 +937,83 @@ check("map import: a bridge goes over the street below it, a ring stays a rounda
   assert.strictEqual(JSON.stringify(E.scenario), now);
 });
 
+// Distance of two lines: the smallest from the points of `a` to the line `b`.
+const lineGap = (a, b) => Math.min(...a.map((p) => Math.min(...b.slice(1).map((q, k) => {
+  const [x0, y0] = b[k], dx = q[0] - x0, dy = q[1] - y0, t = Math.min(1, Math.max(0, ((p[0] - x0) * dx + (p[1] - y0) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(p[0] - x0 - t * dx, p[1] - y0 - t * dy);
+}))));
+const lineOf = (S, r) => { const at = (id) => { const q = S.nodes.find((o) => o.id === id); return [q.x, q.y]; }; return [at(r.from), ...(r.shape || []), at(r.to)]; };
+
+check("map import: a ramp goes beside the motorway, and a sharp bend gets a radius", () => {
+  const E = start();
+  E.open(osmMap({ 1: [-400, 0], 2: [0, 0], 3: [400, 0], 4: [150, -12], 5: [300, -90], 6: [-300, 100], 7: [-200, 100], 8: [-200, 200] }, [
+    [[1, 2, 3], { highway: "motorway", lanes: "4" }], [[2, 4, 5], { highway: "motorway_link" }], [[6, 7, 8], { highway: "residential" }],
+  ]), "map.osm");
+  const S = E.scenario, ramp = S.roads.find((r) => r.priority === 5 && r.forward.length === 1), main = S.roads.find((r) => r.from === ramp.from && r !== ramp);
+  // Four lanes and one lane: 7 + 1.75 m between the middle lines, and 1 m.
+  const far = lineOf(S, ramp).filter((p) => p[0] > 20);
+  assert.ok(far.length > 3 && lineGap(far, lineOf(S, main)) > 8.7, JSON.stringify(lineOf(S, ramp)));
+  const bend = lineOf(S, S.roads.find((r) => r.priority === 0));
+  assert.ok(bend.length > 5, JSON.stringify(bend));
+  for (let k = 2; k < bend.length; k++) {
+    const a = (i) => Math.atan2(bend[i][1] - bend[i - 1][1], bend[i][0] - bend[i - 1][0]);
+    assert.ok(Math.abs(a(k) - a(k - 1)) < 0.5, JSON.stringify(bend));
+  }
+  if (core) eq(core.check(S).problems, []);
+});
+
+check("map import: the repair joins the junctions of a street that is too short, then removes it", () => {
+  const E = start(), fix = { tight: [], drop: [] };
+  const made = { scenario: { nodes: [{ id: "a", x: 0, y: 0 }, { id: "b", x: 40, y: 0 }], roads: [{ id: "w1", from: "a", to: "b", forward: [{}], backward: [] }] } };
+  const bad = [{ severity: "error", path: "roads", message: 'road "w1" (forward): too short (40.0 m)' }];
+  const again = () => E.internals.osmFaults(bad, made, fix);
+  assert.ok(again()); eq([fix.tight.length, fix.drop.length], [1, 0]);
+  assert.ok(again()); eq([fix.tight.length, fix.drop.length], [1, 1]);
+  assert.ok(!again(), "no third try for the same street");
+  assert.ok(!E.internals.osmFaults([{ severity: "error", path: "flows[0]", message: "no route" }], made, fix));
+  const map = osmMap({ 1: [-300, 0], 2: [0, 0], 3: [60, 0], 4: [300, 0], 5: [0, 200], 6: [60, 200] }, [[[1, 2, 3, 4], { highway: "tertiary" }], [[2, 5], { highway: "residential" }], [[3, 6], { highway: "residential" }]]);
+  const count = (f) => { const S = E.internals.fromOsm(map, f).scenario; return [S.nodes.length, S.roads.length]; };
+  eq(count({}), [6, 5]);
+  eq(count({ tight: [{ x: 30, y: 0 }] }), [5, 4]);
+  eq(count({ drop: [{ x: 30, y: 0 }] }), [6, 4]);
+});
+
+check("turn bans: from a map, in the junction panel, and after a road is split, copied or deleted", () => {
+  const E = start();
+  const points = { 1: [-300, 0], 2: [0, 0], 3: [300, 0], 4: [0, 300], 5: [0, -300] };
+  const ways = [[[1, 2], { highway: "secondary" }], [[2, 3], { highway: "secondary" }], [[4, 2], { highway: "residential" }], [[2, 5], { highway: "residential" }]];
+  const rule = (kind, from, to) => `<relation id="9"><member type="way" ref="${from}" role="from"/><member type="node" ref="2" role="via"/><member type="way" ref="${to}" role="to"/><tag k="type" v="restriction"/><tag k="restriction" v="${kind}"/></relation>`;
+  const map = (...rules) => osmMap(points, ways).replace("</osm>", rules.join("") + "</osm>");
+  const road = (x, y) => E.scenario.roads.find((r) => lineOf(E.scenario, r).some((p) => Math.hypot(p[0] - x, p[1] - y) < 1)).id;
+  const bans = () => E.scenario.turn_bans.map((t) => t.from + ">" + t.to).sort();
+  E.open(map(rule("no_left_turn", 0, 2), rule("no_u_turn", 0, 0)), "map.osm");
+  const [w, e, n, s] = [road(-300, 0), road(300, 0), road(0, 300), road(0, -300)];
+  eq(bans(), [w + ">" + n]);
+  if (core) eq(core.check(E.scenario).problems, []);
+  E.open(map(rule("only_right_turn", 0, 3)), "map.osm");
+  eq(bans(), [w + ">" + e, w + ">" + n].sort());
+  // All three ways on: the last one stays.
+  E.open(map(rule("no_left_turn", 0, 2), rule("no_straight_on", 0, 1), rule("no_right_turn", 0, 3)), "map.osm");
+  assert.strictEqual(bans().length, 2);
+
+  E.open(map(rule("no_left_turn", 0, 2)), "map.osm");
+  const S = E.scenario, mid = S.nodes.find((q) => q.x === 0 && q.y === 0).id;
+  const key = (r, dir) => ({ road: r, dir: (S.roads.find((q) => q.id === r).to === mid) === (dir === "in") ? "forward" : "backward" });
+  assert.ok(E.internals.routeBetween(key(w, "in"), key(e, "out"), "car"));
+  assert.ok(!E.internals.routeBetween(key(w, "in"), key(n, "out"), "car"));
+  assert.ok(E.internals.routeBetween(key(w, "in"), key(n, "out"), "bicycle"));
+  // The ban stays with the half that is at the junction.
+  const i = S.roads.findIndex((r) => r.id === w);
+  E.internals.edit(() => E.internals.splitRoad(i, { x: -150, y: 0 }));
+  const near = S.roads.find((r) => (r.from === mid || r.to === mid) && lineOf(S, r).some((p) => p[0] < -100)).id;
+  eq(bans(), [near + ">" + n]);
+  if (core) eq(core.check(S).problems, []);
+  E.internals.edit(() => E.internals.deleteRoad(n));
+  eq(bans(), []);
+  E.undo();
+  eq(bans(), [near + ">" + n]);
+});
+
 check("keys do not change the scenario while a node is dragged", () => {
   const E = start();
   E.scenario = twoRoads();

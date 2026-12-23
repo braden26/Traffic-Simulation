@@ -305,6 +305,18 @@ fn scenario(g: &mut Rng) -> Scenario {
             door_streams: 12,
         });
     }
+    // Turn bans: also of roads that do not meet.
+    for _ in 0..g.below(4) {
+        if s.roads.len() < 2 {
+            break;
+        }
+        let (a, b) = (g.below(s.roads.len()), g.below(s.roads.len()));
+        s.turn_bans.push(TurnBan {
+            node: s.roads[a].to.clone(),
+            from: s.roads[a].id.clone(),
+            to: s.roads[b].id.clone(),
+        });
+    }
     s
 }
 

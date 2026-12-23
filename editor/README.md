@@ -118,6 +118,13 @@ scenarios the way the tools do (split, sketch, reverse, delete, flows for
 all road ends) and checks the results with the real core. It also checks that
 the editor's lane table (classes and widths) matches the core.
 
+## Turn bans
+
+Select a junction (Select tool). The side panel shows the turns from each
+road. Push a turn to ban it for motor vehicles, and push it again to permit
+it. Bicycles, e-scooters and trams can always make the turn. In the file the
+bans are in `turn_bans`: `{ "node", "from", "to" }`.
+
 ## Real streets from OpenStreetMap
 
 1. Open <https://www.openstreetmap.org/export>, show the place (about 1 km
@@ -133,7 +140,10 @@ road class. A map draws one junction as many nodes and an avenue as two lines;
 the import joins these. If a street is then too short for its junctions, the
 import joins more short pieces and tries again, until the check has no error.
 
-Not used: turn bans, bus lanes, tram and rail lines, parking, private roads.
+Turn bans go to the junctions of the scenario (not those with a way as "via",
+those for some hours only, and bans of U-turns, which nobody makes here).
+
+Not used: bus lanes, tram and rail lines, parking, private roads.
 Positions can move by some metres. The heights of bridges are not in the map:
 the import gives 6 m for each layer, only where two streets cross.
 

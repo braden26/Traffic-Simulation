@@ -87,7 +87,7 @@
     return {
       format: "traffic-scenario", version: 1, name: "New scenario", seed: 1, duration: 300, warm_up: 60, frame_interval: 0.5,
       nodes: [], roads: [], flows: [], trips: [], vehicles: [], pedestrian_flows: [], pedestrian_trips: [],
-      stops: [], lines: [], rail_lines: [],
+      stops: [], lines: [], rail_lines: [], turn_bans: [],
     };
   }
   // Make a parsed file safe for the editor: fill the defaults of the format
@@ -119,6 +119,7 @@
       for (const side of ["forward", "backward"]) list(r, side, p).forEach((l, k) => { if (!isObj(l)) fail(`${p}.${side}[${k}]`, "must be a lane object"); });
       if (r.shape !== undefined) list(r, "shape", p).forEach((q, k) => pt(q, `${p}.shape[${k}]`));
     });
+    each("turn_bans", (t, p) => { for (const k of ["node", "from", "to"]) str(t[k], `${p}.${k}`); });
     for (const k of ["flows", "trips"]) each(k, (f, p) => { cls(f); ref(f.from, p + ".from"); ref(f.to, p + ".to"); });
     each("vehicles", (v, p) => { cls(v); ref(v.at, p + ".at"); if (v.to !== undefined && v.to !== null) ref(v.to, p + ".to"); else delete v.to; num(v.pos, p + ".pos"); });
     for (const k of ["pedestrian_flows", "pedestrian_trips"]) each(k, (f, p) => { pt(f.from, p + ".from"); pt(f.to, p + ".to"); });
@@ -134,6 +135,11 @@
   // ------------------------------------------------------------ undo / store
   function snapshot() { return JSON.stringify(S); }
   function commit(before) {
+    // The turn bans of roads that do not meet any more go away with them.
+    if (S.turn_bans.length) {
+      const ends = new Map(S.roads.map((r) => [r.id, r])), at = (id, n) => ends.has(id) && (ends.get(id).from === n || ends.get(id).to === n);
+      S.turn_bans = S.turn_bans.filter((t) => at(t.from, t.node) && at(t.to, t.node));
+    }
     if (before === snapshot()) return;
     undoStack.push(before);
     if (undoStack.length > 200) undoStack.shift();
@@ -596,6 +602,7 @@
     const before = bends(shape.slice(0, pr.seg)), after = bends(shape.slice(pr.seg));
     const b = JSON.parse(JSON.stringify(r));
     b.id = newId("r", S.roads);
+    for (const t of S.turn_bans) if (t.node === r.to) for (const k of ["from", "to"]) if (t[k] === r.id) t[k] = b.id;
     b.from = n.id; b.shape = after;
     r.to = n.id; r.shape = before;
     // The signs stay at the old ends: the new junction gets none of them.
@@ -1091,11 +1098,12 @@
       vehicles: clone(S.vehicles.filter((v) => has(v.at) && has(v.to))),
       stops: clone(S.stops.filter((st) => has(st.at))),
       lines: clone(S.lines.filter((l) => l.route.length && l.route.every(has))),
+      bans: clone(S.turn_bans.filter((t) => ids.has(t.from) && ids.has(t.to))),
       peds: ["pedflow", "pedtrip"].map((type) => clone(listOf(type).filter((_, i) => a.peds.filter((e) => e.type === type && e.i === i).length === 2))),
       rail: clone(S.rail_lines.filter((l, i) => a.rail.filter((e) => e[0] === i).length === l.points.length)),
     };
     editArea(() => {
-      const { roadOf, added, joined } = insertRoads(take.nodes, take.roads);
+      const { nodeOf, roadOf, added, joined } = insertRoads(take.nodes, take.roads);
       // What stands on a street that was there before is not put there twice.
       const ok = (...refs) => refs.every((x) => !x || roadOf.get(x.road));
       const to = (x) => ({ ...x, road: roadOf.get(x.road) });
@@ -1106,6 +1114,7 @@
       for (const l of take.lines) if (ok(...l.route)) S.lines.push({ ...l, route: l.route.map(to), stops: l.stops.filter((x) => stopOf.has(x)).map((x) => stopOf.get(x)) });
       take.peds.forEach((list, k) => { for (const o of list) S[k ? "pedestrian_trips" : "pedestrian_flows"].push({ ...o, from: shift(o.from), to: shift(o.to) }); });
       for (const l of take.rail) S.rail_lines.push({ ...l, points: l.points.map(shift) });
+      for (const t of take.bans) if (roadOf.get(t.from) && roadOf.get(t.to)) S.turn_bans.push({ node: nodeOf.get(t.node), from: roadOf.get(t.from), to: roadOf.get(t.to) });
       const n = joined + joinAll(added);
       toast(`Copied ${added.length} roads.` + (n ? ` ${n} junction${n > 1 ? "s" : ""} with the streets that were there.` : ""));
       // The copy is the new area, so that it can be moved.
@@ -1204,18 +1213,38 @@
 
   // ------------------------------------------------------------ OpenStreetMap
   const OSM_NAME = "Streets from OpenStreetMap (© OpenStreetMap contributors, ODbL)";
-  // Make a scenario from an .osm file. The core tells which streets are too
-  // short for their junctions; then short pieces are joined more, and again.
+  // Make a scenario from an .osm file. The core tells which street is too
+  // short for its junctions. The import then joins these junctions and tries
+  // again; a street that has the same fault a second time goes away.
+  const OSM_TRIES = 60;
+  // Put the streets with errors on the lists for the next try. False: no error that this can correct.
+  function osmFaults(problems, made, fix) {
+    let found = false;
+    for (const p of problems) {
+      if (p.severity !== "error") continue;
+      const m = /road "([^"]+)"/.exec(p.message), k = /^roads\[(\d+)\]/.exec(p.path);
+      const r = k ? made.scenario.roads[+k[1]] : m && made.scenario.roads.find((q) => q.id === m[1]);
+      if (!r) continue;
+      const on = new Map(made.scenario.nodes.map((n) => [n.id, V(n.x, n.y)]));
+      const pts = [on.get(r.from), ...(r.shape || []).map(P), on.get(r.to)];
+      const at = pointAt(pts, polyLen(pts) / 2).p;
+      const again = (list) => list.some((q) => dist(q, at) < 12);
+      if (again(fix.drop)) continue;
+      (again(fix.tight) ? fix.drop : fix.tight).push(at);
+      found = true;
+    }
+    return found;
+  }
   function openOsm(text, name) {
-    const spares = [8, 12, 16, 22, 30, 45];
+    const fix = { tight: [], drop: [] };
     const now = snapshot();
     toast("Reading the map…", 60000);
     const attempt = (k) => {
       let made;
-      try { made = fromOsm(text, spares[k]); } catch (e) { toast(`Cannot read ${name}: ${e.message}.`, 6000); return; }
+      try { made = fromOsm(text, fix); } catch (e) { toast(`Cannot read ${name}: ${e.message}.`, 6000); return; }
       probeCheck(made.scenario, (problems) => {
         if (snapshot() !== now) { toast("The scenario changed while the editor read the map. Open the file again."); return; }
-        if (problems.some((p) => p.severity === "error") && k + 1 < spares.length) { attempt(k + 1); return; }
+        if (k < OSM_TRIES && osmFaults(problems, made, fix)) { attempt(k + 1); return; }
         const before = snapshot();
         S = made.scenario;
         sel = null; draft = null;
@@ -1230,8 +1259,8 @@
     // Let the page show the message first.
     setTimeout(() => attempt(0), 0);
   }
-  function fromOsm(text, spare) {
-    const { nodes, roads, info } = window.osmImport.convert(text, { spare, size: opt.osmSize, service: opt.osmService });
+  function fromOsm(text, fix = {}) {
+    const { nodes, roads, bans, info } = window.osmImport.convert(text, { ...fix, size: opt.osmSize, service: opt.osmService });
     const old = S;
     S = normalise({ name: OSM_NAME, duration: 300, warm_up: 60 });
     geoGen++;
@@ -1240,6 +1269,7 @@
       const plain = roads.map(({ layers: _, ...r }) => ({ ...r, ...(r.shape ? { shape: r.shape.map((q) => q.map(round)) } : {}) }));
       S.nodes = nodes.map((n) => ({ ...n, x: round(n.x), y: round(n.y) }));
       S.roads = plain;
+      S.turn_bans = bans;
       liftLevels(layers);
       joinAll([...S.roads]);
       return { scenario: S, info, roads: S.roads.length };
@@ -1249,6 +1279,9 @@
   // heights. Where two streets cross on two layers, the upper one goes up (or
   // the lower one goes down), and the streets around it make the ramps.
   const LAYER_HEIGHT = 6;
+  // A bridge does not cut a road nearer than this to a junction (m): the piece
+  // would be too short. The junction then gets the height.
+  const LIFT_CLEAR = 30;
   function liftLevels(layers) {
     const layerAt = (r, s) => { const l = (layers.get(r.id) || []).find((q) => s >= q[0] - 5 && s <= q[1] + 5); return l ? l[2] : 0; };
     const lifts = [];
@@ -1266,7 +1299,7 @@
         const [up, su, lu, low, sl, ll] = la > lb ? [a, sa, la, b, sb, lb] : [b, sb, lb, a, sa, la];
         const [r, s, l, other] = lu > 0 ? [up, su, lu, low] : [low, sl, ll, up];
         const g = geo(r), wide = geo(other).ext.right + geo(other).ext.left + 10;
-        for (const d of [-wide, wide]) lifts.push({ id: r.id, end: s + d < END_CLEAR ? r.from : s + d > g.L - END_CLEAR ? r.to : null, p: pointAt(g.pts, Math.min(g.L, Math.max(0, s + d))).p, z: l * LAYER_HEIGHT });
+        for (const d of [-wide, wide]) lifts.push({ id: r.id, end: s + d < LIFT_CLEAR ? r.from : s + d > g.L - LIFT_CLEAR ? r.to : null, p: pointAt(g.pts, Math.min(g.L, Math.max(0, s + d))).p, z: l * LAYER_HEIGHT });
       }
     }
     if (!lifts.length) return;
@@ -1279,7 +1312,7 @@
         const best = list.map((x) => [x, project(roadPts(roadById(x)), t.p).d]).reduce((m, x) => (x[1] < m[1] ? x : m))[0];
         const n0 = S.roads.length, i = roadIndex(best);
         const s = project(roadPts(S.roads[i]), t.p).s, L = geo(S.roads[i]).L;
-        if (s < END_CLEAR) id = S.roads[i].from; else if (L - s < END_CLEAR) id = S.roads[i].to; else id = splitRoad(i, t.p).id;
+        if (s < LIFT_CLEAR) id = S.roads[i].from; else if (L - s < LIFT_CLEAR) id = S.roads[i].to; else id = splitRoad(i, t.p).id;
         if (S.roads.length > n0) list.push(S.roads[i + 1].id);
         pieces.set(t.id, list);
       }
@@ -1384,6 +1417,21 @@
     }
     return out;
   }
+  const turnBan = (node, from, to) => S.turn_bans.find((t) => t.node === node && t.from === from && t.to === to);
+  // The ways on from the roads of a node: { from, to, turn } with the angle
+  // of the turn (left is positive), for a list of the turns.
+  function turnsAt(n) {
+    const roads = S.roads.filter((r) => r.from === n.id || r.to === n.id);
+    const lanes = (r, into) => (r.to === n.id) === into ? r.forward : r.backward || [];
+    const away = (r) => { const pts = roadPts(r); if (r.to === n.id) pts.reverse(); const p = pointAt(pts, Math.min(20, polyLen(pts))).p; return Math.atan2(p.y - n.y, p.x - n.x); };
+    const out = [];
+    for (const from of roads) for (const to of roads) {
+      if (from === to || !lanes(from, true).length || !lanes(to, false).length) continue;
+      const a = away(to) - away(from) + Math.PI;
+      out.push({ from: from.id, to: to.id, turn: Math.atan2(Math.sin(a), Math.cos(a)) });
+    }
+    return out.sort((p, q) => (p.from === q.from ? q.turn - p.turn : 0));
+  }
   const refKey = (r) => r.road + "|" + dirOf(r);
   // Shortest chains of road directions (by length) from the end of `a` to
   // every road direction a class can reach: Dijkstra with a binary heap.
@@ -1410,6 +1458,7 @@
       done.add(k);
       for (const { ref: nx, len } of graph.get(refEnd(cur)) || []) {
         if (nx.road === cur.road) continue; // no U-turn onto the same road
+        if (turnBan(refEnd(cur), cur.road, nx.road) && (S.turn_bans.length && !["bicycle", "escooter", "tram"].includes(cls))) continue;
         const nk = refKey(nx), nd = d + len;
         if (nd < (distTo.has(nk) ? distTo.get(nk) : Infinity)) { distTo.set(nk, nd); prev.set(nk, cur); heap.push([nd, nx]); up(heap.length - 1); }
       }
@@ -2633,6 +2682,13 @@
           if (sg.mode === "actuated") out.push(row("Passage time s", num(sg.passage_time, (v) => (o.signal = { mode: "actuated", passage_time: v || 3 }))));
         }
         out.push(row("Crossings", selectEl(o.crossings || "none", [["none", "None"], ["zebra", "Zebra"], ["signal", "Signalised"], ["uncontrolled", "Unmarked"]], (v) => edit(() => (o.crossings = v)))));
+        const turns = ends > 2 ? turnsAt(o) : [];
+        if (turns.length) out.push(h("div", { class: "muted" }, "Turns of motor vehicles. Push one to ban it, or to permit it again:"));
+        for (const from of new Set(turns.map((t) => t.from))) out.push(row("From " + from, ...turns.filter((t) => t.from === from).map((t) => {
+          const ban = turnBan(o.id, from, t.to), way = t.turn > 0.6 ? "↰" : t.turn < -0.6 ? "↱" : "↑";
+          return h("button", { class: ban ? "ban" : "", title: `${ban ? "Banned" : "Permitted"}: from ${from} into ${t.to}`,
+            onclick: () => edit(() => { if (ban) S.turn_bans = S.turn_bans.filter((q) => q !== turnBan(o.id, from, t.to)); else S.turn_bans.push({ node: o.id, from, to: t.to }); }) }, `${way} ${t.to}`);
+        })));
         out.push(row("x, y", num(o.x, (v) => (o.x = v || 0)), num(o.y, (v) => (o.y = v || 0))));
         out.push(row("Height m", num(o.z || 0, (v) => { if (v) o.z = v; else delete o.z; }), h("span", { class: "muted" }, "over the ground; a tunnel is below 0")));
         out.push(del);
@@ -3174,6 +3230,6 @@
     junctionText,
     get live() { return { on: live.on, playing: live.playing, shown: live.shown, last: live.last }; },
     // Internals for editor/test/editor.test.js.
-    internals: { fromOsm, setRoadType, get area() { return area; }, pasteArea, deleteArea, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
+    internals: { fromOsm, osmFaults, setRoadType, get area() { return area; }, pasteArea, deleteArea, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();

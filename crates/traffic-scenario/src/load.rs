@@ -5,7 +5,7 @@
 //! exist) and reports each problem with the path of the field, for example
 //! `roads[2].to`. It never panics on bad input.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use traffic_sim::geom::{Polyline, Vec2};
 use traffic_sim::network::{
@@ -1012,6 +1012,7 @@ pub fn load(s: &Scenario, params: Params) -> Result<Loaded, Vec<Problem>> {
         };
         b.add_crossings(i, ctl);
     }
+    ban_turns(s, &links, &mut b, &mut pr);
     let mut net = match b.build(&params) {
         Ok(n) => n,
         Err(e) => {
@@ -1497,7 +1498,91 @@ fn lane_pos(sim: &Simulation, link: LinkId, lane: usize, pos: f64) -> (f64, bool
 }
 
 /// Replace "link N" in a core build error with the road name.
+/// The turn bans of the file. A ban that has no effect (a one-way road the
+/// other way) is a warning; one that leaves no way on is an error.
+fn ban_turns(
+    s: &Scenario,
+    links: &HashMap<RoadRef, LinkId>,
+    b: &mut NetworkBuilder,
+    pr: &mut Problems,
+) {
+    // The direction of a road into (or out of) a node, if it has lanes.
+    let link = |road: &Road, node: &str, into: bool| {
+        let dir = if (road.to == node) == into {
+            Dir::Forward
+        } else {
+            Dir::Backward
+        };
+        links
+            .get(&RoadRef {
+                road: road.id.clone(),
+                dir,
+            })
+            .copied()
+    };
+    let mut banned: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+    for (i, t) in s.turn_bans.iter().enumerate() {
+        let path = format!("turn_bans[{i}]");
+        let find = |id: &str| {
+            s.roads
+                .iter()
+                .find(|r| r.id == id && (r.from == t.node || r.to == t.node))
+        };
+        let (Some(from), Some(to)) = (find(&t.from), find(&t.to)) else {
+            pr.error(
+                &path,
+                format!(
+                    "roads \"{}\" and \"{}\" do not meet at node \"{}\"",
+                    t.from, t.to, t.node
+                ),
+            );
+            continue;
+        };
+        if t.from == t.to {
+            pr.warn(
+                &path,
+                "has no effect: vehicles do not turn back at a junction",
+            );
+            continue;
+        }
+        let (Some(a), Some(c)) = (link(from, &t.node, true), link(to, &t.node, false)) else {
+            pr.warn(
+                &path,
+                format!(
+                    "has no effect: one-way roads do not permit \"{}\" to \"{}\"",
+                    t.from, t.to
+                ),
+            );
+            continue;
+        };
+        b.ban_turn(a, c);
+        banned.entry((&t.node, &t.from)).or_default().insert(&t.to);
+    }
+    for ((node, from), to) in &banned {
+        let on = |r: &&Road| {
+            r.id != *from && (r.from == *node || r.to == *node) && link(r, node, false).is_some()
+        };
+        if s.roads
+            .iter()
+            .filter(on)
+            .all(|r| to.contains(r.id.as_str()))
+        {
+            pr.error(
+                "turn_bans",
+                format!(
+                    "no way on from road \"{from}\" at node \"{node}\": all its turns are banned"
+                ),
+            );
+        }
+    }
+}
+
 fn rename_links(msg: &str, names: &[String]) -> String {
+    // "links 3 and 4 meet" names two of them.
+    let pair = msg
+        .strip_prefix("links ")
+        .map(|m| format!("link {}", m.replacen(" and ", " and link ", 1)));
+    let msg = pair.as_deref().unwrap_or(msg);
     let mut out = String::new();
     let mut rest = msg;
     while let Some(i) = rest.find("link ") {
@@ -1536,5 +1621,9 @@ mod tests {
             "manual connection 0->1"
         );
         assert_eq!(rename_links("link 9: x", &names), "link 9: x");
+        assert_eq!(
+            rename_links("links 0 and 1 meet at node 2", &names),
+            "road \"a\" (forward) and road \"a\" (backward) meet at node 2"
+        );
     }
 }

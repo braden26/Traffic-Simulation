@@ -70,6 +70,9 @@ pub struct Scenario {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub roads: Vec<Road>,
+    /// Turns that motor vehicles must not make.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_bans: Vec<TurnBan>,
     /// Poisson vehicle flows between two road ends.
     #[serde(default)]
     pub flows: Vec<Flow>,
@@ -116,6 +119,7 @@ impl Default for Scenario {
             stops: vec![],
             lines: vec![],
             rail_lines: vec![],
+            turn_bans: vec![],
         }
     }
 }
@@ -264,6 +268,18 @@ pub struct Road {
     /// Sidewalk width on each kerb side (m). 0 = no sidewalk.
     #[serde(default)]
     pub sidewalk: f64,
+}
+
+/// A sign "no turn": at this node, motor vehicles that come from one road must
+/// not go into the other. Bicycles, e-scooters and trams may.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TurnBan {
+    pub node: String,
+    /// Road that the vehicles come from.
+    pub from: String,
+    /// Road that they must not go into.
+    pub to: String,
 }
 
 /// Direction along a road.
