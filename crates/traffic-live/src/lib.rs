@@ -48,6 +48,11 @@
 //!    directions) gets the speed limit `limit` m/s; `limit` < 0 puts back
 //!    the limit as built. Returns the number of streets changed, or 0
 //!    (output = the reason as JSON text).
+//!    Signals: `tl_signal_at(x, y)`: output = the plan of the signal nearest
+//!    to (x, y) m ([`SignalInfo`] JSON). `tl_signal(node)`: the same for the
+//!    signal at junction `node`. `tl_signal_green(node, phase, seconds)`: set
+//!    one green time; `tl_signal_reset(node)`: as built; output = the new
+//!    plan. All return 0, or 1 (output = the reason as JSON text).
 //!    Delay map: `tl_link_lanes()`: output = the lane ids of each link (JSON
 //!    list of lists, by link id); `tl_heat()`: output = per link the mean
 //!    speed of its road users now over its speed limit, or -1 when it is
@@ -86,6 +91,20 @@ pub const DEMAND_UNTIL: f64 = 30.0 * 86_400.0;
 /// Links within this distance (m) of the view stay in the full model, so
 /// that vehicles near the edge of the screen do not come and go.
 pub const VIEW_MARGIN: f64 = 60.0;
+
+/// A tap this near (m) to the centre of a junction means its signal.
+const SIGNAL_REACH: f64 = 45.0;
+
+/// The plan of a signal, with its place (m) and the travel directions of the
+/// streets of each phase (unit vectors).
+#[derive(serde::Serialize)]
+pub struct SignalInfo {
+    pub x: f64,
+    pub y: f64,
+    pub headings: Vec<Vec<[f64; 2]>>,
+    #[serde(flatten)]
+    pub plan: traffic_sim::sim::SignalPlan,
+}
 
 /// People this far (m) outside the view still go to the page, and still
 /// avoid each other.
@@ -198,6 +217,8 @@ pub struct LiveStats {
     pub deliveries: u64,
     /// Streets with a changed speed limit: a sign at the start of each.
     pub speed_zones: Vec<ZoneView>,
+    /// Places (m) of the junctions whose green times the player changed.
+    pub changed_signals: Vec<[f64; 2]>,
     /// Incidents now (broken-down cars).
     pub incidents: Vec<IncidentView>,
     /// Fault counters (must stay 0).
@@ -339,6 +360,24 @@ impl LiveRun {
         Ok(links)
     }
 
+    /// The green times and queues of the signal at junction `node`.
+    pub fn signal(&self, node: usize) -> Result<SignalInfo, String> {
+        let sim = &self.city.sim;
+        let plan = sim.signal_plan(node)?;
+        let p = sim.net.nodes[node].pos;
+        // Travel directions of the streets with green, for the labels.
+        let headings = plan.phases.iter().map(|q| {
+            let dir = |&l: &usize| sim.net.links[l].reference.end_dir();
+            q.links.iter().map(dir).map(|d| [d.x, d.y]).collect()
+        });
+        Ok(SignalInfo {
+            x: p.x,
+            y: p.y,
+            headings: headings.collect(),
+            plan,
+        })
+    }
+
     /// Delay map: per link, the mean speed of the motor vehicles and riders
     /// on it now (micro and fast model) over its speed limit, rounded to
     /// 0.01; -1 for a link with nobody on it. Incidents and double-parked
@@ -448,6 +487,11 @@ impl LiveRun {
                 .collect(),
             deliveries_now: sim.deliveries_now().len(),
             deliveries: sim.stats.deliveries,
+            changed_signals: sim
+                .changed_signals()
+                .iter()
+                .map(|&n| [sim.net.nodes[n].pos.x, sim.net.nodes[n].pos.y])
+                .collect(),
             speed_zones: sim
                 .speed_zones()
                 .iter()
@@ -759,6 +803,63 @@ pub extern "C" fn tl_speed_limit(x: f64, y: f64, limit: f64) -> u32 {
             }
         }
     })
+}
+
+/// The plan of a signal, after `change` (see the module documentation).
+fn signal_reply(
+    node: impl FnOnce(&LiveRun) -> Result<usize, String>,
+    change: impl FnOnce(&mut LiveRun, usize) -> Result<(), String>,
+) -> u32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(run) = &mut s.run else { return 2 };
+        let info = node(run).and_then(|n| {
+            change(run, n)?;
+            run.signal(n)
+        });
+        let (code, out) = match &info {
+            Ok(i) => (0, serde_json::to_vec(i)),
+            Err(e) => (1, serde_json::to_vec(e)),
+        };
+        s.out = out.unwrap();
+        code
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal_at(x: f64, y: f64) -> u32 {
+    let near = |r: &LiveRun| {
+        let at = r.city.sim.signal_at(Vec2::new(x, y), SIGNAL_REACH);
+        at.ok_or_else(|| "no traffic light here".to_string())
+    };
+    signal_reply(near, |_, _| Ok(()))
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal(node: u32) -> u32 {
+    signal_reply(|_| Ok(node as usize), |_, _| Ok(()))
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal_green(node: u32, phase: u32, seconds: f64) -> u32 {
+    signal_reply(
+        |_| Ok(node as usize),
+        |r, n| {
+            let plan = r.city.sim.signal_plan(n)?;
+            let mut greens: Vec<f64> = plan.phases.iter().map(|p| p.green).collect();
+            *greens.get_mut(phase as usize).ok_or("no such phase")? = seconds;
+            // (A longest time as built can be above the limit.)
+            for (g, p) in greens.iter_mut().zip(&plan.phases) {
+                *g = g.clamp(p.least, p.most);
+            }
+            r.city.sim.set_signal_greens(n, &greens)
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn tl_signal_reset(node: u32) -> u32 {
+    signal_reply(|_| Ok(node as usize), |r, n| r.city.sim.reset_signal(n))
 }
 
 /// Lane ids of each link (JSON list of lists).

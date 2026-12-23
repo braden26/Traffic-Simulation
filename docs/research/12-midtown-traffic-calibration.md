@@ -63,9 +63,24 @@ What changed (with the lane choice of PR 37, which took the avenues from about
 Open:
 
 - The speeds are near the data, but the streets carry only 50-60 % of the
-  volume of today at these speeds. Probable cause: on the avenues,
-  drivers who go straight stay in the edge lanes behind cars that wait to turn,
-  while the middle lanes have room.
+  volume of today at these speeds. Tests at 0.9 of the volume of today
+  (warm-up 1,000 s, then 270 s; two seeds differ by up to 0.04):
+
+  | Test | Avenues | Cross streets |
+  |---|---|---|
+  | As it is | 0.52 | 0.54 |
+  | 5 % of the people on foot | 0.67 | 0.76 |
+  | Two lanes on the one-lane streets | 0.52 | 0.53 |
+  | Bias away from lanes with turning cars | 0.50-0.54 | 0.54-0.57 |
+  | The same, lane plan for the next junction only | 0.56-0.59 | 0.55-0.61 |
+
+  Turns that wait for people hold the edge lanes of the avenues: 83 % of the
+  cars there go straight on, most of them because they turn within the next
+  300 m. The lane choice changes little. One junction alone is not stricter
+  than the HCM (`examples/turn_capacity.rs`), so the counts themselves (most
+  from 2012-2019, before lanes went to buses and bicycles) can be too high for
+  today. Bus lanes and the early walk signal (LPI) are not in the model; both
+  take capacity from cars.
 - At demand 1.0 the number of vehicles still grows slowly: about 4,700 after
   one hour and 5,900 after two hours (fast model).
 

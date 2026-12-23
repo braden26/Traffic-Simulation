@@ -38,6 +38,7 @@ mod kerb;
 pub(crate) mod lane_plan;
 mod meso;
 mod pickup;
+mod signal_plan;
 mod swept;
 mod trip;
 mod weather;
@@ -46,6 +47,7 @@ mod zones;
 pub(crate) use blockers::{EITHER_SIDE, NO_WAY};
 pub use meso::{MESO_SATURATION_FLOW, MESO_TAIL, MESO_WAVE_SPEED};
 pub use pickup::{Held, HeldBody, NewUser, PutSpot, PED_ID_BASE};
+pub use signal_plan::{PhasePlan, SignalPlan};
 pub use trip::TripInfo;
 
 /// One entry of the per-lane occupancy index.
@@ -154,6 +156,8 @@ pub struct Simulation {
     pub params: Params,
     pub net: Network,
     pub signals: Signals,
+    /// Signals that the player changed, as built (`set_signal_greens`).
+    built_signals: Vec<signal_plan::BuiltSignal>,
     pub time: f64,
     pub tick: u64,
     pub seed: u64,
@@ -297,6 +301,7 @@ impl Simulation {
             reach,
             params,
             signals,
+            built_signals: Vec::new(),
             time: 0.0,
             tick: 0,
             seed,

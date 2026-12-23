@@ -308,6 +308,12 @@ vehicle has not passed.
 Gaps (pass 7): HCM two-way stop values; roundabout single-lane t_c 4.98 s,
 t_f 2.61 s; multilane 4.55 s / 2.54 s.
 
+Green times by the player (`src/sim/signal_plan.rs`): `signal_plan(node)` gives
+the green time of the vehicles in each phase, its limits and the vehicles that
+stand there; `set_signal_greens` sets fixed times (4 s of WALK plus the
+pedestrian clearance to 90 s), `reset_signal` puts back the signal as built.
+Yellow, all-red and clearance do not change. Checks: `tests/signal_plan.rs`.
+
 ## 6. Pedestrians
 
 Large crowds: `set_walks(false)` stops the pedestrian flows, and

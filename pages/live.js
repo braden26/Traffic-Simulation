@@ -72,6 +72,12 @@
         } else if (m.cmd === "speed") {
           const n = x.tl_speed_limit(m.x, m.y, m.limit);
           postMessage({ type: "speed", n, limit: m.limit, error: n ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "signal") {
+          // At a place, a new green time of a phase, as built, or the state.
+          const r = m.x != null ? x.tl_signal_at(m.x, m.y) : m.reset ? x.tl_signal_reset(m.node)
+            : m.phase != null ? x.tl_signal_green(m.node, m.phase, m.green) : x.tl_signal(m.node);
+          const out = JSON.parse(text());
+          postMessage({ type: "signal", open: m.x != null, plan: r === 0 ? out : null, error: r === 0 ? "" : out });
         } else if (m.cmd === "pick") {
           const r = x.tl_pick_up(m.id);
           postMessage({ type: "pick", id: m.id, ok: r === 0, error: r === 0 ? "" : JSON.parse(text()) });
@@ -139,6 +145,7 @@
     started = false; inFlight = 0; lastT = 0; shownT = 0; hist = []; lastStats = null; behind = false;
     linkLanes = null; heat = null; heatPending = false; heatAt = -1e9;
     trip = null; tripId = null; tripPending = false; tripAt = -1e9; $("tripCard").classList.add("hidden");
+    closeSignal();
     // The new run has nothing in the hand (a reply that was pending is lost).
     held = null; landings = []; inHand.clear(); pickReq = null; pending = false; setTool(null);
     mark = null; checkBusy = false; dropLanes = {};
@@ -200,6 +207,8 @@
     } else if (m.type === "speed") {
       $("incHint").textContent = m.n ? (m.limit < 0 ? "Speed limit back to normal on this street." : `Speed limit ${zoneLabel(m.limit)} on this street (${m.n === 2 ? "both directions" : "one way"}).`)
         : `Not changed: ${m.error}.`;
+    } else if (m.type === "signal") {
+      onSignal(m);
     } else if (m.type === "pick" || m.type === "drop" || m.type === "place") {
       onHand(m);
     } else if (m.type === "check") {
@@ -239,6 +248,7 @@
     drawHeat(ts);
     drawTrip(ts);
     drawHand(ts);
+    askSignal(ts);
     sendView(ts);
     // Keep frames a little ahead of the shown time. Above 4x, frames are
     // further apart (the viewer interpolates between them).
@@ -304,7 +314,7 @@
     $("pickBtn").setAttribute("aria-pressed", String(t === "pick"));
     $("addBtn").setAttribute("aria-pressed", String(t === "add"));
     $("stage").classList.toggle("hand", !!t);
-    if (t && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
+    if (t && incMode) { incMode = null; $("incLane").setAttribute("aria-pressed", "false"); $("incStreet").setAttribute("aria-pressed", "false"); $("zoneBtn").setAttribute("aria-pressed", "false"); $("sigBtn").setAttribute("aria-pressed", "false"); $("stage").classList.remove("placing"); }
     handHint(t === "pick" ? "Tap a car, bicycle or person to pick it up." : t === "add" ? addHint() : "");
   }
   function addHint() { return `Tap a ${held.code === 4 ? "sidewalk" : "street"} to add ${held.code === 3 ? "an" : "a"} ${NAMES[held.code]}. Each tap adds one (Esc stops).`; }
@@ -315,6 +325,7 @@
     if (e.key !== "Escape") return;
     if (tool) setTool(null);
     else if (incMode) setIncMode(incMode);
+    else closeSignal();
   });
   // The road user under a world point in the frame on the screen.
   function agentAt(wx, wy) {
@@ -965,8 +976,9 @@
     $("incLane").setAttribute("aria-pressed", String(incMode === "lane"));
     $("incStreet").setAttribute("aria-pressed", String(incMode === "street"));
     $("zoneBtn").setAttribute("aria-pressed", String(incMode === "speed"));
+    $("sigBtn").setAttribute("aria-pressed", String(incMode === "signal"));
     stage.classList.toggle("placing", !!incMode);
-    $("incHint").textContent = incMode ? "Tap a street on the map." : "";
+    $("incHint").textContent = incMode === "signal" ? "Tap a junction with traffic lights." : incMode ? "Tap a street on the map." : "";
   }
   function worldAt(e) {
     const r = $("view").getBoundingClientRect(), cam = TV.debugCam();
@@ -974,17 +986,62 @@
   }
   for (const type of ["pointerdown", "pointermove", "pointerup", "click", "wheel"]) {
     stage.addEventListener(type, (e) => {
-      if (!incMode || tool || e.target.closest("#zoom") || type === "wheel" || type === "pointermove") return;
+      if (!incMode || tool || e.target.closest("#zoom, #sigCard") || type === "wheel" || type === "pointermove") return;
       e.stopPropagation();
       e.preventDefault();
       if (type === "pointerup" && started) {
         const [x, y] = worldAt(e);
         if (incMode === "speed") worker.postMessage({ cmd: "speed", x, y, limit: +$("zoneVal").value });
+        else if (incMode === "signal") worker.postMessage({ cmd: "signal", x, y });
         else worker.postMessage({ cmd: "incident", x, y, whole: incMode === "street" });
         setIncMode(incMode); // one placement per press: the mode goes off
       }
     }, true);
   }
+  // Green times: the card of one signal, with a slider for each phase. The
+  // core sends the queues once a second.
+  let signal = null, signalAt = -1e9;
+  function closeSignal() { signal = null; $("sigCard").classList.add("hidden"); }
+  function phaseName(headings) {
+    const on = [["North", 0, 1], ["South", 0, -1], ["East", 1, 0], ["West", -1, 0]]
+      .filter(([, x, y]) => headings.some((h) => h[0] * x + h[1] * y > 0.71)).map((q) => q[0]);
+    if (!on.length) return "People on foot only";
+    return on.map((n, i) => (i ? n.toLowerCase() : n) + (i < on.length - 1 ? "-" : "bound")).join(" and ");
+  }
+  function onSignal(m) {
+    if (!m.plan) { if (m.open) $("incHint").textContent = `Not opened: ${m.error}. Tap nearer to the middle of a junction.`; return; }
+    const card = $("sigCard"), p = m.plan;
+    if (m.open) {
+      $("incHint").textContent = "";
+      card.innerHTML = "<b>Green times of this traffic light</b>"
+        + p.phases.map((q, i) => `<div class="row"><label for="sig${i}"><span class="dot"></span>${phaseName(p.headings[i])}</label><span id="sigV${i}"></span></div>`
+          + `<input id="sig${i}" type="range" step="1" min="${Math.ceil(q.least)}" max="${Math.floor(q.most)}"><div class="muted" id="sigQ${i}"></div>`).join("")
+        + `<div class="foot"><span id="sigC" class="muted"></span><button id="sigReset">Reset</button><button id="sigClose">Close</button></div>`;
+      p.phases.forEach((q, i) => {
+        const el = $("sig" + i);
+        el.oninput = () => { $("sigV" + i).textContent = `${el.value} s`; };
+        el.onchange = () => { if (signal) worker.postMessage({ cmd: "signal", node: signal.node, phase: i, green: +el.value }); };
+      });
+      $("sigReset").onclick = () => { if (signal) { p.phases.forEach((q, i) => $("sig" + i).blur()); worker.postMessage({ cmd: "signal", node: signal.node, reset: true }); } };
+      $("sigClose").onclick = closeSignal;
+      card.classList.remove("hidden");
+    } else if (!signal || signal.node !== p.node) return; // closed since
+    signal = p;
+    p.phases.forEach((q, i) => {
+      const el = $("sig" + i);
+      if (!el.matches(":active")) { el.value = Math.round(q.green); $("sigV" + i).textContent = `${Math.round(q.green)} s`; }
+      card.querySelectorAll(".dot")[i].classList.toggle("on", q.on);
+      $("sigQ" + i).textContent = q.links.length ? `${q.queue} vehicle${q.queue === 1 ? "" : "s"} standing` : "";
+    });
+    $("sigC").textContent = (p.adapts ? "Adapts to the traffic. Longest cycle " : "Cycle ") + `${Math.round(p.cycle)} s${p.changed ? " (changed)" : ""}`;
+    $("sigReset").disabled = !p.changed;
+  }
+  function askSignal(ts) {
+    if (!signal || ts - signalAt < 1000) return;
+    signalAt = ts;
+    worker.postMessage({ cmd: "signal", node: signal.node });
+  }
+
   // Speed limits in the page's units; -1 = the limit as built.
   const MPH = 0.44704, KMH = 1 / 3.6;
   const ZONES = C.units === "mph" ? [10, 15, 20, 25, 30, 35, 40].map((v) => [v * MPH, `${v} mph`])
@@ -992,6 +1049,7 @@
   function zoneLabel(v) { const z = ZONES.find((q) => Math.abs(q[0] - v) < 1e-6); return z ? z[1] : `${(v * 3.6).toFixed(0)} km/h`; }
   $("zoneVal").innerHTML = ZONES.map(([v, t], i) => `<option value="${v}"${i === 1 ? " selected" : ""}>${t}</option>`).join("") + `<option value="-1">normal (as built)</option>`;
   $("zoneBtn").onclick = () => setIncMode("speed");
+  $("sigBtn").onclick = () => setIncMode("signal");
   $("incLane").onclick = () => setIncMode("lane");
   $("incStreet").onclick = () => setIncMode("street");
   $("incClear").onclick = () => { if (worker) worker.postMessage({ cmd: "clearIncidents" }); $("incHint").textContent = ""; };
@@ -1044,6 +1102,13 @@
         g.fillStyle = "#111"; g.font = "bold 11px system-ui, sans-serif"; g.fillText(String(n), sx, sy + 4);
       }
     }
+    // Junctions with changed green times, and the one on the card.
+    const ring = (x, y, colour, width) => {
+      g.strokeStyle = colour; g.lineWidth = width;
+      g.beginPath(); g.arc((x - cam.x) * cam.scale + r.width / 2, (cam.y - y) * cam.scale + r.height / 2, Math.max(9, 16 * cam.scale), 0, 7); g.stroke();
+    };
+    for (const [x, y] of (lastStats && lastStats.changed_signals) || []) ring(x, y, "rgba(255,176,0,0.8)", 2);
+    if (signal) ring(signal.x, signal.y, "#ffb000", 4);
     if (!list.length) return;
     for (const i of list) {
       const sx = (i.x - cam.x) * cam.scale + r.width / 2, sy = (cam.y - i.y) * cam.scale + r.height / 2;
