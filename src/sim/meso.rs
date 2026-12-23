@@ -24,12 +24,16 @@
 //!
 //! Not in the meso model: transit vehicles (they stay micro), broken-down
 //! vehicles, links with transit stops or incidents. Meso vehicles do not
-//! interact with pedestrians, and they do not take the random en-route
-//! re-route of `maybe_reroute`; they choose a new route when a link of
-//! their route is closed.
+//! take the random en-route re-route of `maybe_reroute`; they choose a new
+//! route when a link of their route is closed.
+//!
+//! Turning vehicles let the people on the crossing go first: the capacity of
+//! the turn falls with the people per hour that the pedestrian flows bring
+//! to that crossing (HCM 7th ed., pedestrian adjustment for turning groups).
+//! A planned stop in the lane (`kerb`) takes its time, and blocks one lane.
 use super::{Simulation, SPAWN_MIN_GAP, SPAWN_TIME_GAP};
 use crate::geom::Vec2;
-use crate::network::{LaneId, LinkId, Sign, Turn};
+use crate::network::{LaneId, LinkId, PathRef, Sign, Turn};
 use crate::rng::hash_words;
 use crate::routing::route;
 use crate::vehicle::{Vehicle, VehicleId};
@@ -54,12 +58,29 @@ const MESO_GRIDLOCK_WAIT: f64 = 120.0;
 /// Start-up lost time at a signal (s): HCM 7th ed. default 2.0 s. Meso
 /// vehicles start to cross this long after the aspect turns green.
 const START_UP_LOST_TIME: f64 = 2.0;
-/// Capacity factors by turn [D], after the HCM saturation flow
-/// adjustments: right turn 0.85 (f_RT for an exclusive lane, pedestrians
-/// light); a left turn across opposing traffic without a protected phase
-/// about 0.5 (f_LT for permitted lefts at moderate opposing flow).
+/// Capacity factors by turn, after the HCM saturation flow adjustments:
+/// near-side turn 0.85 (f_RT for an exclusive lane); far-side turn 0.95
+/// (f_LT), but about 0.5 [D] across opposing traffic without a protected
+/// phase (permitted lefts at moderate opposing flow).
 const NEAR_TURN_FACTOR: f64 = 0.85;
-const FAR_TURN_FACTOR: f64 = 0.5;
+const FAR_TURN_FACTOR: f64 = 0.95;
+const FAR_TURN_OPPOSED_FACTOR: f64 = 0.5;
+/// People come over a crossing in its green only: about half of the cycle [D].
+const PED_GREEN_SHARE: f64 = 0.5;
+/// The pedestrian flows can start and end: add them up again after this
+/// time (s).
+const WALKERS_EVERY: f64 = 300.0;
+
+/// Share of the green time in which the people on a crossing leave a turning
+/// vehicle no room, for `flow` people per hour of green (HCM 7th ed.,
+/// signalized intersections, pedestrian-bicycle adjustment).
+fn crossing_occupancy(flow: f64) -> f64 {
+    if flow <= 1000.0 {
+        flow / 2000.0
+    } else {
+        (0.4 + flow / 10_000.0).min(0.9)
+    }
+}
 
 /// A vehicle in a meso queue.
 #[derive(Clone, Debug)]
@@ -86,6 +107,8 @@ pub(crate) struct MesoLink {
     pub free: f64,
     /// Capacity credit (vehicles).
     pub credit: f64,
+    /// Vehicles that stand in a lane for a stop: (from, until).
+    pub stops: Vec<(f64, f64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,11 +117,17 @@ pub(crate) struct Meso {
     /// Per signal group: time its aspect last turned green.
     pub green_since: Vec<f64>,
     last_aspect: Vec<bool>,
+    /// Per connector: time from which its lane can send the next vehicle.
+    next_go: Vec<f64>,
+    /// Per crossing: people per hour from the pedestrian flows at demand 1.
+    walkers: Vec<f64>,
+    /// Number of flows and time slot of `walkers`.
+    walkers_of: Option<(usize, u64)>,
 }
 
 impl Meso {
     pub fn new(links: usize) -> Self {
-        Meso { links: vec![MesoLink::default(); links], green_since: Vec::new(), last_aspect: Vec::new() }
+        Meso { links: vec![MesoLink::default(); links], ..Default::default() }
     }
     pub fn count(&self) -> usize {
         self.links.iter().map(|l| l.queue.len()).sum()
@@ -302,6 +331,7 @@ impl Simulation {
             self.vehicles[id].alive = false;
             self.free_ids.push(id);
             let entered = veh.enter_link_time.min(now);
+            let ready = ready + self.meso_stop(link, &mut veh, now);
             self.meso_push(link, MesoVehicle { veh, entered, ready, blocked: 0.0 });
             absorbed = true;
         }
@@ -309,6 +339,7 @@ impl Simulation {
             self.rebuild_occupancy();
         }
         self.meso_refresh_free();
+        self.meso_refresh_walkers();
         // 2. Due vehicles leave their link.
         let alpha = self.params.routing.ema_alpha;
         let sat = MESO_SATURATION_FLOW * self.params.weather.capacity_factor;
@@ -318,7 +349,9 @@ impl Simulation {
             }
             let n_lanes = self.net.links[link].lanes.len() as f64;
             let ml = &mut self.meso.links[link];
-            ml.credit = (ml.credit + n_lanes * sat * dt).min(n_lanes.max(1.0));
+            ml.stops.retain(|t| t.1 > now);
+            let blocked = ml.stops.iter().filter(|t| t.0 <= now).count() as f64;
+            ml.credit = (ml.credit + (n_lanes - blocked).max(0.0) * sat * dt).min(n_lanes.max(1.0));
             let mut used_lanes: Vec<LaneId> = Vec::new();
             let mut i = 0;
             while i < self.meso.links[link].queue.len() {
@@ -347,6 +380,81 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    /// The planned stop of `veh` on `link`, if any: returns its time (s), and
+    /// books the lane that it blocks. The vehicle comes onto the link now.
+    fn meso_stop(&mut self, link: LinkId, veh: &mut Vehicle, now: f64) -> f64 {
+        let Some(d) = veh.delivery.take_if(|d| d.link == link && d.until.is_none()) else { return 0.0 };
+        let v_free = veh.driver.desired_speed(self.net.lanes[self.net.links[link].lanes[0]].speed_limit).max(1.0);
+        let from = now + d.s / v_free;
+        self.meso.links[link].stops.push((from, from + d.dwell));
+        if veh.class == crate::vehicle::VehicleClass::Car {
+            self.stats.passenger_stops += 1;
+        } else {
+            self.stats.deliveries += 1;
+        }
+        d.dwell + accel_loss(0.0, v_free, veh.driver.idm_a)
+    }
+
+    /// Add up the people per hour on each crossing.
+    fn meso_refresh_walkers(&mut self) {
+        let key = (self.ped_flows.len(), (self.time / WALKERS_EVERY) as u64);
+        if self.meso.walkers_of == Some(key) {
+            return;
+        }
+        self.meso.walkers_of = Some(key);
+        let mut walkers = vec![0.0; self.net.crossings.len()];
+        for &(a, b, rate, start, end) in &self.ped_flows {
+            if self.time < start || self.time >= end {
+                continue;
+            }
+            let path = self.walk_paths.entry((a, b)).or_insert_with(|| crate::routing::walk_path(&self.net, a, b));
+            for &e in path.iter().flatten() {
+                if let Some(x) = self.net.walk_edges[e].crossing {
+                    walkers[x] += rate * 3600.0;
+                }
+            }
+        }
+        self.meso.walkers = walkers;
+        self.meso.next_go.resize(self.net.lanes.len(), f64::NEG_INFINITY);
+    }
+
+    /// Capacity of connector `c` as a share of the saturation flow.
+    fn meso_turn_factor(&self, c: LaneId) -> f64 {
+        let cl = &self.net.lanes[c];
+        let from = cl.from_lane.map(|q| self.net.lanes[q].geom.end_dir());
+        let base = match cl.turn {
+            Turn::Straight => return 1.0,
+            Turn::Near => NEAR_TURN_FACTOR,
+            Turn::Far | Turn::UTurn => {
+                let opposed = cl.conflicts.iter().any(|k| match k.other {
+                    PathRef::Lane(o) if k.i_yield => {
+                        let other = self.net.lanes[o].from_lane.map(|q| self.net.lanes[q].geom.end_dir());
+                        from.zip(other).is_some_and(|(a, b)| a.dot(b) < -0.5)
+                    }
+                    _ => false,
+                });
+                if opposed {
+                    FAR_TURN_OPPOSED_FACTOR
+                } else {
+                    FAR_TURN_FACTOR
+                }
+            }
+        };
+        // The crossing at the exit (the one at the entry has a red signal).
+        let people = cl
+            .conflicts
+            .iter()
+            .filter_map(|k| match k.other {
+                PathRef::Crossing(x) if k.my_begin > 0.5 * cl.length => self.meso.walkers.get(x).copied(),
+                _ => None,
+            })
+            .fold(0.0, f64::max);
+        let occupied = crossing_occupancy(people * self.demand_factor() / PED_GREEN_SHARE);
+        // With more than one lane to turn into, drivers go around people.
+        let lanes = cl.to_lane.and_then(|t| self.net.lanes[t].link).map_or(1, |l| self.net.links[l].lanes.len());
+        base * (1.0 - if lanes > 1 { 0.6 } else { 1.0 } * occupied)
     }
 
     fn meso_push(&mut self, link: LinkId, m: MesoVehicle) {
@@ -422,7 +530,7 @@ impl Simulation {
                     self.signals.aspect(g) == crate::signals::Aspect::Green
                         && now - self.meso.green_since.get(g).copied().unwrap_or(f64::NEG_INFINITY) >= START_UP_LOST_TIME
                 });
-                if green && conn.is_none() {
+                if green && conn.is_none() && self.meso.next_go[c] <= now {
                     conn = Some(c);
                 }
             }
@@ -435,11 +543,7 @@ impl Simulation {
         }
         let Some(c) = conn else { return false };
         let cl = &self.net.lanes[c];
-        let mut factor = match cl.turn {
-            Turn::Straight => 1.0,
-            Turn::Near => NEAR_TURN_FACTOR,
-            Turn::Far | Turn::UTurn => FAR_TURN_FACTOR,
-        };
+        let mut factor = self.meso_turn_factor(c);
         if self.net.links[link].sign != Sign::None && cl.signal_group.is_none() {
             factor *= MINOR_APPROACH_FACTOR;
         }
@@ -461,6 +565,9 @@ impl Simulation {
             self.stats.deadlock_tokens += 1;
         }
         self.meso.links[link].credit -= cost;
+        // One lane: a slow turn does not get the capacity of the others.
+        let headway = 1.0 / (MESO_SATURATION_FLOW * self.params.weather.capacity_factor * factor);
+        self.meso.next_go[c] = self.meso.next_go[c].max(now - dt) + headway;
         let mut m = self.meso.links[link].queue.remove(i);
         self.travel_times.observe(link, now - m.entered, self.params.routing.ema_alpha);
         self.meso_leave(link, now, need);
@@ -473,6 +580,7 @@ impl Simulation {
         // A vehicle that had to wait starts from a stop.
         let v_start = if now - m.ready > 1.0 { 0.0 } else { v_free };
         m.ready = now + dist / v_free + accel_loss(v_start, v_free, m.veh.driver.idm_a);
+        m.ready += self.meso_stop(next, &mut m.veh, now);
         m.entered = now;
         m.blocked = 0.0;
         self.meso.links[next].free -= need;

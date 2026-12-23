@@ -20,6 +20,12 @@ fn main() {
     if let Some(share) = args.get(5).and_then(|s| s.parse().ok()) {
         city.sim.set_passenger_stops(share);
     }
+    if args.get(6).is_some_and(|a| a == "meso") {
+        // As the page: the fast model off the screen (one block on it).
+        city.sim.set_meso_view(Some((Vec2::new(200.0, -300.0), Vec2::new(350.0, -200.0))), 60.0);
+        city.sim.set_ped_detail(Some((Vec2::new(200.0, -300.0), Vec2::new(350.0, -200.0))));
+        city.sim.set_walks(false);
+    }
     while city.sim.time < warm {
         city.step();
     }
