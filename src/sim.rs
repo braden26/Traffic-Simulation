@@ -443,9 +443,10 @@ impl Simulation {
         self.build_crossing_occ();
         self.junction_permissions(dt);
         self.compute_accels();
-        if self.lane_changes() {
+        let changed = self.lane_changes();
+        if !changed.is_empty() {
             self.rebuild_occupancy();
-            self.compute_accels();
+            self.compute_accels_near(&changed);
         }
         self.lateral_update(dt);
         self.integrate(dt);
@@ -1499,60 +1500,86 @@ impl Simulation {
         self.accel.clear();
         self.accel.resize(self.vehicles.len(), 0.0);
         for id in 0..self.vehicles.len() {
-            if !self.vehicles[id].alive {
-                continue;
-            }
-            let v = &self.vehicles[id];
-            if v.disabled || v.delivering() {
-                // Stands still (it was stopped when it was placed, or it
-                // stopped for its delivery).
-                self.accel[id] = 0.0;
-                continue;
-            }
-            let (mut a, _) = self.path_accel(id, v.lane, v.s, v.lat);
-            // During a lane change, also respect leaders in the lane being
-            // left; a rider that sticks out of its lane, those in the
-            // neighbour lane on that side.
-            let side_lane = match v.lc_from {
-                Some(from) => Some((from, v.lc_side)),
-                None if v.class.is_micro() => {
-                    let l = &self.net.lanes[v.lane];
-                    let over = v.lat.abs() + v.driver.width / 2.0 - l.width / 2.0;
-                    let n = if v.lat < 0.0 { l.outer } else { l.inner };
-                    n.filter(|_| over > OVERHANG_TOLERANCE).map(|n| (n, if v.lat < 0.0 { 1.0 } else { -1.0 }))
-                }
-                None => None,
-            };
-            if let Some((from, side)) = side_lane {
-                let pos = self.net.map_pos(v.lane, v.s, from);
-                let lat_from = v.lat + side * self.net.lane_spacing(from, v.lane);
-                let p = v.driver.idm();
-                let v0 = v.driver.desired_speed(self.net.lanes[from].speed_limit);
-                for o in self.occ[from].iter().rev() {
-                    if o.veh == id || o.pos <= pos || !self.lat_overlap(v, lat_from, o) {
-                        continue;
-                    }
-                    a = a.min(acc_model(&p, v.v, v0, o.pos - o.len - pos, o.v, o.a));
-                    if !o.micro {
-                        break;
-                    }
-                }
-                // A rider out of its lane drops back behind a rider alongside
-                // that is ahead of it, so that it can get in line.
-                if v.lc_from.is_none() {
-                    let alongside = self.occ[v.lane].iter().any(|o| o.veh != id && o.main && o.micro && o.pos > v.s && o.pos - o.len < v.s);
-                    if alongside {
-                        a = a.min(-v.driver.idm_b);
-                    }
-                }
-            }
-            self.accel[id] = a;
-        }
-        for id in 0..self.vehicles.len() {
             if self.vehicles[id].alive {
-                self.vehicles[id].a = self.accel[id];
+                self.accel[id] = self.accel_of(id);
             }
         }
+        for (v, &a) in self.vehicles.iter_mut().zip(&self.accel).filter(|(v, _)| v.alive) {
+            v.a = a;
+        }
+    }
+
+    /// Compute the accelerations again of the vehicles that changed lanes
+    /// (`changed`: vehicle, old lane, new lane) and of those in these lanes
+    /// or on the way into them from the junction before.
+    fn compute_accels_near(&mut self, changed: &[(VehicleId, LaneId, LaneId)]) {
+        let mut lanes: Vec<LaneId> = Vec::new();
+        for lane in changed.iter().flat_map(|c| [c.1, c.2]) {
+            lanes.push(lane);
+            for &p in &self.net.lanes[lane].prev {
+                lanes.push(p);
+                lanes.extend(self.net.lanes[p].from_lane);
+            }
+        }
+        lanes.sort_unstable();
+        lanes.dedup();
+        let mut ids: Vec<VehicleId> = lanes.iter().flat_map(|&l| self.occ[l].iter().map(|o| o.veh)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for &id in &ids {
+            self.accel[id] = self.accel_of(id);
+        }
+        for id in ids {
+            self.vehicles[id].a = self.accel[id];
+        }
+    }
+
+    /// Acceleration (m/s^2) of vehicle `id` for this step.
+    fn accel_of(&self, id: VehicleId) -> f64 {
+        let v = &self.vehicles[id];
+        if v.disabled || v.delivering() {
+            // Stands still (it was stopped when it was placed, or it
+            // stopped for its delivery).
+            return 0.0;
+        }
+        let (mut a, _) = self.path_accel(id, v.lane, v.s, v.lat);
+        // During a lane change, also respect leaders in the lane being
+        // left; a rider that sticks out of its lane, those in the
+        // neighbour lane on that side.
+        let side_lane = match v.lc_from {
+            Some(from) => Some((from, v.lc_side)),
+            None if v.class.is_micro() => {
+                let l = &self.net.lanes[v.lane];
+                let over = v.lat.abs() + v.driver.width / 2.0 - l.width / 2.0;
+                let n = if v.lat < 0.0 { l.outer } else { l.inner };
+                n.filter(|_| over > OVERHANG_TOLERANCE).map(|n| (n, if v.lat < 0.0 { 1.0 } else { -1.0 }))
+            }
+            None => None,
+        };
+        if let Some((from, side)) = side_lane {
+            let pos = self.net.map_pos(v.lane, v.s, from);
+            let lat_from = v.lat + side * self.net.lane_spacing(from, v.lane);
+            let p = v.driver.idm();
+            let v0 = v.driver.desired_speed(self.net.lanes[from].speed_limit);
+            for o in self.occ[from].iter().rev() {
+                if o.veh == id || o.pos <= pos || !self.lat_overlap(v, lat_from, o) {
+                    continue;
+                }
+                a = a.min(acc_model(&p, v.v, v0, o.pos - o.len - pos, o.v, o.a));
+                if !o.micro {
+                    break;
+                }
+            }
+            // A rider out of its lane drops back behind a rider alongside
+            // that is ahead of it, so that it can get in line.
+            if v.lc_from.is_none() {
+                let alongside = self.occ[v.lane].iter().any(|o| o.veh != id && o.main && o.micro && o.pos > v.s && o.pos - o.len < v.s);
+                if alongside {
+                    a = a.min(-v.driver.idm_b);
+                }
+            }
+        }
+        a
     }
 
     // ------------------------------------------------------------------
