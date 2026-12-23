@@ -26,7 +26,7 @@ use crate::pedestrian::{Ped, PedId};
 use crate::rail::RailSystem;
 use crate::rng::{hash_words, keyed_u01, stream, SplitMix64};
 use crate::routing::{route, TravelTimes};
-use crate::signals::{Aspect, Controller, GroupDemand, Signals};
+use crate::signals::{Aspect, Controller, Signals};
 use crate::transit::{Line, LineId, Stop, StopId};
 use crate::vehicle::{Driver, TransitState, Vehicle, VehicleClass, VehicleId};
 use lane_plan::LanePlan;
@@ -203,7 +203,6 @@ pub struct Simulation {
     pub(crate) courtesy: Vec<(LaneId, VehicleId)>,
     pub(crate) token: Vec<Option<VehicleId>>,
     pub rail: RailSystem,
-    pub(crate) group_demand: Vec<GroupDemand>,
     /// Per lane: the links that its outgoing connectors reach, each with the
     /// union of the modes of those connectors. Derived from `net` in `new`;
     /// the network topology does not change after that.
@@ -223,6 +222,13 @@ pub struct Simulation {
     pub(crate) walks_on: bool,
     /// No free pedestrian id is below this one.
     pub(crate) free_ped_from: usize,
+    /// The people to whom the rules of `ped_sim` apply in this step (the
+    /// others have moved already, see `walk_alone`).
+    pub(crate) ped_ids: Vec<usize>,
+    pub(crate) ped_frames: Vec<crate::ped_sim::PedFrame>,
+    pub(crate) first_strips: Vec<[f64; 2]>,
+    /// The straight sidewalks, by walk edge.
+    pub(crate) walk_lines: Vec<Option<crate::ped_alone::WalkLine>>,
     /// Paths of the walks so far, by (start, end); the walk graph is fixed.
     pub(crate) walk_paths: crate::rng::FastMap<(usize, usize), Option<Vec<usize>>>,
     /// Where people avoid each other (None: everywhere).
@@ -309,6 +315,10 @@ impl Simulation {
             walks_on: true,
             free_ped_from: 0,
             walk_paths: Default::default(),
+            walk_lines: crate::ped_alone::walk_lines(&net),
+            first_strips: crate::ped_alone::first_strips(&net),
+            ped_ids: Vec::new(),
+            ped_frames: Vec::new(),
             ped_detail: None,
             passenger_share: 0.0,
             road_charge: None,
@@ -351,7 +361,6 @@ impl Simulation {
             courtesy: Vec::new(),
             token: vec![None; nnodes],
             rail: RailSystem::default(),
-            group_demand: Vec::new(),
             net,
         }
     }
@@ -487,6 +496,7 @@ impl Simulation {
         self.rebuild_occupancy();
         self.update_plans();
         self.update_sirens();
+        self.walk_alone(dt);
         self.build_crossing_occ();
         self.update_signals(dt);
         self.update_peds(dt);
@@ -1343,7 +1353,19 @@ impl Simulation {
                         // A rider beside the lane centre reaches the zone
                         // earlier in a turn than the centre line does.
                         let margin = 0.5 + if v.class.is_micro() { 0.5 * lat.abs() } else { 0.0 };
-                        emit_stop(base + c.my_begin, margin, &mut acc);
+                        let mut stop = c.my_begin;
+                        // Not on a crossing before the zone: people there
+                        // would wait for this vehicle, and the one in the
+                        // zone for the people.
+                        if matches!(c.other, PathRef::Lane(_)) {
+                            for x in l.conflicts.iter().filter(|x| matches!(x.other, PathRef::Crossing(_))) {
+                                let dist = base + x.my_begin;
+                                if x.my_begin < stop && c.my_begin < x.my_end && dist > 0.05 && speed * speed / (2.0 * dist) <= p.b {
+                                    stop = x.my_begin;
+                                }
+                            }
+                        }
+                        emit_stop(base + stop, margin, &mut acc);
                     }
                 }
             }
@@ -1376,9 +1398,10 @@ impl Simulation {
                         // comfortable stopping distance, so the vehicle can still
                         // stop smoothly if the request fails.
                         if v.committed != Some(c) && base + l.length <= self.request_distance(id) {
-                            // At the stop line, set back for swept paths
-                            // (`Lane::stop_back`) unless already past it.
-                            let line = if first && pos0 > l.length - l.stop_back { l.length } else { l.length - l.stop_back };
+                            // At the stop line (set back: `Lane::stop_back`).
+                            // Already past it: soon, but in the lane.
+                            let line = l.length - l.stop_back;
+                            let line = if first && pos0 > line { l.length.min(pos0 + 0.5 + speed * speed / (2.0 * p.b)) } else { line };
                             emit_stop(base + line, 0.5, &mut acc);
                             // Somebody can stand just after the line.
                             let rear = |o: &&Occ| o.pos - o.len;
@@ -1719,8 +1742,9 @@ impl Simulation {
                 v.lc_aborted = false;
                 self.vehicles[id].oncoming = None;
                 let v = &mut self.vehicles[id];
-                if v.emergency || v.aside.is_some() {
-                    // It moves back to its lane on the way (`lateral_update`).
+                if v.emergency || v.aside.is_some() || !v.class.is_micro() && v.lat.abs() > 0.1 {
+                    // It moves back to its lane on the way (`lateral_update`),
+                    // also from a lane change that was not at its end.
                 } else if !v.class.is_micro() {
                     v.lat = 0.0;
                 } else {

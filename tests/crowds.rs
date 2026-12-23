@@ -110,3 +110,41 @@ fn cars_stop_at_an_address_on_their_way() {
         assert_eq!(s.overlaps, 0);
     }
 }
+
+#[test]
+fn stop_lines_keep_clear_of_the_crossings() {
+    // At a skewed junction a crossing lies at an angle to the stop line: no
+    // car that waits at the line may stand on it.
+    let midtown = traffic_sim::manhattan::midtown_scaled(Params::default(), 1, 1.0, 1.0).sim.net;
+    let demo = scenarios::demo_city(Params::default(), 1, 1.0).sim.net;
+    for (name, net) in [("midtown", midtown), ("demo city", demo)] {
+        for cr in &net.crossings {
+            let lanes = cr.road_links.iter().filter(|&&l| net.links[l].to == cr.node).flat_map(|&l| &net.links[l].lanes);
+            for lane in lanes.map(|&q| &net.lanes[q]) {
+                let s = lane.length - lane.stop_back;
+                let side = lane.geom.tangent_at(s).perp_left() * (lane.width / 2.0);
+                for front in [lane.geom.point_at(s) - side, lane.geom.point_at(s) + side] {
+                    let (t, d) = cr.geom.project(front);
+                    let clear = t <= 0.0 || t >= cr.length || d.abs() > cr.width / 2.0 + 0.2;
+                    assert!(clear, "{name}: the stop line of lane {} is on crossing {}", lane.id, cr.id);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn people_wait_beside_the_road_and_not_on_it() {
+    let midtown = traffic_sim::manhattan::midtown_scaled(Params::default(), 1, 1.0, 1.0).sim.net;
+    let demo = scenarios::demo_city(Params::default(), 1, 1.0).sim.net;
+    for (name, net) in [("midtown", midtown), ("demo city", demo)] {
+        for cr in &net.crossings {
+            for end in [cr.geom.first(), cr.geom.last()] {
+                for lane in net.nodes[cr.node].connectors.iter().map(|&c| &net.lanes[c]) {
+                    let room = lane.geom.distance_to(end) - lane.width / 2.0;
+                    assert!(room > 0.9, "{name}: crossing {} ends {room:.2} m from lane {}", cr.id, lane.id);
+                }
+            }
+        }
+    }
+}

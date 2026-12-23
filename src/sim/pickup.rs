@@ -455,7 +455,9 @@ impl Simulation {
         if len < body + 1.0 {
             return Err("the street is too short there".into());
         }
-        let s = (mid + body / 2.0).clamp(body + 0.5, len);
+        // (Not in the way of a long truck that turns past the stop line.)
+        let end = len.min(self.swept_from(usize::MAX, lane)).max(body + 0.5);
+        let s = (mid + body / 2.0).clamp(body + 0.5, end);
         if self.place_gap(v, lane, s, 0.0).is_none() {
             return Err(NO_ROOM.into());
         }

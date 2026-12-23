@@ -57,9 +57,28 @@ fn ambulance_is_faster_than_a_car_and_touches_nobody() {
         }
         assert!(sim.emergency_vehicles().is_empty());
         assert_eq!(sim.moved_aside(), 0, "trip {q}");
+        assert_eq!((sim.stats.overlaps, sim.stats.conflict_overlaps), (before.0, before.1), "after trip {q}");
     }
     assert!(most > 0, "nobody moved aside");
     assert!(ambulance < 0.9 * car, "ambulance {ambulance} s, car {car} s");
+}
+
+/// The drivers stay aside while the ambulance goes from the centre line into
+/// the junction beside them, and look for riders before they go back.
+#[test]
+fn drivers_go_back_when_there_is_room() {
+    let mut city = demo_city_scaled(Params::default(), 2, 1e6, 1.6);
+    while city.sim.time < 600.0 {
+        city.step();
+    }
+    let before = city.sim.stats.overlaps;
+    for entry in [1, 10] {
+        let (_, aside, mut sim) = trip(&city.sim, NewUser::Ambulance, city.entries[entry], true);
+        assert!(aside > 0, "entry {entry}: nobody moved aside");
+        sim.run_for(60.0);
+        assert_eq!(sim.moved_aside(), 0, "entry {entry}");
+        assert_eq!(sim.stats.overlaps, before, "entry {entry}");
+    }
 }
 
 #[test]

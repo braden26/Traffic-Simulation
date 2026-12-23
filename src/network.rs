@@ -1166,6 +1166,7 @@ impl Network {
         for n in 0..net.nodes.len() {
             net.compute_conflicts(n, &design);
             net.compute_swept(n, &design);
+            net.stop_before_crossings(n);
         }
         net.assign_gaps(params);
         // A tunnel or bridge without elevations still counts: its
@@ -1563,13 +1564,23 @@ impl Network {
                             break;
                         }
                         let q = p + out * (need + 0.05);
-                        p = if on_road(net, q, half_w) { p + e.dir * (need + 0.05) } else { q };
+                        // (A lane that goes slanted past the corner can come
+                        // nearer on the way out: then back also.)
+                        let no_way_out = on_road(net, q, half_w) || net.connector_clearance_deficit(n, q, half_w, design) > need;
+                        p = if no_way_out { p + e.dir * (need + 0.05) } else { q };
                     }
                     p
                 };
+                // (At a road without a sidewalk: the end of its crossing, so
+                // that people get to it from the corner beside it. The path
+                // to it is as wide as the sidewalk of the other road.)
+                let half = road_ends[n].iter().map(|e| e.sidewalk_left.max(e.sidewalk_right)).fold(1.0, f64::max) / 2.0;
                 let lp = if e.sidewalk_left > 0.0 {
                     let p = centre + e.dir * d + left_n * (e.half_left + e.sidewalk_left / 2.0);
                     let p = clear(self, p, left_n, e.sidewalk_left / 2.0);
+                    Some(self.walk_node_at(p, self.nodes[n].z))
+                } else if ctl[n].is_some() {
+                    let p = clear(self, centre + e.dir * d + left_n * (e.half_left + half.max(1.0)), left_n, half);
                     Some(self.walk_node_at(p, self.nodes[n].z))
                 } else {
                     None
@@ -1577,6 +1588,9 @@ impl Network {
                 let rp = if e.sidewalk_right > 0.0 {
                     let p = centre + e.dir * d - left_n * (e.half_right + e.sidewalk_right / 2.0);
                     let p = clear(self, p, -left_n, e.sidewalk_right / 2.0);
+                    Some(self.walk_node_at(p, self.nodes[n].z))
+                } else if ctl[n].is_some() {
+                    let p = clear(self, centre + e.dir * d - left_n * (e.half_right + half.max(1.0)), -left_n, half);
                     Some(self.walk_node_at(p, self.nodes[n].z))
                 } else {
                     None
@@ -1609,7 +1623,7 @@ impl Network {
                     (corner_pts[n][k].1, corner_pts[other][k2].0, e.sidewalk_right),
                 ];
                 for (pa, pb, w) in pairs {
-                    if let (Some(a), Some(b)) = (pa, pb) {
+                    if let (Some(a), Some(b), true) = (pa, pb, w > 0.0) {
                         if a != b {
                             let g = sidewalk_geom(&self.links[any].reference, self.walk_nodes[a].pos, self.walk_nodes[b].pos);
                             let eid = self.add_walk_edge(a, b, g, w, None, Some(any));
@@ -1638,6 +1652,7 @@ impl Network {
             if ends.len() < 2 {
                 continue;
             }
+            let walkers = ends.iter().any(|e| e.sidewalk_left.max(e.sidewalk_right) > 0.0);
             let mut order: Vec<usize> = (0..ends.len()).collect();
             order.sort_by(|&i, &j| ends[i].dir.angle().partial_cmp(&ends[j].dir.angle()).unwrap());
             for w in 0..order.len() {
@@ -1649,8 +1664,10 @@ impl Network {
                 // Skip a corner larger than 180 degrees on a 2-road joint (the
                 // other side is the corner too; both are needed for straight roads).
                 if let (Some(a), Some(b)) = (corner_pts[n][i].0, corner_pts[n][j].1) {
-                    if a != b {
-                        let width = ends[i].sidewalk_left.min(ends[j].sidewalk_right);
+                    let (wi, wj) = (ends[i].sidewalk_left, ends[j].sidewalk_right);
+                    // (Between two crossings of roads without sidewalks: a narrow path.)
+                    let width = if wi.min(wj) > 0.0 { wi.min(wj) } else { wi.max(wj).max(if walkers { 1.0 } else { 0.0 }) };
+                    if a != b && width > 0.0 {
                         let (pa, pb) = (self.walk_nodes[a].pos, self.walk_nodes[b].pos);
                         // Follow the kerb: go back along each sidewalk centre line to
                         // their intersection (the corner), not across the diagonal,
@@ -1942,6 +1959,39 @@ impl Network {
         }
     }
 
+    /// Move the stop lines at node `n` back where a crossing reaches over a
+    /// lane end (a crossing that is not square to the road, at a skewed
+    /// junction): a vehicle that waits there keeps clear of the people.
+    fn stop_before_crossings(&mut self, n: NodeId) {
+        const CLEAR: f64 = 0.5; // m between a stop line and a crossing
+        const STEP: f64 = 0.25;
+        for x in 0..self.nodes[n].crossings.len() {
+            let cr = &self.crossings[self.nodes[n].crossings[x]];
+            let mut backs: Vec<(LaneId, f64)> = Vec::new();
+            for &l in cr.road_links.iter().filter(|&&l| self.links[l].to == n) {
+                for &q in &self.links[l].lanes {
+                    let lane = &self.lanes[q];
+                    let on_crossing = |back: f64| {
+                        let s = lane.length - back;
+                        let (p, side) = (lane.geom.point_at(s), lane.geom.tangent_at(s).perp_left() * (lane.width / 2.0));
+                        [p + side, p, p - side].iter().any(|&q| {
+                            let (t, d) = cr.geom.project(q);
+                            t > 0.0 && t < cr.length && d.abs() < cr.width / 2.0 + CLEAR
+                        })
+                    };
+                    let most = MAX_STOP_BACK.min(lane.length / 2.0);
+                    let steps = (most / STEP) as usize;
+                    if let Some(k) = (0..steps).rev().find(|&k| on_crossing(k as f64 * STEP)) {
+                        backs.push((q, (k + 1) as f64 * STEP));
+                    }
+                }
+            }
+            for (q, back) in backs {
+                self.lanes[q].stop_back = self.lanes[q].stop_back.max(back);
+            }
+        }
+    }
+
     fn compute_conflicts(&mut self, n: NodeId, design: &Design) {
         let conns = self.nodes[n].connectors.clone();
         let mut new: Vec<(PathRef, Conflict)> = Vec::new();
@@ -2185,6 +2235,13 @@ impl Network {
     /// Links reachable from `link` through any connector that allows mode `m`.
     pub fn successor_links(&self, link: LinkId, m: ModeMask) -> Vec<LinkId> {
         let mut out = Vec::new();
+        self.successors_into(link, m, &mut out);
+        out
+    }
+
+    /// `successor_links` into a list that is used again.
+    pub(crate) fn successors_into(&self, link: LinkId, m: ModeMask, out: &mut Vec<LinkId>) {
+        out.clear();
         for &lane in &self.links[link].lanes {
             for &c in &self.lanes[lane].next {
                 if self.lanes[c].modes & m != 0 {
@@ -2196,7 +2253,6 @@ impl Network {
             }
         }
         out.sort_unstable();
-        out
     }
 
     /// World position and heading of a point on a lane with lateral offset

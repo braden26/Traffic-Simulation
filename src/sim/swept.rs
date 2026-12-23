@@ -165,10 +165,17 @@ impl Simulation {
     /// start of a swept zone that a committed heavy vehicle has not passed:
     /// it is too late to change into that lane.
     pub(crate) fn swept_at(&self, id: VehicleId, lane: LaneId, pos: f64) -> bool {
-        self.net.lanes[lane].swept_by.iter().any(|&(hc, i)| {
-            let z = &self.net.lanes[hc].swept[i];
-            pos > z.other_begin && self.lane_enters(lane, hc) && self.heavy_sweepers(hc, z.my_end, id).next().is_some()
-        })
+        pos > self.swept_from(id, lane)
+    }
+
+    /// Start of the first swept zone over the end of road lane `lane` that a
+    /// committed heavy vehicle (not `id`) has not passed (infinite: none).
+    pub(crate) fn swept_from(&self, id: VehicleId, lane: LaneId) -> f64 {
+        let zones = self.net.lanes[lane].swept_by.iter().filter(|&&(hc, _)| self.lane_enters(lane, hc));
+        zones
+            .map(|&(hc, i)| (hc, &self.net.lanes[hc].swept[i]))
+            .filter(|(hc, z)| self.heavy_sweepers(*hc, z.my_end, id).next().is_some())
+            .fold(f64::INFINITY, |s, (_, z)| s.min(z.other_begin))
     }
 
     /// Stop point (distance from the start of lane `lane`) for vehicle `id`

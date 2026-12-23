@@ -33,7 +33,7 @@
 //! A planned stop in the lane (`kerb`) takes its time, and blocks one lane.
 use super::{Simulation, SPAWN_MIN_GAP, SPAWN_TIME_GAP};
 use crate::geom::Vec2;
-use crate::network::{LaneId, LinkId, PathRef, Sign, Turn};
+use crate::network::{LaneId, LinkId, ModeMask, PathRef, Sign, Turn};
 use crate::rng::hash_words;
 use crate::vehicle::{Vehicle, VehicleId};
 use std::collections::VecDeque;
@@ -343,6 +343,7 @@ impl Simulation {
         // 2. Due vehicles leave their link.
         let alpha = self.params.routing.ema_alpha;
         let sat = MESO_SATURATION_FLOW * self.params.weather.capacity_factor;
+        let closures = self.travel_times.closures();
         for link in 0..self.meso.links.len() {
             if self.meso.links[link].queue.is_empty() {
                 continue;
@@ -353,6 +354,8 @@ impl Simulation {
             let blocked = ml.stops.iter().filter(|t| t.0 <= now).count() as f64;
             ml.credit = (ml.credit + (n_lanes - blocked).max(0.0) * sat * dt).min(n_lanes.max(1.0));
             let mut used_lanes: Vec<LaneId> = Vec::new();
+            // Movements (next link, class) that nobody can make in this step.
+            let mut shut: Vec<(LinkId, ModeMask)> = Vec::new();
             let mut i = 0;
             while i < self.meso.links[link].queue.len() {
                 if self.meso.links[link].queue[i].ready > now {
@@ -367,11 +370,18 @@ impl Simulation {
                     self.meso_leave(link, now, space(&m.veh));
                     continue;
                 }
-                self.meso_check_route(link, i);
+                if closures {
+                    self.meso_check_route(link, i);
+                }
                 let m = &self.meso.links[link].queue[i];
                 let next = m.veh.route[m.veh.route_idx + 1];
                 let moved = if self.meso.links[link].on && self.meso.links[next].on {
-                    self.meso_transfer(link, i, now, dt)
+                    let movement = (next, m.veh.class.mask());
+                    !shut.contains(&movement)
+                        && self.meso_transfer(link, i, now, dt).unwrap_or_else(|| {
+                            shut.push(movement);
+                            false
+                        })
                 } else {
                     self.meso_insert_tail(link, i, now, &mut used_lanes)
                 };
@@ -508,8 +518,9 @@ impl Simulation {
     }
 
     /// Queue model junction crossing from meso link `link` to the next meso
-    /// link of the route. Returns true if the vehicle moved.
-    fn meso_transfer(&mut self, link: LinkId, i: usize, now: f64, dt: f64) -> bool {
+    /// link of the route. Returns true if the vehicle moved, and None if no
+    /// vehicle can make this movement now (red signal, no capacity).
+    fn meso_transfer(&mut self, link: LinkId, i: usize, now: f64, dt: f64) -> Option<bool> {
         let m = &self.meso.links[link].queue[i];
         let v = &m.veh;
         let next = v.route[v.route_idx + 1];
@@ -537,9 +548,9 @@ impl Simulation {
             // No movement for this class (should not happen on a route):
             // go back to the micro model at the link end.
             let mut used = Vec::new();
-            return self.meso_insert_tail(link, i, now, &mut used);
+            return Some(self.meso_insert_tail(link, i, now, &mut used));
         }
-        let Some(c) = conn else { return false };
+        let c = conn?;
         let cl = &self.net.lanes[c];
         let mut factor = self.meso_turn_factor(c);
         if self.net.links[link].sign != Sign::None && cl.signal_group.is_none() {
@@ -551,14 +562,14 @@ impl Simulation {
         let cost = 1.0 / factor;
         let cap = (self.net.links[link].lanes.len() as f64).max(1.0);
         if self.meso.links[link].credit < cost.min(cap) {
-            return false;
+            return None;
         }
         let need = space(&self.meso.links[link].queue[i].veh);
         if self.meso.links[next].free < need {
             let m = &mut self.meso.links[link].queue[i];
             m.blocked += dt;
             if m.blocked < MESO_GRIDLOCK_WAIT {
-                return false;
+                return Some(false);
             }
             self.stats.deadlock_tokens += 1;
         }
@@ -583,7 +594,7 @@ impl Simulation {
         m.blocked = 0.0;
         self.meso.links[next].free -= need;
         self.meso_push(next, m);
-        true
+        Some(true)
     }
 
     /// Put meso vehicle `i` of `link` back into the micro model before the
@@ -748,7 +759,9 @@ impl Simulation {
             'lanes: for (_, q) in order {
                 let len = self.net.lanes[q].length;
                 let lo = m.veh.driver.length + 0.5;
-                let hi = (len - 1.0).max(lo);
+                // (At the stop line: past it, a long truck that turns can
+                // need the room.)
+                let hi = (len - self.net.lanes[q].stop_back.max(1.0)).max(lo);
                 let mut s = (lo + frac * (hi - lo)).clamp(lo, hi);
                 // Back along the lane in steps until there is room.
                 while s >= lo {

@@ -322,9 +322,15 @@ impl LiveRun {
         self.fast_model = fast_model;
         let v = if fast_model { view } else { None };
         self.city.sim.set_meso_view(v, VIEW_MARGIN);
-        // People avoid each other only where the screen shows it.
-        // (A small crowd costs little: then everywhere.)
-        let v = v.filter(|_| self.city.sim.active_peds() > MAX_PEOPLE);
+        self.choose_ped_detail();
+    }
+
+    /// People avoid each other only where the screen shows it.
+    /// (A small crowd costs little: then everywhere.)
+    fn choose_ped_detail(&mut self) {
+        let v = self
+            .view
+            .filter(|_| self.fast_model && self.city.sim.active_peds() > MAX_PEOPLE);
         self.city.sim.set_ped_detail(v.map(|(lo, hi)| {
             if (hi.x - lo.x) * (hi.y - lo.y) > PED_DETAIL_AREA {
                 return (Vec2::ZERO, Vec2::ZERO);
@@ -340,6 +346,8 @@ impl LiveRun {
 
     /// Run until `seconds` more of simulation time have passed (whole steps).
     pub fn advance(&mut self, seconds: f64) -> f64 {
+        // (The crowd can grow or go while the view stays.)
+        self.choose_ped_detail();
         let end = self.city.sim.time + seconds.max(0.0);
         while self.city.sim.time < end - 1e-9 {
             self.city.step();
@@ -1306,6 +1314,27 @@ mod tests {
         assert_eq!(
             (st.overlaps, st.conflict_overlaps, st.ped_conflicts),
             (0, 0, 0)
+        );
+    }
+
+    /// A crowd that comes while the view stays (as in the warm-up of the
+    /// Midtown page) avoids each other only on the screen.
+    #[test]
+    fn a_crowd_that_comes_later_walks_in_detail_only_in_the_view() {
+        let mut run = LiveRun::new(Scenario::Midtown, 1);
+        run.city.sim.set_walks(false);
+        let far = Vec2::new(1e9, 1e9);
+        run.set_view(Some((far, far)), true);
+        run.advance(0.25);
+        assert!(run.city.sim.ped_detail().is_none(), "nobody is there yet");
+        run.city.sim.set_walks(true);
+        run.advance(0.25);
+        assert!(run.city.sim.active_peds() > MAX_PEOPLE);
+        assert!(run.city.sim.ped_detail().is_some());
+        run.set_view(Some((far, far)), false);
+        assert!(
+            run.city.sim.ped_detail().is_none(),
+            "the full model is for everyone"
         );
     }
 

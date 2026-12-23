@@ -167,16 +167,18 @@ impl SplitMix64 {
             let x = lambda + lambda.sqrt() * self.normal();
             return x.round().max(0.0) as u32;
         }
+        let mut p = self.unit();
+        // Most often, for a small mean (1 - x <= e^-x): no exponential.
+        if p <= 1.0 - lambda {
+            return 0;
+        }
         let l = (-lambda).exp();
         let mut k = 0u32;
-        let mut p = 1.0;
-        loop {
+        while p > l {
             p *= self.unit();
-            if p <= l {
-                return k;
-            }
             k += 1;
         }
+        k
     }
 }
 

@@ -307,3 +307,40 @@ fn two_trucks_do_not_wait_for_each_other() {
     }
     assert!(pairs > 0, "no such pair of turns");
 }
+
+/// A side road meets a street whose queue stands back from the next signal.
+/// Nobody in the queue has to give way to the side road, but after a while a
+/// driver lets the first car in (it waited until the queue had gone).
+#[test]
+fn a_slow_queue_lets_a_driver_in_from_a_side_road() {
+    let params = Params::default();
+    let mut b = NetworkBuilder::new();
+    let at = |x: f64, y: f64| Vec2::new(x, y);
+    let west = b.add_node(at(-400.0, 0.0), NodeControl::Uncontrolled);
+    let merge = b.add_node(at(0.0, 0.0), NodeControl::Priority);
+    let side = b.add_node(at(0.0, -200.0), NodeControl::Uncontrolled);
+    let signal = b.add_node(at(120.0, 0.0), NodeControl::Signal);
+    let [south, north, east] =
+        [(120.0, -200.0), (120.0, 200.0), (400.0, 0.0)].map(|(x, y)| b.add_node(at(x, y), NodeControl::Uncontrolled));
+    let mut road = |from, to, priority| b.add_link(LinkSpec { priority, ..LinkSpec::new(from, to, vec![LaneSpec::motor()]) });
+    let (main_in, ramp) = (road(west, merge, 2), road(side, merge, 1));
+    road(merge, signal, 2);
+    let (out, cross_in, cross_out) = (road(signal, east, 1), road(south, signal, 1), road(signal, north, 1));
+    let mut net = b.build(&params).unwrap();
+    let c = traffic_sim::signals::auto_plan(&mut net, signal, ControlMode::FixedTime, &params);
+    let ramp_lane = net.links[ramp].lanes[0];
+    let mut sim = Simulation::new(net, params, 5);
+    sim.add_controller(c);
+    sim.add_flow(VehicleClass::Car, main_in, out, 1600.0, 0.0, 1e6);
+    sim.add_flow(VehicleClass::Car, cross_in, cross_out, 300.0, 0.0, 1e6);
+    sim.add_flow(VehicleClass::Car, ramp, out, 120.0, 0.0, 1e6);
+    let mut longest: f64 = 0.0;
+    while sim.time < 1800.0 {
+        sim.step();
+        let first = sim.lane_vehicles(ramp_lane).first().map_or(0.0, |x| sim.vehicles[x.0].wait_time);
+        longest = longest.max(first);
+    }
+    eprintln!("longest wait {longest:.0} s, arrived {}", sim.stats.arrived);
+    assert_eq!(sim.stats.overlaps + sim.stats.conflict_overlaps, 0);
+    assert!(longest < 180.0, "the first car of the side road waited {longest:.0} s");
+}
