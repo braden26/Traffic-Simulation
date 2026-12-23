@@ -496,13 +496,11 @@ Debug helpers: `TS_DEBUG=1` prints each overlap and conflict violation;
   gateways at their portal roads); no car parking or bus lanes; four
   subway lines (8th, 7th, 6th and Lexington Aves) as loops; the M42
   westbound runs from 2nd Ave (the 42nd St exit at 1st Ave is exit only).
-  Demand 1.0 is a weekday midday of today (research doc 12): the measured
-  volumes of the avenues, the tunnels and the cross streets x 0.77. At 1.0
-  the network holds about 4,300 vehicles after 30 minutes (17 motor
-  vehicles per lane-km, mean speed 8 mph) and grows to about 5,000 after 90 minutes; at 0.9 it is
-  steady for 2 hours; from 1.2 the queues grow from the start. Cross
-  streets carry only half of their counts: trips start and end at the edges
-  of the area, there are no taxi stops and no parking.
+  Demand 1.0 is 0.6 of the volume of a weekday midday of today
+  (`VOLUME_CARRIED`, research doc 12), with the measured number of people on
+  foot. The network then holds about 4,700 vehicles after one hour and 5,900
+  after two hours (mean car speed 6 mph); at the full volume the queues grow
+  from the start.
   `examples/midtown_check.rs` compares a run with
   `data/midtown_targets.json`. Turn signs (`NetworkBuilder::ban_turn`): the
   THRU Streets of NYC DOT, and no left turn across oncoming traffic except
