@@ -759,7 +759,9 @@ impl Simulation {
             'lanes: for (_, q) in order {
                 let len = self.net.lanes[q].length;
                 let lo = m.veh.driver.length + 0.5;
-                let hi = (len - 1.0).max(lo);
+                // (At the stop line: past it, a long truck that turns can
+                // need the room.)
+                let hi = (len - self.net.lanes[q].stop_back.max(1.0)).max(lo);
                 let mut s = (lo + frac * (hi - lo)).clamp(lo, hi);
                 // Back along the lane in steps until there is room.
                 while s >= lo {

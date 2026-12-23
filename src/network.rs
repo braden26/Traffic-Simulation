@@ -1564,18 +1564,23 @@ impl Network {
                             break;
                         }
                         let q = p + out * (need + 0.05);
-                        p = if on_road(net, q, half_w) { p + e.dir * (need + 0.05) } else { q };
+                        // (A lane that goes slanted past the corner can come
+                        // nearer on the way out: then back also.)
+                        let no_way_out = on_road(net, q, half_w) || net.connector_clearance_deficit(n, q, half_w, design) > need;
+                        p = if no_way_out { p + e.dir * (need + 0.05) } else { q };
                     }
                     p
                 };
                 // (At a road without a sidewalk: the end of its crossing, so
-                // that people get to it from the corner beside it.)
+                // that people get to it from the corner beside it. The path
+                // to it is as wide as the sidewalk of the other road.)
+                let half = road_ends[n].iter().map(|e| e.sidewalk_left.max(e.sidewalk_right)).fold(1.0, f64::max) / 2.0;
                 let lp = if e.sidewalk_left > 0.0 {
                     let p = centre + e.dir * d + left_n * (e.half_left + e.sidewalk_left / 2.0);
                     let p = clear(self, p, left_n, e.sidewalk_left / 2.0);
                     Some(self.walk_node_at(p, self.nodes[n].z))
                 } else if ctl[n].is_some() {
-                    let p = clear(self, centre + e.dir * d + left_n * (e.half_left + 1.0), left_n, 0.5);
+                    let p = clear(self, centre + e.dir * d + left_n * (e.half_left + half.max(1.0)), left_n, half);
                     Some(self.walk_node_at(p, self.nodes[n].z))
                 } else {
                     None
@@ -1585,7 +1590,7 @@ impl Network {
                     let p = clear(self, p, -left_n, e.sidewalk_right / 2.0);
                     Some(self.walk_node_at(p, self.nodes[n].z))
                 } else if ctl[n].is_some() {
-                    let p = clear(self, centre + e.dir * d - left_n * (e.half_right + 1.0), -left_n, 0.5);
+                    let p = clear(self, centre + e.dir * d - left_n * (e.half_right + half.max(1.0)), -left_n, half);
                     Some(self.walk_node_at(p, self.nodes[n].z))
                 } else {
                     None
