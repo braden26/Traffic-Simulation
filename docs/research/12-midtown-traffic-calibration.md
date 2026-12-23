@@ -104,10 +104,35 @@ Open:
 - A turning truck that waited for people stopped with its front corner on the
   crosswalk.
 
-## 5. Sources
+## 5. The congestion charge
+
+The volumes of the model are those of today, with the $9 charge in them. For
+another amount, the number of trips changes (`demand::RoadCharge`):
+
+| | Measured, 2025 [V] | Model |
+|---|---|---|
+| All entries, $9 against no charge | -11 % | -12 % (cars and trucks) |
+| Private cars | -19 % (65.7 % of the entries before, 59.8 % after) | -19 % |
+| Trucks | -2 % | -2 % |
+| Taxis and for-hire cars, trips | +1.4 % | 0 |
+| Speed in the zone, weekdays | +4 % (MTA), +11 % and more (NBER 33584) | +3.5 % |
+
+The first four lines are set from the data; only the speed is a result of the
+model: 4 pairs of runs (seeds 1-4, 1,500 s + 400 s) gave a mean car speed of
+4.9-5.1 mph with no charge and 5.1-5.3 mph with $9, faster in each pair by
+0.1-0.2 mph.
+
+Limits: the number of trips follows `exp(-k x charge)`, which is measured only
+at $0 and $9 [D]; new trips react at once, real drivers need weeks; the model
+has no other routes around the zone and no change of the time of a trip.
+Trips that stay on 12th Avenue (Route 9A) are free, as in the real rules.
+
+## 6. Sources
 
 - MnDOT 2023-22: Impact of Speed Limit Changes on Urban Streets
 - NYC DOT Automated Traffic Volume Counts: https://data.cityofnewyork.us/d/7ym2-wayt
 - NYC DOT Midtown travel times: https://data.cityofnewyork.us/d/6a2s-2t65
 - First year of the toll: https://www.governor.ny.gov/news/less-traffic-better-transit-its-first-anniversary-governor-hochul-celebrates-transformational
 - Midtown speeds 2010-2017 (about 5 mph): https://www.nyc.gov/html/dot/downloads/pdf/mobility-report-2018-print.pdf
+- MTA, Congestion Relief Zone Tolling, First Evaluation Report (January 2026), tables 2-1 to 2-3, 2-6, 3-2: https://www.railwayage.com/wp-content/uploads/2026/01/CBDTP_evaluationreport_FIN_v1-1_123125.pdf
+- Cook et al., congestion pricing in New York: https://nber.org/papers/w33584

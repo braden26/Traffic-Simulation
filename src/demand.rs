@@ -7,6 +7,8 @@
 //! simulation multiplies its flow rates by `demand_scale x profile(clock)`
 //! (see `Simulation::set_demand_profile` and `Simulation::set_clock`).
 
+use crate::vehicle::VehicleClass;
+
 /// Seconds in one day.
 pub const DAY: f64 = 86_400.0;
 
@@ -14,6 +16,55 @@ pub const DAY: f64 = 86_400.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct DemandProfile {
     pub hourly: [f64; 24],
+}
+
+/// A charge to drive into the area (congestion charge) and how the number of
+/// trips changes with it. The trips of taxis and for-hire cars do not
+/// change: their passengers pay a small part, and the trips into the zone in
+/// New York did not become fewer (+1.4 %, January to September 2025). [V]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoadCharge {
+    /// Charge for a private car ($). Trucks pay in proportion to it.
+    pub amount: f64,
+    /// Charge that the flow rates, as given, already contain ($).
+    pub included: f64,
+    /// Share of private cars in the cars at the charge `included`; the other
+    /// cars are taxis and for-hire cars.
+    pub private_share: f64,
+    /// Fewer private car trips per $: the number goes with `exp(-k x amount)`.
+    pub private_per_dollar: f64,
+    /// The same for trucks, per $ of the private car charge.
+    pub truck_per_dollar: f64,
+}
+
+impl RoadCharge {
+    /// The charge for Manhattan south of 60th Street, $9 from January 2025,
+    /// with the results of its first ten months (MTA, "Congestion Relief Zone
+    /// Tolling: First Evaluation Report", tables 2-1 to 2-3) [V]: 11 % fewer
+    /// entries; private cars 65.7 % of them before and 59.8 % after, thus
+    /// 19 % fewer; trucks 2 % fewer. In the zone, private cars are 56.6 % and
+    /// taxis and for-hire cars 36.3 % of the entries with the charge.
+    /// The exponential form for other amounts is a design choice [D].
+    pub fn new_york_2025() -> Self {
+        let private_left: f64 = 0.89 * 59.8 / 65.7;
+        RoadCharge {
+            amount: 9.0,
+            included: 9.0,
+            private_share: 56.6 / (56.6 + 36.3),
+            private_per_dollar: -private_left.ln() / 9.0,
+            truck_per_dollar: -(0.98f64.ln()) / 9.0,
+        }
+    }
+
+    /// Factor on the number of trips of `class` against the rates as given.
+    pub fn factor(&self, class: VehicleClass) -> f64 {
+        let more = self.amount - self.included;
+        match class {
+            VehicleClass::Car => 1.0 + self.private_share * ((-self.private_per_dollar * more).exp() - 1.0),
+            VehicleClass::Truck => (-self.truck_per_dollar * more).exp(),
+            _ => 1.0,
+        }
+    }
 }
 
 /// Vehicles into plus out of the Manhattan central business district (south

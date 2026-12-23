@@ -61,6 +61,8 @@
         } else if (m.cmd === "incident") {
           const n = x.tl_add_incident(m.x, m.y, m.whole ? 1 : 0);
           postMessage({ type: "incident", n, whole: m.whole, error: n ? "" : JSON.parse(text()) });
+        } else if (m.cmd === "charge") {
+          x.tl_charge(m.amount);
         } else if (m.cmd === "clearIncidents") {
           x.tl_clear_incidents();
         } else if (m.cmd === "tod") {
@@ -862,6 +864,17 @@
     const m = Math.floor(t / 60), s = Math.floor(t % 60);
     return `${m}:${String(s).padStart(2, "0")}`;
   }
+  function chargeRows(s) {
+    $("tollBox").classList.toggle("hidden", s.road_charge < 0);
+    if (s.road_charge < 0) return [];
+    if (s.t < tollT) toll.blur(); // a new run starts with the charge of today
+    tollT = s.t;
+    if (!toll.matches(":active, :focus")) { toll.value = s.road_charge; $("tollOut").textContent = `$${s.road_charge}`; }
+    return [
+      ["Congestion charge", s.road_charge ? `$${s.road_charge}: ${fmt((1 - s.charge_effect) * 100)} % fewer cars and trucks` : "none"],
+      ["  New York, 2025 (measured)", "$9: 11 % fewer vehicles"],
+    ];
+  }
   function showStats() {
     const s = lastStats;
     if (!s) return;
@@ -885,6 +898,7 @@
       ["Trips finished per hour", rate],
       ["Mean trip time", s.vehicles_arrived ? `${fmt(s.mean_trip_time / 60, 1)} min` : "–"],
       ["Transit boardings", fmt(s.boardings)],
+      ...chargeRows(s),
     ];
     $("liveStats").innerHTML = rows.map(([k, v]) => `<tr><td>${k.startsWith("  ") ? "&nbsp;&nbsp;" + k.trim() : k}</td><td>${v}</td></tr>`).join("");
     const faults = s.overlaps + s.conflict_overlaps + s.ped_conflicts;
@@ -1050,6 +1064,11 @@
   $("zoneVal").innerHTML = ZONES.map(([v, t], i) => `<option value="${v}"${i === 1 ? " selected" : ""}>${t}</option>`).join("") + `<option value="-1">normal (as built)</option>`;
   $("zoneBtn").onclick = () => setIncMode("speed");
   $("sigBtn").onclick = () => setIncMode("signal");
+  // Congestion charge (Midtown).
+  const toll = $("toll");
+  let tollT = 0;
+  toll.oninput = () => { $("tollOut").textContent = `$${toll.value}`; };
+  toll.onchange = () => { if (worker) worker.postMessage({ cmd: "charge", amount: +toll.value }); };
   $("incLane").onclick = () => setIncMode("lane");
   $("incStreet").onclick = () => setIncMode("street");
   $("incClear").onclick = () => { if (worker) worker.postMessage({ cmd: "clearIncidents" }); $("incHint").textContent = ""; };

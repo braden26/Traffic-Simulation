@@ -29,6 +29,7 @@
 //!   other at other depths (the 7 and the E/M) are left out because the
 //!   viewer has one underground level.
 
+use crate::demand::RoadCharge;
 use crate::geom::{Polyline, Vec2};
 use crate::network::{CrossingControl, LaneSpec, LinkId, LinkSpec, NetworkBuilder, NodeControl, NodeId, Structure};
 use crate::params::Params;
@@ -1198,6 +1199,10 @@ pub fn midtown_scaled(mut params: Params, seed: u64, until: f64, demand_scale: f
             sim.add_flow(class, e, x, rate, 0.0, until);
         }
     }
+    // The congestion charge: all of the area is in the zone, but trips that
+    // stay on 12th Avenue (Route 9A) are free.
+    let twelfth = [south_stub[0].0, south_stub[0].1, north_stub[0].0, north_stub[0].1];
+    sim.set_road_charge(RoadCharge::new_york_2025(), |e, x| twelfth.contains(&Some(e)) && twelfth.contains(&Some(x)));
     // Pedestrians: straight walks of about 400-500 m on the sidewalks of the
     // avenues and streets, both sides and both ways, so that each block has
     // its measured number of people (`AVENUE_WALKERS`, `street_walkers`).

@@ -53,6 +53,7 @@
 //!    signal at junction `node`. `tl_signal_green(node, phase, seconds)`: set
 //!    one green time; `tl_signal_reset(node)`: as built; output = the new
 //!    plan. All return 0, or 1 (output = the reason as JSON text).
+//!    `tl_charge(dollars)`: the congestion charge of Midtown (0 = done).
 //!    Delay map: `tl_link_lanes()`: output = the lane ids of each link (JSON
 //!    list of lists, by link id); `tl_heat()`: output = per link the mean
 //!    speed of its road users now over its speed limit, or -1 when it is
@@ -188,6 +189,11 @@ pub struct LiveStats {
     /// the page multiplies by `demand_scale` to show the current demand.
     pub base_vehicles_per_hour: f64,
     pub base_peds_per_hour: f64,
+    /// Charge ($) for a private car to drive into the area, or -1 when the
+    /// scenario has none, and the number of car and truck trips under the
+    /// charge over the number with no charge.
+    pub road_charge: f64,
+    pub charge_effect: f64,
     /// Vehicles in the network now, by class.
     pub cars: usize,
     pub buses: usize,
@@ -451,6 +457,10 @@ impl LiveRun {
             demand_factor: sim.demand_factor(),
             base_vehicles_per_hour: base_veh,
             base_peds_per_hour: base_peds,
+            road_charge: sim.road_charge().map_or(-1.0, |c| c.amount),
+            charge_effect: sim.road_charge().map_or(1.0, |c| {
+                sim.charged_trips(c.amount) / sim.charged_trips(0.0)
+            }),
             cars: 0,
             buses: 0,
             trams: 0,
@@ -743,6 +753,19 @@ pub extern "C" fn tl_walks(on: u32) -> u32 {
             run.city.sim.set_walks(on != 0);
             0
         }
+        None => 2,
+    })
+}
+
+/// Charge ($) for a private car to drive into the area; 1 when the scenario
+/// has none or the amount is not valid.
+#[no_mangle]
+pub extern "C" fn tl_charge(amount: f64) -> u32 {
+    STATE.with(|s| match &mut s.borrow_mut().run {
+        Some(run) if amount.is_finite() && amount >= 0.0 => {
+            !run.city.sim.set_charge_amount(amount) as u32
+        }
+        Some(_) => 1,
         None => 2,
     })
 }

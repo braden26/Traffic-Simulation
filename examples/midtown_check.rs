@@ -3,6 +3,7 @@
 //! speeds on the avenues, and prints the density and the speed spread.
 //!
 //! cargo run --release --example midtown_check -- [demand_scale] [warm_up_s] [seconds] [seed] [passenger_stop_share] [meso]
+//! CHARGE=15 sets the congestion charge ($; 9 = as today).
 //!
 //! With `meso`, all but one block runs in the fast model. The volumes and
 //! speeds are then those of that block only; compare the trips.
@@ -22,6 +23,9 @@ fn main() {
     let mut city = midtown_scaled(Params::default(), seed, warm + seconds, scale);
     if let Some(share) = args.get(5).and_then(|s| s.parse().ok()) {
         city.sim.set_passenger_stops(share);
+    }
+    if let Some(c) = std::env::var("CHARGE").ok().and_then(|s| s.parse().ok()) {
+        city.sim.set_charge_amount(c);
     }
     if args.get(6).is_some_and(|a| a == "meso") {
         // As the page: the fast model off the screen (one block on it).

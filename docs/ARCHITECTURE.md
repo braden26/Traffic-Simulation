@@ -314,6 +314,12 @@ stand there; `set_signal_greens` sets fixed times (4 s of WALK plus the
 pedestrian clearance to 90 s), `reset_signal` puts back the signal as built.
 Yellow, all-red and clearance do not change. Checks: `tests/signal_plan.rs`.
 
+Congestion charge (`demand::RoadCharge`, `src/sim/road_charge.rs`):
+`set_road_charge` marks the flows that pay, `set_charge_amount` changes the
+amount. Private cars and trucks make fewer trips when the charge is higher;
+taxis and for-hire cars do not. Values and results: `docs/research/12`
+Section 5. Checks: `tests/road_charge.rs`.
+
 ## 6. Pedestrians
 
 Large crowds: `set_walks(false)` stops the pedestrian flows, and

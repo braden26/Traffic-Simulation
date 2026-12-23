@@ -87,7 +87,7 @@ impl Simulation {
     pub(crate) fn address_for(&self, class: VehicleClass, key: u64) -> Option<LinkId> {
         let &(_, sum) = self.addresses.last()?;
         let mut rng = SplitMix64::keyed(&[self.seed, ADDRESS_STREAM, key]);
-        if class != VehicleClass::Car || rng.unit() >= self.passenger_share {
+        if class != VehicleClass::Car || rng.unit() >= self.passenger_share_now() {
             return None;
         }
         let at = rng.unit() * sum;
@@ -118,7 +118,7 @@ impl Simulation {
         let v = &self.vehicles[id];
         let (share, min_lanes) = match v.class {
             VehicleClass::Truck => (self.kerb_share, 2),
-            VehicleClass::Car => (self.passenger_share, 1),
+            VehicleClass::Car => (self.passenger_share_now(), 1),
             _ => return,
         };
         if share <= 0.0 || v.transit.is_some() {

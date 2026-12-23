@@ -38,6 +38,7 @@ mod kerb;
 pub(crate) mod lane_plan;
 mod meso;
 mod pickup;
+mod road_charge;
 mod signal_plan;
 mod swept;
 mod trip;
@@ -142,6 +143,8 @@ struct Flow {
     start: f64,
     end: f64,
     id: u64,
+    /// The road charge applies (see `set_road_charge`).
+    charged: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +221,8 @@ pub struct Simulation {
     pub(crate) ped_detail: Option<(Vec2, Vec2)>,
     /// Share of cars that stop in the kerb lane for passengers.
     passenger_share: f64,
+    /// Charge to drive into the area (see `set_road_charge`).
+    road_charge: Option<crate::demand::RoadCharge>,
     /// Addresses of passengers: links with the sum of the weights up to each.
     addresses: Vec<(LinkId, f64)>,
     /// Incidents and trucks on their delivery stop (with `occ`).
@@ -295,6 +300,7 @@ impl Simulation {
             walk_paths: Default::default(),
             ped_detail: None,
             passenger_share: 0.0,
+            road_charge: None,
             addresses: Vec::new(),
             blockers: Vec::new(),
             entry_blocked: Vec::new(),
@@ -412,7 +418,7 @@ impl Simulation {
     /// `add_ped_flow`) that run at `t`.
     pub fn base_demand_at(&self, t: f64) -> (f64, f64) {
         let active = |start: f64, end: f64| start <= t && t < end;
-        let veh: f64 = self.flows.iter().filter(|f| active(f.start, f.end)).map(|f| f.rate * 3600.0).sum();
+        let veh: f64 = self.flows.iter().filter(|f| active(f.start, f.end)).map(|f| f.rate * self.charge_factor(f) * 3600.0).sum();
         let peds: f64 = self.ped_flows.iter().filter(|f| active(f.3, f.4)).map(|f| f.2 * 3600.0).sum();
         (veh, peds)
     }
@@ -420,7 +426,7 @@ impl Simulation {
     /// Poisson flow of vehicles (veh/h) between start and end time.
     pub fn add_flow(&mut self, class: VehicleClass, origin: LinkId, dest: LinkId, veh_per_hour: f64, start: f64, end: f64) {
         let id = self.flows.len() as u64;
-        self.flows.push(Flow { origin, dest, class, rate: veh_per_hour / 3600.0, start, end, id });
+        self.flows.push(Flow { origin, dest, class, rate: veh_per_hour / 3600.0, start, end, id, charged: false });
     }
 
     pub fn add_stop(&mut self, name: &str, lane: LaneId, pos: f64, bay: bool) -> StopId {
@@ -567,7 +573,7 @@ impl Simulation {
                 continue;
             }
             let mut rng = SplitMix64::keyed(&[self.seed, stream::DEMAND, f.id, self.tick]);
-            let n = rng.poisson(f.rate * factor * dt);
+            let n = rng.poisson(f.rate * self.charge_factor(&f) * factor * dt);
             for _ in 0..n {
                 self.queue_trip(f.class, f.origin, f.dest);
             }

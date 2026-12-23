@@ -37,6 +37,10 @@
   #addBox select { min-height: 40px; }
   #zoneBox { display: flex; gap: 6px; align-items: center; font-size: 14px; }
   #zoneBox select { min-height: 40px; }
+  #dens #tollBox { flex: 0 1 auto; font-size: 14px; font-weight: 400; }
+  #dens #tollBox.hidden { display: none; }
+  #tollBox input { width: 120px; height: 28px; }
+  #tollOut { min-width: 2.6em; font-weight: 600; }
   #tripCard { position: absolute; top: 8px; left: 8px; max-width: 270px; padding: 8px 10px; border-radius: 8px; background: rgba(11,18,32,0.88); border: 1px solid #2f6fbf; font-size: 13px; line-height: 1.45; pointer-events: none; }
   #tripCard.hidden { display: none; }
   #tripCard b { font-size: 14px; }
@@ -115,6 +119,7 @@
       <select id="zoneVal" aria-label="Speed limit"></select>
       <button id="zoneBtn" aria-pressed="false" title="Then tap a street: both directions get this speed limit">Set on a street</button></span>
     <button id="sigBtn" aria-pressed="false" title="Then tap a junction with traffic lights: change how long each direction has green">🚦 Green times</button>
+    <label id="tollBox" class="hidden" title="What a private car pays to drive into the area. $9 is the charge of today.">Congestion charge <input id="toll" type="range" min="0" max="30" step="1" value="9"> <span id="tollOut">$9</span></label>
     <label id="heatBox" title="Street colour: how fast the traffic on it moves now against the speed limit (green: near the limit, yellow, orange, red: queue)"><input id="heatMap" type="checkbox"> Delay map</label>
     <span id="skyBox">Weather
       <select id="weather" aria-label="Weather" title="Rain and snow slow the drivers and lower the capacity (FHWA values)">
