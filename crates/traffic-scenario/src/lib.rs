@@ -16,10 +16,17 @@
 
 mod crossings;
 pub mod format;
+mod junctions;
+mod live;
 mod load;
 mod record;
 
 pub use format::{Scenario, FORMAT_NAME, FORMAT_VERSION};
+pub use junctions::{
+    level_of_service, ApproachReport, JunctionMeter, JunctionReport, Measures, FREE_SPEED,
+    QUEUE_SPEED,
+};
+pub use live::{JunctionTable, Live, LiveStats, JUNCTION_WINDOW, LIVE_DEMAND};
 pub use load::{
     check, load, parse, Loaded, Problem, Severity, MAX_COORD, MAX_EXACT_SEED, MAX_FRAMES,
     MAX_RAIL_TURN_DEG, PED_SNAP, TRACK_SPACING,

@@ -44,9 +44,11 @@
   #side { grid-row: 2; background: var(--panel); border-left: 1px solid var(--line); padding: 10px; overflow-y: auto; }
   #hint { position: absolute; left: 8px; top: 8px; right: 8px; pointer-events: none; color: var(--muted);
     text-shadow: 0 1px 2px #000; }
+  .muted a { color: var(--accent, #5aa9ff); }
+  #credit { position: absolute; right: 8px; bottom: 24px; pointer-events: none; color: var(--muted); font-size: 11px; }
   #coords { position: absolute; right: 8px; bottom: 6px; pointer-events: none; color: var(--muted);
     font-variant-numeric: tabular-nums; }
-  #toast { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); background: rgba(20,22,26,.95);
+  #toast { position: fixed; z-index: 6; left: 50%; bottom: 64px; transform: translateX(-50%); background: rgba(20,22,26,.95);
     border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; display: none; max-width: 80%; }
   .row { display: flex; align-items: center; gap: 6px; margin: 4px 0; flex-wrap: wrap; }
   .row > label:first-child { min-width: 92px; color: var(--muted); }
@@ -68,7 +70,7 @@
   progress { width: 100%; }
 
   /* ------------------------------------------------ play mode (viewer) */
-  #play { display: none; grid-template-columns: 1fr 260px; grid-template-rows: auto 1fr auto; height: 100%; }
+  #play { display: none; grid-template-columns: minmax(0, 1fr) 310px; grid-template-rows: auto 1fr auto; height: 100%; }
   #playTop { grid-column: 1 / span 2; display: flex; gap: 8px; align-items: center; padding: 6px 8px;
     background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
   #stage { grid-row: 2; grid-column: 1; position: relative; overflow: hidden; }
@@ -84,8 +86,23 @@
   #vside { grid-row: 2 / span 2; grid-column: 2; background: var(--panel); border-left: 1px solid var(--line); padding: 10px; overflow-y: auto; }
   #vside table { width: 100%; border-collapse: collapse; }
   #vside td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  #junctionTable { margin: 6px 0; font-variant-numeric: tabular-nums; }
+  #junctionTable th { color: var(--muted); font-weight: 400; text-align: right; padding: 0 0 2px 6px; vertical-align: bottom; }
+  #junctionTable td { text-align: right; padding: 2px 0 2px 6px; }
+  #junctionTable :is(th, td):first-child { text-align: left; padding-left: 0; overflow-wrap: anywhere; }
+  #junctionTable td button { padding: 1px 6px; text-align: left; }
+  #junctionTable tr.road td { color: var(--muted); font-size: 12px; }
+  #junctionTable tr.road td:first-child { padding-left: 10px; }
+  .los { display: inline-block; min-width: 18px; border-radius: 3px; text-align: center; color: #101317; font-weight: 600; }
   #vside .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
   #vside label { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  #resultsBtn { display: none; }
+  #liveBox { display: flex; gap: 8px; align-items: center; }
+  #liveBox label { display: flex; gap: 6px; align-items: center; }
+  #liveBox input { padding: 0; width: 160px; accent-color: var(--accent); }
+  #liveScaleOut { font-variant-numeric: tabular-nums; min-width: 46px; }
+  /* What belongs to one of the two play modes: a recording or a live run. */
+  #play:not(.live) :is(#liveBox, #liveSide, #goLive), #play.live :is(#dlRec, #scanBtn) { display: none; }
   #tip { position: absolute; pointer-events: none; background: rgba(20,22,26,.95); border: 1px solid var(--line);
     border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: pre; display: none; }
   #overlapList { max-height: 140px; overflow-y: auto; }
@@ -98,8 +115,11 @@
     #top button, #top select { padding: 3px 6px; }
     #exampleSel { max-width: 110px; }
     #side { grid-column: 1 / span 2; grid-row: 3; border-left: 0; border-top: 1px solid var(--line); }
-    #play { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; }
-    #vside { display: none; }
+    #play { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
+    #playTop { grid-column: 1; }
+    #resultsBtn { display: block; }
+    #vside { display: none; grid-row: 4; grid-column: 1; height: 45vh; border-left: 0; border-top: 1px solid var(--line); }
+    #play.results #vside { display: block; }
   }
 </style>
 </head>
@@ -118,15 +138,16 @@
     <label class="muted"><input type="checkbox" id="optBuilt"> Show built lanes</label>
     <select id="drawMode" title="Grid snap or free form drawing"><option value="grid">Grid snap</option><option value="free">Free form</option></select>
     <button id="edFit" title="Fit view (F)">Fit</button>
-    <button id="runBtn" title="Run the scenario and play it">▶ Run</button>
-    <input id="edFile" type="file" accept=".json,application/json" hidden>
+    <button id="runBtn" title="Simulate the recording time of the scenario, then play it">▶ Run</button>
+    <button id="liveBtn" title="Simulate without an end while you watch, and change the traffic">● Live</button>
+    <input id="edFile" type="file" accept=".json,application/json,.osm,.xml" hidden>
   </div>
   <div id="tools"></div>
   <div id="edStage">
     <canvas id="canvas"></canvas>
     <div id="hint"></div>
     <div id="coords"></div>
-    <div id="toast"></div>
+    <div id="credit"></div>
   </div>
   <div id="side">
     <div id="props"></div>
@@ -139,16 +160,24 @@
 </div>
 
 <div id="runBox"><div>
-  <div id="runText">Running…</div>
+  <div id="runText" aria-live="polite">Running…</div>
   <progress id="runProg" max="1" value="0"></progress>
   <div style="margin-top:10px;text-align:right"><button id="runCancel">Cancel</button></div>
 </div></div>
 
+<div id="toast" role="status"></div>
+
 <div id="play">
   <div id="playTop">
     <button id="backBtn">◀ Back to editor</button>
+    <span id="liveBox">
+      <label>Traffic <input id="liveScale" type="range" min="0" max="3" step="0.05" value="1"></label>
+      <span id="liveScaleOut">1.00 ×</span>
+      <button id="liveRestart" title="Start the live run again from time 0">Restart</button>
+    </span>
     <span id="runSummary" class="muted"></span>
     <span style="flex:1"></span>
+    <button id="resultsBtn" aria-pressed="false" title="Show the statistics and the junction table">Results</button>
     <button id="dlRec" title="Download the recording (.jsonl) for viewer/">Download recording</button>
   </div>
   <div id="stage">
@@ -166,9 +195,18 @@
       <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>
       <option value="4">4×</option><option value="8">8×</option>
     </select>
+    <button id="goLive" title="Go to the newest moment">Now</button>
     <button id="fitBtn" title="Fit view">Fit</button>
   </div>
   <div id="vside">
+    <div id="liveSide">
+      <h2>Live</h2>
+      <table id="liveStats"></table>
+    </div>
+    <h2>Junctions</h2>
+    <div id="junctionInfo" class="muted"></div>
+    <table id="junctionTable"></table>
+    <button id="junctionCopy" title="Copy all junctions and roads as a table (tab-separated, for a spreadsheet)">Copy table</button>
     <h2>Display</h2>
     <label>Style <select id="styleMode"><option value="detailed" selected>detailed</option><option value="debug">debug</option></select></label>
     <label>Colour <select id="colourMode"><option value="kind">by agent kind</option><option value="speed">by speed</option></select></label>
@@ -192,6 +230,7 @@
 <script src="examples.js"></script>
 <script src="../viewer/detailed.js"></script>
 <script src="../viewer/viewer.js"></script>
+<script src="osm.js"></script>
 <script src="editor.js"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
-//! Roads that cross, or end on, another road without a junction. All roads
-//! are on one level, so road users on the two roads would drive through each
-//! other. The core cannot see this: it knows only the junctions that it gets.
+//! Roads that cross, or end on, another road without a junction and without
+//! room between them for a bridge. The core does not refuse them: on one level
+//! the road users on the two roads would drive through each other.
 
 use traffic_sim::geom::{intersect, Polyline, Vec2};
 
@@ -10,18 +10,25 @@ use crate::load::lane_width;
 /// Near a node that the two roads share (m), the junction holds the crossing.
 const NEAR_SHARED_NODE: f64 = 15.0;
 
+/// Height (m) that a road needs above the surface of the road below it: a
+/// truck (4.1 m) with some room, and the deck. It is more than the
+/// `LEVEL_SEPARATION` of the core, from which the two do not interact.
+pub(crate) const CLEARANCE: f64 = 4.5;
+
 /// A road as drawn: its line, how far its lanes reach to each side, and a
 /// box around it.
 struct Strip {
     line: Polyline,
     right: f64,
     left: f64,
+    /// Heights of the two ends (m).
+    z: [f64; 2],
     min: Vec2,
     max: Vec2,
 }
 
 impl Strip {
-    fn new(r: &Road, pts: Vec<Vec2>) -> Self {
+    fn new(r: &Road, pts: Vec<Vec2>, z: [f64; 2]) -> Self {
         let width = |lanes: &[Lane]| lanes.iter().map(lane_width).sum::<f64>();
         let (f, b) = (width(&r.forward), width(&r.backward));
         // A one-way road is centred on its line.
@@ -40,6 +47,7 @@ impl Strip {
             line: Polyline::new(pts),
             right,
             left,
+            z,
             min: min - m,
             max: max + m,
         }
@@ -54,6 +62,12 @@ impl Strip {
 
     fn ends(&self) -> [Vec2; 2] {
         [self.line.first(), self.line.last()]
+    }
+
+    /// Height of the road at `p` (one grade from end to end).
+    fn z_at(&self, p: Vec2) -> f64 {
+        let (s, _) = self.line.project(p);
+        self.z[0] + (self.z[1] - self.z[0]) * s / self.line.length()
     }
 
     /// True when `p` is on the lanes (not beside them, not past the ends).
@@ -76,13 +90,21 @@ fn meet(a: &Strip, b: &Strip, shared: &[Vec2]) -> Option<Vec2> {
     // An end of one road on the lanes of the other one.
     let a_end = a.ends().into_iter().filter(|&p| b.covers(p));
     let b_end = b.ends().into_iter().filter(|&p| a.covers(p));
-    cross.chain(a_end).chain(b_end).find(free)
+    let level = |p: &Vec2| (a.z_at(*p) - b.z_at(*p)).abs() < CLEARANCE;
+    cross
+        .chain(a_end)
+        .chain(b_end)
+        .find(|p| free(p) && level(p))
 }
 
 /// Where a road crosses itself, if it does.
 fn meets_itself(a: &Strip) -> Option<Vec2> {
     let hits = intersect(&a.line, &a.line).into_iter();
-    let mut apart = hits.filter(|h| (h.s_a - h.s_b).abs() > NEAR_SHARED_NODE);
+    let grade = (a.z[1] - a.z[0]).abs() / a.line.length();
+    let mut apart = hits.filter(|h| {
+        let s = (h.s_a - h.s_b).abs();
+        s > NEAR_SHARED_NODE && s * grade < CLEARANCE
+    });
     apart.next().map(|h| h.point)
 }
 
@@ -93,18 +115,25 @@ pub(crate) struct Crossed {
     /// The first road that it crosses (can be itself), and where.
     pub other: usize,
     pub at: Vec2,
+    /// Difference in height there (m).
+    pub dz: f64,
     /// Number of roads that it crosses (itself, and those before it in the file).
     pub count: usize,
 }
 
 /// Every road that crosses, or ends on, itself or a road before it in the
 /// file with no junction there. `pts` holds the points of each road, node to
-/// node (no repeated points, at least two).
-pub(crate) fn without_junction(roads: &[Road], pts: Vec<Vec<Vec2>>) -> Vec<Crossed> {
+/// node (no repeated points, at least two), and `z` the heights of its ends.
+pub(crate) fn without_junction(
+    roads: &[Road],
+    pts: Vec<Vec<Vec2>>,
+    z: &[[f64; 2]],
+) -> Vec<Crossed> {
     let strips: Vec<Strip> = roads
         .iter()
         .zip(pts)
-        .map(|(r, p)| Strip::new(r, p))
+        .zip(z)
+        .map(|((r, p), &z)| Strip::new(r, p, z))
         .collect();
     let mut out = Vec::new();
     for (j, b) in strips.iter().enumerate() {
@@ -127,6 +156,7 @@ pub(crate) fn without_junction(roads: &[Road], pts: Vec<Vec<Vec2>>) -> Vec<Cross
                 road: j,
                 other,
                 at,
+                dz: (strips[other].z_at(at) - b.z_at(at)).abs(),
                 count: found.len(),
             });
         }

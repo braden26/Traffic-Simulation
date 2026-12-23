@@ -78,6 +78,7 @@ fn base() -> Scenario {
                 id: "a".into(),
                 x: 0.0,
                 y: 0.0,
+                z: 0.0,
                 control: Control::Priority,
                 signal: None,
                 crossings: Crossings::None,
@@ -86,6 +87,7 @@ fn base() -> Scenario {
                 id: "b".into(),
                 x: 200.0,
                 y: 0.0,
+                z: 0.0,
                 control: Control::Priority,
                 signal: None,
                 crossings: Crossings::None,
@@ -196,6 +198,7 @@ fn no_route_is_an_error() {
         id: "c".into(),
         x: 0.0,
         y: 300.0,
+        z: 0.0,
         control: Control::Priority,
         signal: None,
         crossings: Crossings::None,
@@ -204,6 +207,7 @@ fn no_route_is_an_error() {
         id: "d".into(),
         x: 200.0,
         y: 300.0,
+        z: 0.0,
         control: Control::Priority,
         signal: None,
         crossings: Crossings::None,
@@ -304,6 +308,7 @@ fn short_road_error_names_the_road() {
         id: "c".into(),
         x: 3.0,
         y: 100.0,
+        z: 0.0,
         control: Control::Priority,
         signal: None,
         crossings: Crossings::None,
@@ -312,6 +317,7 @@ fn short_road_error_names_the_road() {
         id: "d".into(),
         x: 100.0,
         y: 0.0,
+        z: 0.0,
         control: Control::Priority,
         signal: None,
         crossings: Crossings::None,
@@ -399,6 +405,7 @@ fn node(id: &str, x: f64, y: f64) -> Node {
         id: id.into(),
         x,
         y,
+        z: 0.0,
         control: Control::Priority,
         signal: None,
         crossings: Crossings::None,
@@ -690,4 +697,65 @@ fn roads_that_meet_without_a_junction_are_warnings() {
         [200.0, -60.0],
     ];
     assert_warning(&s, "roads[0]", "meets itself at (60, 0)");
+}
+
+/// Two streets that cross at the origin; the second one is `z` m high there.
+fn over(z: f64) -> Scenario {
+    let text = format!(
+        r#"{{"nodes":[{{"id":"a","x":-300,"y":0}},{{"id":"b","x":300,"y":0}},
+        {{"id":"c","x":0,"y":-200}},{{"id":"d","x":0,"y":-50,"z":{z}}},{{"id":"e","x":0,"y":50,"z":{z}}},{{"id":"f","x":0,"y":200}}],
+        "roads":[{{"id":"r1","from":"a","to":"b","forward":[{{}}],"backward":[{{}}],"sidewalk":2}},
+        {{"id":"r2","from":"c","to":"d","forward":[{{}}],"backward":[{{}}],"sidewalk":2}},
+        {{"id":"r3","from":"d","to":"e","forward":[{{}}],"backward":[{{}}],"sidewalk":2}},
+        {{"id":"r4","from":"e","to":"f","forward":[{{}}],"backward":[{{}}],"sidewalk":2}}],
+        "flows":[{{"from":{{"road":"r1"}},"to":{{"road":"r1"}},"per_hour":600}},
+        {{"from":{{"road":"r2"}},"to":{{"road":"r4"}},"per_hour":600}}]}}"#
+    );
+    parse(&text).unwrap()
+}
+
+#[test]
+fn bridges_and_tunnels_cross_without_a_junction() {
+    use traffic_sim::network::Structure;
+    for (z, structure) in [(6.0, Structure::Bridge), (-6.0, Structure::Tunnel)] {
+        let run = load(&over(z), Params::default()).unwrap();
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+        assert!(run.sim.net.plan_crossings().is_empty());
+        let of = |road: &str| {
+            let (_, &l) = run.links.iter().find(|(r, _)| r.road == road).unwrap();
+            run.sim.net.links[l].structure
+        };
+        assert_eq!(of("r3"), structure);
+        assert_eq!(
+            (of("r1"), of("r2")),
+            (Structure::AtGrade, Structure::AtGrade)
+        );
+        let mut r = Recorder::new(run, Vec::new());
+        while !r.done() {
+            r.advance(60.0).unwrap();
+        }
+        let s = r.finish().unwrap().1;
+        assert!(s.vehicles_arrived > 50, "{s:?}");
+        assert_eq!((s.overlap_faults, s.junctions.len()), (0, 0), "{s:?}");
+    }
+    // Too low for a truck below it, and on the ground.
+    for (z, text) in [(3.0, "needs 4.5 m"), (0.0, "without a junction")] {
+        let run = load(&over(z), Params::default()).unwrap();
+        assert!(
+            run.warnings.iter().any(|p| p.message.contains(text)),
+            "{:?}",
+            run.warnings
+        );
+    }
+    // Grades: 14 m in 150 m is steep, 40 m is refused.
+    let steep = load(&over(14.0), Params::default()).unwrap();
+    assert!(steep
+        .warnings
+        .iter()
+        .any(|p| p.message.contains("trucks go slowly")));
+    let e = load(&over(40.0), Params::default()).err().unwrap();
+    assert!(
+        e.iter().any(|p| p.message.contains("the limit is 25 %")),
+        "{e:?}"
+    );
 }

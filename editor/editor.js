@@ -40,6 +40,9 @@
   const TOOLS = [
     { id: "select", key: "v", icon: "↖", name: "Select", hint: "Click to select. Drag a node, a bend point or an agent to move it. Drag empty space to pan." },
     { id: "road", key: "r", icon: "═", name: "Road", hint: "Click a node to start a street, then click where it ends. Drag to move the camera. Esc cancels. G switches grid snap and free form." },
+    { id: "roundabout", key: "o", icon: "⟳", name: "Roundabout", short: "Ring", hint: "Click a junction to change it into a roundabout. Or click a road or empty ground: the new roundabout has free ends for more streets." },
+    { id: "grid", key: "b", icon: "▦", name: "Street grid", short: "Grid", hint: "Click to make a grid of streets with its middle there. Its nodes join streets that are already there." },
+    { id: "area", key: "a", icon: "⬚", name: "Area", hint: "Drag a box around roads and nodes. Then drag inside the box to move them, or copy, delete or change them all. Two fingers or the right mouse button move the camera." },
     { id: "vehicle", key: "c", icon: "🚗", name: "Vehicle", hint: "Click a lane to place a vehicle (front at the click point, facing the lane direction)." },
     { id: "flow", key: "d", icon: "⇢", name: "Flow", hint: "Click the lane side where vehicles enter, then the lane side where they leave." },
     { id: "ped", key: "p", icon: "🚶", name: "Walk", hint: "Click a start point near a sidewalk, then an end point. Pedestrians walk between them." },
@@ -70,7 +73,9 @@
   const opt = {
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
     prate: 120, ptrip: false, lclass: "bus", headway: 300, ldemand: 240,
-    drawMode: "grid", snapCells: 4,
+    drawMode: "grid", snapCells: 4, ringRadius: 40, ringLegs: 4, ringTrucks: true, osmSize: 1500, osmService: false,
+    gridX: 3, gridY: 3, gridW: 120, gridD: 120, gridStub: 100, gridAngle: 0, gridMain: 3, gridControl: "auto",
+    level: "ground", height: 5, stayUp: false,
   };
   const CELL = 5; // grid cell (m)
   try { Object.assign(opt, JSON.parse(localStorage.getItem(STORE_KEY + "-draw") || "{}")); } catch (e) { /* no storage */ }
@@ -108,7 +113,7 @@
     const e = { ...emptyScenario(), name: "", warm_up: 0 };
     for (const k of Object.keys(e)) if (s[k] === undefined) s[k] = Array.isArray(e[k]) ? [] : e[k];
     const each = (k, fn) => list(s, k, "").forEach((o, i) => { const path = `${k}[${i}]`; if (!isObj(o)) fail(path, "must be an object"); fn(o, path); });
-    each("nodes", (n, p) => { str(n.id, p + ".id"); num(n.x, p + ".x"); num(n.y, p + ".y"); });
+    each("nodes", (n, p) => { str(n.id, p + ".id"); num(n.x, p + ".x"); num(n.y, p + ".y"); if (n.z !== undefined) num(n.z, p + ".z"); });
     each("roads", (r, p) => {
       str(r.id, p + ".id"); str(r.from, p + ".from"); str(r.to, p + ".to");
       for (const side of ["forward", "backward"]) list(r, side, p).forEach((l, k) => { if (!isObj(l)) fail(`${p}.${side}[${k}]`, "must be a lane object"); });
@@ -158,6 +163,8 @@
   let checkTimer = null;
   function changed() {
     geoGen++;
+    if (!keepArea) area = null;
+    $("credit").textContent = /OpenStreetMap/.test(S.name) ? "© OpenStreetMap contributors" : "";
     const text = snapshot();
     try { localStorage.setItem(STORE_KEY, text); } catch (e) { /* private mode */ }
     // The problems shown are for an older scenario until the next check ends.
@@ -580,7 +587,9 @@
     if (pr.s < SPLIT_CLEAR) return nodeById(r.from) || null;
     if (L - pr.s < SPLIT_CLEAR) return nodeById(r.to) || null;
     const at = pointAt(pts, pr.s).p;
+    const h = heightAt(r, pr.s);
     const n = node || addNode(at);
+    if (!node && h) n.z = round(h);
     // A bend point at the split becomes the node itself.
     const bends = (list) => list.filter((q) => dist(P(q), at) > 0.05);
     const shape = r.shape || [];
@@ -628,6 +637,13 @@
     return n;
   }
   const round4 = (v) => Math.round(v * 10000) / 10000;
+  // Height of a road at distance s from its start (m): one grade from node to node.
+  function heightAt(r, s) {
+    const a = nodeById(r.from).z || 0, b = nodeById(r.to).z || 0;
+    return a === b ? a : a + (b - a) * (s / geo(r).L);
+  }
+  // Room (m of height) that a road needs over the road below it (crossings.rs).
+  const CLEARANCE = 4.5;
   // The point where segments a0-a1 and b0-b1 cross, or null.
   function segCross(a0, a1, b0, b1) {
     const r = sub(a1, a0), q = sub(b1, b0), w = sub(b0, a0);
@@ -636,9 +652,11 @@
     const t = (w.x * q.y - w.y * q.x) / den, u = (w.x * r.y - w.y * r.x) / den;
     return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? add(a0, mul(r, t)) : null;
   }
-  // The first place along road r where it crosses another road and there is
-  // room for a junction: { s, p, id } or null. Without room (an end of one of
-  // the roads is near) the roads stay as they are, and the check reports it.
+  // The first place along road r where it crosses another road on the same
+  // level and there is room for a junction: { s, p, id, dz } or null. Without
+  // room (an end of one of the roads is near) the roads stay as they are, and
+  // the check reports it. `dz`: the difference in height there, less than
+  // CLEARANCE; at more than that, one road is a bridge over the other.
   function firstCrossing(r) {
     const g = geo(r), a = g.pts;
     let best = null;
@@ -650,20 +668,24 @@
         if (!p) continue;
         const s = polyLen(a.slice(0, i)) + dist(a[i - 1], p), so = polyLen(h.pts.slice(0, j)) + dist(h.pts[j - 1], p);
         if (s < END_CLEAR || g.L - s < END_CLEAR || (best && best.s <= s)) continue;
+        const dz = Math.abs(heightAt(r, s) - heightAt(o, so));
+        if (dz >= CLEARANCE) continue;
         // splitRoad uses the end node of the other road when it is this near.
         const end = so < SPLIT_CLEAR ? o.from : h.L - so < SPLIT_CLEAR ? o.to : null;
         if (end ? end === r.from || end === r.to : so < END_CLEAR || h.L - so < END_CLEAR) continue;
-        best = { s, p, id: o.id };
+        best = { s, p, id: o.id, dz };
       }
     }
     return best;
   }
-  // A new road that goes across other roads gets a junction at each of them:
-  // all roads are on one level, so without a node the traffic of the two roads
-  // would drive through each other. Returns the number of junctions.
+  // A new road that goes across other roads on its level gets a junction at
+  // each of them: without a node the traffic of the two roads would drive
+  // through each other. Returns the number of junctions, or the crossing where
+  // the road is too low for a bridge and too high for a junction.
   function joinCrossings(r) {
     let made = 0;
     for (let x; (x = firstCrossing(r)); made++) {
+      if (x.dz > 1) return x;
       const n = splitRoad(roadIndex(x.id), x.p);
       const i = S.roads.indexOf(r);
       splitRoad(i, x.p, n);
@@ -671,6 +693,626 @@
     }
     return made;
   }
+  // ------------------------------------------------------------ roundabouts
+  // The same shape as `scenarios::add_roundabout` in the core: a ring of
+  // one-way roads with one lane and a higher priority. Each street (a leg)
+  // ends LEG_REACH outside the ring, at a node where it divides into a
+  // one-way entry and a one-way exit that meet the ring at LEG_ANGLE.
+  const LEG_REACH = 30;
+  const LEG_ANGLE = Math.PI / 4;
+  const RING_WIDTH = 3.25;
+  const MIN_RING = 20, MAX_RING = 80;
+  // A vehicle goes to the next part of the ring only when that part has room
+  // for it. So each part must have room for the longest vehicle, or for two
+  // cars; if not, a truck waits there for good. These are the lengths of the
+  // part from an exit to the entry of the same leg, and of the part from an
+  // entry to the next exit (junction areas: network::acute_end_setback).
+  const RING_NODE = RING_WIDTH / 2 + 1.5;
+  const RING_END = Math.max((RING_WIDTH / 2) * (1 + Math.cos(LEG_ANGLE)) / Math.sin(LEG_ANGLE) + 0.5, RING_NODE);
+  const ringLeg = () => 2 * RING_END + (opt.ringTrucks ? 22 : 14);
+  const ringBetween = () => 2 * RING_NODE + (opt.ringTrucks ? 22 : 14);
+  const unit = (a) => V(Math.cos(a), Math.sin(a));
+  const turn = (a) => ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  // Angles (sorted) of the legs and the gap after each of them.
+  const gapsOf = (angles) => {
+    const s = [...angles].sort((a, b) => a - b);
+    return s.map((a, i) => ({ a, gap: i + 1 < s.length ? s[i + 1] - a : s[0] + 2 * Math.PI - a }));
+  };
+  // Where a roundabout with centre `c` goes, without a change of the scenario:
+  // { radius, legs } or { error }. `node` is the junction that it replaces (or
+  // null), and `cut` a road that it cuts at `c` (or null). A leg without a
+  // road is a free end for a later street.
+  function planRoundabout(c, node, cut, radius, count) {
+    const streets = [];
+    for (const r of cut ? [cut] : S.roads.filter((q) => node && (q.from === node.id || q.to === node.id))) {
+      if ([...r.forward, ...(r.backward || [])].some((l) => ["tram", "road_tram"].includes(l.type))) return { error: `Road ${r.id} has a tram track. Trams cannot use a roundabout.` };
+      const pts = roadPts(r);
+      // The ring has one lane, and it goes on in the kerb lane of the street.
+      if ((cut ? [r.forward, r.backward || []] : [r.from === node.id ? r.forward : r.backward || []]).some((ls) => {
+        const motor = ls.filter((l) => laneType(l).classes.includes("bus"));
+        return motor.length > 1 && motor[0].type === "bus";
+      })) return { error: `Road ${r.id} has a bus lane at the kerb: cars could not leave the roundabout. Change that lane first.` };
+      if (cut) {
+        const s = project(pts, c).s;
+        streets.push({ road: r, pts: [c, ...along(pts, s, true)], out: true }, { road: r, pts: [c, ...along(pts, s, false)], out: false });
+      } else {
+        if (r.from === r.to) return { error: `Road ${r.id} starts and ends at this junction.` };
+        streets.push(r.from === node.id ? { road: r, pts, out: true } : { road: r, pts: [...pts].reverse(), out: false });
+      }
+    }
+    let R = Math.max(MIN_RING, radius), legs = null;
+    for (let k = 0; ; k++) {
+      if (k > 20 || R > MAX_RING) return { error: "The streets are too close together for a roundabout here." };
+      legs = [];
+      for (const s of streets) {
+        const at = leaves(s.pts, c, R + LEG_REACH);
+        if (!at || polyLen(s.pts) - at.s < END_CLEAR) return { error: `Road ${s.road.id} is too short: a roundabout of radius ${Math.round(R)} m needs streets of ${Math.ceil(R + LEG_REACH + END_CLEAR)} m.` };
+        legs.push({ ...s, p: at.p, dir: at.dir, a: turn(Math.atan2(at.p.y - c.y, at.p.x - c.x)) });
+      }
+      // Free legs go in the middle of the largest gaps.
+      while (legs.length < count) {
+        const g = gapsOf(legs.map((l) => l.a)).reduce((m, x) => (x.gap > m.gap + 1e-6 ? x : m), { a: 0, gap: 0 });
+        const a = turn(g.a + g.gap / 2);
+        legs.push({ road: null, a, p: add(c, mul(unit(a), R + LEG_REACH)), dir: unit(a) });
+      }
+      const need = (ringBetween() + ringLeg()) / Math.min(...gapsOf(legs.map((l) => l.a)).map((g) => g.gap));
+      if (need <= R + 1e-6) break;
+      R = Math.ceil(need);
+    }
+    const mine = new Set(streets.map((s) => s.road.id));
+    const z = cut ? heightAt(cut, project(roadPts(cut), c).s) : (node && node.z) || 0;
+    for (const r of S.roads) {
+      const pts = roadPts(r);
+      if (mine.has(r.id) || pts.length < 2) continue;
+      const q = project(pts, c);
+      if (q.d < R + LEG_REACH && Math.abs(heightAt(r, q.s) - z) < CLEARANCE) return { error: `Road ${r.id} is too near: a roundabout of radius ${Math.round(R)} m needs ${Math.round(R + LEG_REACH)} m of free ground around it.` };
+    }
+    return { radius: R, legs };
+  }
+  // The points of a line after (or, in the other direction, before) distance s.
+  function along(pts, s, after) {
+    let d = 0;
+    const out = [], back = [];
+    pts.forEach((p, i) => {
+      if (i) d += dist(pts[i - 1], p);
+      if (d > s + 0.05) out.push(p); else if (d < s - 0.05) back.unshift(p);
+    });
+    return after ? out : back;
+  }
+  // Where a line that starts near `c` is first at distance `d` from it: { p, dir, s }.
+  function leaves(pts, c, d) {
+    let s = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i], len = dist(a, b);
+      if (len > 0 && dist(b, c) >= d) {
+        let lo = 0, hi = 1;
+        for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2; if (dist(add(a, mul(sub(b, a), m)), c) < d) lo = m; else hi = m; }
+        return { p: add(a, mul(sub(b, a), hi)), dir: mul(sub(b, a), 1 / len), s: s + len * hi };
+      }
+      s += len;
+    }
+    return null;
+  }
+  // The one lane of an entry or an exit for these lanes of a street.
+  function legLane(lanes) {
+    const motor = lanes.filter((l) => laneType(l).classes.includes("bus") && l.type !== "bus");
+    const all = motor.length ? motor : lanes;
+    const speed = Math.min(...all.map((l) => l.speed_kmh || laneType(l).v));
+    return { type: motor.length ? "road" : lanes[0].type, speed_kmh: speed };
+  }
+  // Build a planned roundabout. Flows, stops and lines of the streets stay;
+  // vehicles that stand where the ring goes are removed.
+  function makeRoundabout(c, node, plan) {
+    const R = plan.radius;
+    const pt = (q) => [round(q.x), round(q.y)];
+    const at = (a) => add(c, mul(unit(a), R));
+    const tan = (a) => V(-Math.sin(a), Math.cos(a)); // the driving direction on the ring
+    const newRoad = (from, to, lane, priority, sidewalk, shape) => {
+      const r = { id: newId("r", S.roads), from: from.id, to: to.id, forward: [lane], backward: [], priority, sidewalk, shape: shape.map(pt) };
+      S.roads.push(r);
+      return r;
+    };
+    const half = ringLeg() / 2 / R;
+    const ring = [];
+    const inner = new Map(); // id of a road part inside -> its leg
+    const z = (node && node.z) || 0; // the ring is level
+    // People walk around the ring, and cross each street where it divides.
+    const walk = plan.legs.some((l) => !l.road || l.road.sidewalk > 0) ? 2 : 0;
+    const crossings = node && (node.crossings || "none") !== "none" ? "zebra" : "none";
+    let removed = 0;
+    for (const leg of plan.legs) {
+      leg.split = addNode(leg.p);
+      if (z) leg.split.z = z;
+      leg.split.crossings = crossings;
+      if (leg.road) {
+        // Cut the street. A split keeps the id at the start of the road.
+        const id = leg.out ? leg.near || leg.road.id : leg.road.id;
+        const k = S.roads.length;
+        const i = roadIndex(id);
+        splitRoad(i, leg.p, leg.split);
+        if (S.roads.length === k) throw new Error("no split of road " + id);
+        const [first, second] = [S.roads[i], S.roads[i + 1]];
+        [leg.inside, leg.outside] = leg.out ? [first, second] : [second, first];
+        inner.set(leg.inside.id, leg);
+      }
+      const o = leg.outside;
+      // Lanes towards the ring and away from it.
+      leg.inLanes = !o ? [{ type: "road", speed_kmh: 40 }] : leg.out ? o.backward || [] : o.forward;
+      leg.outLanes = !o ? leg.inLanes : leg.out ? o.forward : o.backward || [];
+      if (leg.outLanes.length) ring.push({ a: turn(leg.a - half), leg, entry: false });
+      if (leg.inLanes.length) ring.push({ a: turn(leg.a + half), leg, entry: true });
+    }
+    ring.sort((x, y) => x.a - y.a);
+    for (const q of ring) { q.node = addNode(at(q.a)); q.node.control = "roundabout"; if (z) q.node.z = z; }
+    const speed = Math.floor(Math.sqrt(2.0 * R) * 36) / 10; // 2 m/s² to the side (params.junction.turn_lateral_accel)
+    ring.forEach((q, i) => {
+      const next = ring[(i + 1) % ring.length];
+      const d = turn(next.a - q.a) || 2 * Math.PI, steps = Math.max(2, Math.ceil((d * R) / 3));
+      newRoad(q.node, next.node, { type: "road", speed_kmh: Math.min(50, speed) }, 1, walk,
+        Array.from({ length: steps - 1 }, (_, k) => at(q.a + (d * (k + 1)) / steps)));
+    });
+    for (const { a, leg, entry, node: on } of ring) {
+      const lane = legLane(entry ? leg.inLanes : leg.outLanes);
+      const w = LANE_TYPES[lane.type].w;
+      const both = leg.inLanes.length && leg.outLanes.length ? 1 : 0;
+      // The entry is on the side of the ring's driving direction, the exit on
+      // the other side. At the street they are side by side, like its lanes.
+      const side = entry ? both : -both;
+      const near = add(sub(leg.p, mul(leg.dir, 0.5)), mul(V(-leg.dir.y, leg.dir.x), (side * w) / 2));
+      const mid = add(add(c, mul(unit(leg.a), R + 16)), mul(tan(leg.a), side * (w / 2 + 1)));
+      const slope = add(mul(tan(a), Math.cos(LEG_ANGLE)), mul(unit(a), (entry ? -1 : 1) * Math.sin(LEG_ANGLE)));
+      const meet = add(at(a), mul(slope, entry ? -7 : 7));
+      const shape = entry ? [near, mid, meet] : [meet, mid, near];
+      leg[entry ? "entry" : "exit"] = entry ? newRoad(leg.split, on, lane, 0, walk, shape) : newRoad(on, leg.split, lane, 0, walk, shape);
+    }
+    // References to the parts inside go to the street outside or to the ring.
+    const towards = (ref) => dirOf(ref) === (inner.get(ref.road).out ? "backward" : "forward");
+    const outside = (ref) => (ref && inner.has(ref.road) ? { road: inner.get(ref.road).outside.id, dir: dirOf(ref) } : ref);
+    for (const f of [...S.flows, ...S.trips]) { f.from = outside(f.from); f.to = outside(f.to); }
+    S.vehicles = S.vehicles.filter((v) => {
+      if (v.to) v.to = outside(v.to);
+      if (inner.has(v.at.road)) { removed++; return false; }
+      if (v.to && refEq(v.to, v.at)) delete v.to;
+      return true;
+    });
+    for (const st of S.stops) {
+      if (!inner.has(st.at.road)) continue;
+      const L = polyLen(roadPts(inner.get(st.at.road).outside));
+      st.pos = round4(towards(st.at) ? 1 - Math.min(15, L / 2) / L : Math.min(25, L / 2) / L);
+      st.at = outside(st.at);
+    }
+    for (const id of inner.keys()) S.roads.splice(roadIndex(id), 1);
+    if (node) S.nodes.splice(S.nodes.indexOf(node), 1);
+    for (const l of S.lines) {
+      if (!l.route.some((ref) => inner.has(ref.road))) continue;
+      const out = [];
+      for (const ref of l.route) {
+        const leg = inner.get(ref.road);
+        if (!leg) { out.push(ref); continue; }
+        const part = { road: (towards(ref) ? leg.entry : leg.exit).id, dir: "forward" };
+        const last = out[out.length - 1];
+        const way = !towards(ref) && last && routeBetween(last, part, l.class || "bus");
+        out.push(...(way ? way.slice(1) : [part]));
+      }
+      l.route = out;
+    }
+    return removed;
+  }
+  let madeAt = null; // the last click that made a roundabout
+  function clickRoundabout(w) {
+    const { c, node, cut, plan } = roundaboutAt(w);
+    if (plan.error) return toast(plan.error);
+    const before = snapshot();
+    let n = node;
+    if (cut) {
+      n = splitRoad(S.roads.indexOf(cut), c);
+      // The second part of the road starts at the new node.
+      for (const leg of plan.legs) if (leg.out) leg.near = S.roads.find((r) => r.from === n.id).id;
+    }
+    const removed = makeRoundabout(c, n, plan);
+    madeAt = w;
+    sel = null;
+    commit(before);
+    renderSide();
+    const more = plan.radius > opt.ringRadius ? ` The streets need a radius of ${plan.radius} m.` : "";
+    toast("Made a roundabout." + more + (removed ? ` Removed ${removed} vehicle${removed > 1 ? "s" : ""} from its area.` : ""));
+  }
+  // The roundabout that a click at w makes: on a junction, on a road or on empty ground.
+  function roundaboutAt(w) {
+    const t = roadTarget(w);
+    const node = t.node || null;
+    let c = t.p, cut = null, plan = null;
+    if (t.split != null) { cut = S.roads[t.split]; c = pointAt(roadPts(cut), project(roadPts(cut), c).s).p; }
+    if (node && node.control === "roundabout") plan = { error: "This node is part of a roundabout." };
+    else plan = planRoundabout(c, node, cut, opt.ringRadius, opt.ringLegs);
+    return { c, node, cut, plan };
+  }
+  function drawRoundaboutPlan() {
+    if (madeAt && dist(hover, madeAt) < PX(20)) return null; // the one that was just made is here
+    madeAt = null;
+    const { c, plan } = roundaboutAt(hover);
+    const s = toScreen(c), R = plan.radius || opt.ringRadius;
+    ctx.strokeStyle = plan.error ? "#ff6b6b" : "#5aa9ff"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.arc(s.x, s.y, R * cam.scale, 0, Math.PI * 2); ctx.stroke();
+    for (const leg of plan.legs || []) { path([add(c, mul(unit(leg.a), R)), leg.p]); ctx.stroke(); }
+    ctx.setLineDash([]);
+    return plan;
+  }
+
+  // ------------------------------------------------------------ insert many roads
+  // Put nodes and roads into the scenario (a street grid, a copy). A new node
+  // on an old node or on an old road of the same height joins it, and new
+  // roads get junctions where they cross old ones. `nodes` are node objects
+  // with the ids that `roads` use. Returns maps from these ids to the new ids
+  // (null for a road: that street was there before) and the new roads.
+  const JOIN_NEAR = 2; // m
+  function insertRoads(nodes, roads) {
+    const nodeOf = new Map(), roadOf = new Map();
+    let joined = 0;
+    const old = S.nodes.length;
+    for (const q of nodes) {
+      const p = V(q.x, q.y), near = (z) => Math.abs(z - (q.z || 0)) < 1;
+      let n = S.nodes.find((o, i) => i < old && near(o.z || 0) && dist(p, V(o.x, o.y)) < JOIN_NEAR);
+      if (!n) {
+        const i = S.roads.findIndex((r) => {
+          const g = geo(r);
+          if (!g || boxDist(g.box, p) > JOIN_NEAR) return false;
+          const at = project(g.pts, p);
+          return at.d < JOIN_NEAR && near(heightAt(r, at.s));
+        });
+        if (i >= 0) n = splitRoad(i, p);
+      }
+      if (n) joined++;
+      else {
+        const { id, ...rest } = q;
+        n = addNode(p);
+        Object.assign(n, rest, { x: n.x, y: n.y });
+      }
+      nodeOf.set(q.id, n.id);
+    }
+    const straight = (r) => !(r.shape && r.shape.length);
+    const pair = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+    const pairs = new Set(S.roads.filter(straight).map((r) => pair(r.from, r.to)));
+    const added = [];
+    for (const q of roads) {
+      const from = nodeOf.get(q.from), to = nodeOf.get(q.to);
+      if (from === to || (straight(q) && pairs.has(pair(from, to)))) { roadOf.set(q.id, null); continue; }
+      const r = { ...JSON.parse(JSON.stringify(q)), id: newId("r", S.roads), from, to };
+      S.roads.push(r);
+      added.push(r);
+      roadOf.set(q.id, r.id);
+    }
+    return { nodeOf, roadOf, added, joined };
+  }
+  // Junctions where these new roads cross others (after everything that uses their ids is in).
+  function joinAll(added) {
+    let made = 0;
+    for (const r of added) { const k = joinCrossings(r); if (typeof k === "number") made += k; }
+    return made;
+  }
+
+  // ------------------------------------------------------------ street grid
+  function gridAt(c) {
+    const nx = opt.gridX, ny = opt.gridY, w = opt.gridW, d = opt.gridD, a = (opt.gridAngle * Math.PI) / 180;
+    const ux = unit(a), uy = V(-ux.y, ux.x);
+    const at = (x, y) => add(c, add(mul(ux, x - (nx * w) / 2), mul(uy, y - (ny * d) / 2)));
+    const main = (k) => opt.gridMain > 0 && k % opt.gridMain === 0;
+    const nodes = [], roads = [];
+    const put = (id, p, control, crossings) => nodes.push({ id, x: p.x, y: p.y, control, crossings });
+    const street = (from, to, big) => {
+      const { forward, backward, sidewalk, priority } = templateLanes(big ? "avenue" : opt.template);
+      roads.push({ id: "g" + roads.length, from, to, forward, backward, priority, sidewalk });
+    };
+    const walks = TEMPLATES[opt.template].sidewalk > 0;
+    for (let i = 0; i <= nx; i++) for (let j = 0; j <= ny; j++) {
+      const control = opt.gridControl !== "auto" ? opt.gridControl : main(i) || main(j) ? "signal" : "all_way_stop";
+      put(`${i},${j}`, at(i * w, j * d), control, !walks ? "none" : control === "signal" ? "signal" : "zebra");
+      if (i) street(`${i - 1},${j}`, `${i},${j}`, main(j));
+      if (j) street(`${i},${j - 1}`, `${i},${j}`, main(i));
+    }
+    if (opt.gridStub > 0) {
+      const e = opt.gridStub;
+      const stub = (id, on, x, y, big) => { put(id, at(x, y), "priority", "none"); street(id, on, big); };
+      for (let j = 0; j <= ny; j++) { stub("w" + j, `0,${j}`, -e, j * d, main(j)); stub("e" + j, `${nx},${j}`, nx * w + e, j * d, main(j)); }
+      for (let i = 0; i <= nx; i++) { stub("s" + i, `${i},0`, i * w, -e, main(i)); stub("n" + i, `${i},${ny}`, i * w, ny * d + e, main(i)); }
+    }
+    return { nodes, roads };
+  }
+  function clickGrid(w) {
+    const { nodes, roads } = gridAt(snapPt(w));
+    edit(() => {
+      const { added, joined } = insertRoads(nodes, roads);
+      const made = joinAll(added);
+      sel = null;
+      toast(`Made ${added.length} streets.` + (joined + made ? ` ${joined + made} junction${joined + made > 1 ? "s" : ""} with the streets that were there.` : ""));
+    });
+  }
+
+  // ------------------------------------------------------------ area selection
+  // { rect, nodes: Set of ids, shapes: [road id, k], peds: [{type, i, end}], rail: [i, k], paste }.
+  // It lasts until the next change that does not come from the Area tool.
+  let area = null, keepArea = false;
+  const inRect = (q, p) => p.x >= q.x0 && p.x <= q.x1 && p.y >= q.y0 && p.y <= q.y1;
+  const rectOf = (a, b) => ({ x0: Math.min(a.x, b.x), y0: Math.min(a.y, b.y), x1: Math.max(a.x, b.x), y1: Math.max(a.y, b.y) });
+  function selectArea(rect) {
+    const nodes = new Set(S.nodes.filter((n) => inRect(rect, n)).map((n) => n.id));
+    const shapes = [], peds = [], rail = [];
+    for (const r of S.roads) {
+      const whole = nodes.has(r.from) && nodes.has(r.to);
+      (r.shape || []).forEach((q, k) => { if (whole || inRect(rect, P(q))) shapes.push([r.id, k]); });
+    }
+    for (const type of ["pedflow", "pedtrip"]) listOf(type).forEach((o, i) => { for (const end of ["from", "to"]) if (inRect(rect, P(o[end]))) peds.push({ type, i, end }); });
+    S.rail_lines.forEach((l, i) => l.points.forEach((q, k) => { if (inRect(rect, P(q))) rail.push([i, k]); }));
+    area = nodes.size + shapes.length + peds.length + rail.length ? { rect, nodes, shapes, peds, rail, paste: false } : null;
+    if (!area) toast("There is nothing in this area.");
+  }
+  const areaRoads = () => S.roads.filter((r) => area.nodes.has(r.from) && area.nodes.has(r.to));
+  function editArea(fn) {
+    keepArea = true;
+    try { edit(fn); } finally { keepArea = false; }
+    renderSide(); draw();
+  }
+  // Everything of the area at its old place plus (dx, dy); `was` = areaPlaces() at the start.
+  function areaPlaces() {
+    return {
+      rect: area.rect,
+      nodes: [...area.nodes].map((id) => { const n = nodeById(id); return [n, n.x, n.y]; }),
+      points: [
+        ...area.shapes.map(([id, k]) => [roadById(id).shape, k]),
+        ...area.rail.map(([i, k]) => [S.rail_lines[i].points, k]),
+        ...area.peds.map((e) => [objectOf(e), e.end]),
+      ].map(([list, k]) => [list, k, list[k]]),
+    };
+  }
+  function moveArea(was, dx, dy) {
+    for (const [n, x, y] of was.nodes) { n.x = round(x + dx); n.y = round(y + dy); }
+    for (const [list, k, q] of was.points) list[k] = [round(q[0] + dx), round(q[1] + dy)];
+    const r = was.rect;
+    area.rect = { x0: r.x0 + dx, y0: r.y0 + dy, x1: r.x1 + dx, y1: r.y1 + dy };
+  }
+  function snapMove(d) {
+    const s = (v) => (opt.drawMode === "free" ? v : Math.round(v / CELL) * CELL);
+    return V(s(d.x), s(d.y));
+  }
+  // Put a copy of the area with its middle at c.
+  function pasteArea(c) {
+    const a = area, r = a.rect;
+    const d = snapMove(sub(c, V((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)));
+    const shift = (q) => [round(q[0] + d.x), round(q[1] + d.y)];
+    const clone = (o) => JSON.parse(JSON.stringify(o));
+    const roads = areaRoads(), ids = new Set(roads.map((q) => q.id));
+    const has = (ref) => !ref || ids.has(ref.road);
+    // Take the copy first: the insert can split roads of the area.
+    const take = {
+      nodes: S.nodes.filter((n) => a.nodes.has(n.id)).map((n) => ({ ...clone(n), x: n.x + d.x, y: n.y + d.y })),
+      roads: roads.map((q) => { const o = clone(q); if (o.shape) o.shape = o.shape.map(shift); return o; }),
+      flows: clone(S.flows.filter((f) => has(f.from) && has(f.to))),
+      trips: clone(S.trips.filter((f) => has(f.from) && has(f.to))),
+      vehicles: clone(S.vehicles.filter((v) => has(v.at) && has(v.to))),
+      stops: clone(S.stops.filter((st) => has(st.at))),
+      lines: clone(S.lines.filter((l) => l.route.length && l.route.every(has))),
+      peds: ["pedflow", "pedtrip"].map((type) => clone(listOf(type).filter((_, i) => a.peds.filter((e) => e.type === type && e.i === i).length === 2))),
+      rail: clone(S.rail_lines.filter((l, i) => a.rail.filter((e) => e[0] === i).length === l.points.length)),
+    };
+    editArea(() => {
+      const { roadOf, added, joined } = insertRoads(take.nodes, take.roads);
+      // What stands on a street that was there before is not put there twice.
+      const ok = (...refs) => refs.every((x) => !x || roadOf.get(x.road));
+      const to = (x) => ({ ...x, road: roadOf.get(x.road) });
+      for (const k of ["flows", "trips"]) for (const f of take[k]) if (ok(f.from, f.to)) S[k].push({ ...f, from: to(f.from), to: to(f.to) });
+      for (const v of take.vehicles) if (ok(v.at, v.to)) { v.at = to(v.at); if (v.to) v.to = to(v.to); S.vehicles.push(v); }
+      const stopOf = new Map();
+      for (const st of take.stops) if (ok(st.at)) { const id = newId("s", S.stops); stopOf.set(st.id, id); S.stops.push({ ...st, id, at: to(st.at) }); }
+      for (const l of take.lines) if (ok(...l.route)) S.lines.push({ ...l, route: l.route.map(to), stops: l.stops.filter((x) => stopOf.has(x)).map((x) => stopOf.get(x)) });
+      take.peds.forEach((list, k) => { for (const o of list) S[k ? "pedestrian_trips" : "pedestrian_flows"].push({ ...o, from: shift(o.from), to: shift(o.to) }); });
+      for (const l of take.rail) S.rail_lines.push({ ...l, points: l.points.map(shift) });
+      const n = joined + joinAll(added);
+      toast(`Copied ${added.length} roads.` + (n ? ` ${n} junction${n > 1 ? "s" : ""} with the streets that were there.` : ""));
+      // The copy is the new area, so that it can be moved.
+      selectArea({ x0: r.x0 + d.x, y0: r.y0 + d.y, x1: r.x1 + d.x, y1: r.y1 + d.y });
+    });
+  }
+  function deleteArea() {
+    const n = area.nodes.size, whole = (type, i) => area.peds.filter((e) => e.type === type && e.i === i).length;
+    const before = area;
+    edit(() => {
+      let k = 0;
+      for (const r of S.roads.filter((q) => before.nodes.has(q.from) || before.nodes.has(q.to))) { deleteRoad(r.id); k++; }
+      S.nodes = S.nodes.filter((q) => !before.nodes.has(q.id));
+      S.pedestrian_flows = S.pedestrian_flows.filter((_, i) => !whole("pedflow", i));
+      S.pedestrian_trips = S.pedestrian_trips.filter((_, i) => !whole("pedtrip", i));
+      const gone = new Set(before.rail.map((e) => e[0]));
+      S.rail_lines = S.rail_lines.filter((_, i) => !gone.has(i));
+      sel = null;
+      toast(`Deleted ${n} nodes and ${k} roads. Undo brings them back.`);
+    });
+  }
+  function areaPanel() {
+    if (!area) return [];
+    const roads = areaRoads(), many = (n, s) => `${n} ${s}${n === 1 ? "" : "s"}`;
+    const choose = (label, options, fn) => row(label, selectEl("", [["", "Change all…"], ...options], (v) => { if (v) editArea(() => fn(v)); }));
+    const ends = new Map();
+    for (const r of S.roads) for (const id of [r.from, r.to]) ends.set(id, (ends.get(id) || 0) + 1);
+    const junctions = [...area.nodes].map(nodeById).filter((n) => ends.get(n.id) > 2 && n.control !== "roundabout");
+    return [
+      h("div", {}, `${many(area.nodes.size, "node")} and ${many(roads.length, "road")} in the area, ${many(junctions.length, "junction")}.`),
+      h("div", { class: "row" },
+        h("button", { onclick: () => { area.paste = !area.paste; renderSide(); draw(); } }, area.paste ? "Cancel the copy" : "Copy (Ctrl+C)"),
+        h("button", { class: "danger", onclick: deleteArea }, "Delete (Del)")),
+      area.paste ? h("div", { class: "warn" }, "Click where the copy goes. Nodes that meet a street join it.") : null,
+      choose("Road type", Object.entries(TEMPLATES).map(([k, v]) => [k, v.label]), (v) => {
+        const lost = roads.reduce((n, r) => n + setRoadType(r, v), 0);
+        if (lost) toast(`Removed ${lost} flows, vehicles, stops or lines that cannot use the new lanes.`, 5000);
+      }),
+      choose("Speed km/h", [20, 30, 40, 50, 60, 80, 100].map((v) => [String(v), String(v)]), (v) => { for (const r of roads) for (const l of [...r.forward, ...(r.backward || [])]) l.speed_kmh = +v; }),
+      choose("Junctions", [["priority", "Priority (signs)"], ["signal", "Traffic signals"], ["all_way_stop", "All-way stop"]], (v) => {
+        for (const n of junctions) { n.control = v; if (v !== "signal") { delete n.signal; if (n.crossings === "signal") n.crossings = "zebra"; } else if ((n.crossings || "none") !== "none") n.crossings = "signal"; }
+      }),
+      choose("Crossings", [["none", "None"], ["zebra", "Zebra, or with signals"]], (v) => { for (const n of junctions) n.crossings = v === "none" ? v : n.control === "signal" ? "signal" : "zebra"; }),
+    ].filter(Boolean);
+  }
+  // Give a road the lanes of a template. Vehicles, stops and flows that have
+  // no lane then go; returns their number.
+  function setRoadType(r, template) {
+    const t = templateLanes(template);
+    Object.assign(r, { forward: t.forward, backward: t.backward, priority: t.priority, sidewalk: t.sidewalk });
+    const fits = (ref, cls) => !ref || ref.road !== r.id || refAllows(ref, cls || "car");
+    const count = () => S.flows.length + S.trips.length + S.vehicles.length + S.stops.length + S.lines.length;
+    const n = count();
+    for (const k of ["flows", "trips"]) S[k] = S[k].filter((f) => fits(f.from, f.class) && fits(f.to, f.class));
+    const place = (o, cls) => {
+      if (o.at.road !== r.id) return true;
+      const lanes = lanesOf(o.at), k = Math.min(o.lane || 0, lanes.length - 1);
+      const lane = lanes.length && allows(lanes[k], cls) ? k : lanes.findIndex((l) => allows(l, cls));
+      if (lane >= 0) o.lane = lane;
+      return lane >= 0;
+    };
+    S.vehicles = S.vehicles.filter((v) => fits(v.to, v.class) && place(v, v.class || "car"));
+    S.lines = S.lines.filter((l) => l.route.every((ref) => fits(ref, l.class || "bus")));
+    S.stops = S.stops.filter((st) => place(st, (S.lines.find((l) => l.stops.includes(st.id)) || {}).class || "bus"));
+    const left = new Set(S.stops.map((st) => st.id));
+    for (const l of S.lines) l.stops = l.stops.filter((x) => left.has(x));
+    return n - count();
+  }
+  function drawArea() {
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "#5aa9ff";
+    const box = (q, fill) => {
+      const a = toScreen(V(q.x0, q.y1)), b = toScreen(V(q.x1, q.y0));
+      ctx.fillStyle = fill;
+      ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
+      ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+    };
+    ctx.setLineDash([6, 4]);
+    if (ptr && ptr.kind === "box" && hover) box(rectOf(ptr.world, hover), "rgba(90,169,255,.12)");
+    if (tool === "grid" && hover && !ptr) {
+      const { nodes, roads } = gridAt(snapPt(hover)), at = new Map(nodes.map((n) => [n.id, n]));
+      for (const r of roads) { path([at.get(r.from), at.get(r.to)]); ctx.stroke(); }
+    }
+    if (area) {
+      box(area.rect, area.paste ? "transparent" : "rgba(90,169,255,.1)");
+      ctx.setLineDash([]);
+      for (const id of area.nodes) { const n = nodeById(id), s = toScreen(n); ctx.beginPath(); ctx.arc(s.x, s.y, 7, 0, Math.PI * 2); ctx.stroke(); }
+      if (area.paste && hover) {
+        const r = area.rect, d = snapMove(sub(hover, V((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)));
+        ctx.globalAlpha = 0.7;
+        for (const q of areaRoads()) { path(roadPts(q).map((p) => add(p, d))); ctx.stroke(); }
+        ctx.globalAlpha = 1;
+      }
+    }
+    ctx.setLineDash([]);
+  }
+
+  // ------------------------------------------------------------ OpenStreetMap
+  const OSM_NAME = "Streets from OpenStreetMap (© OpenStreetMap contributors, ODbL)";
+  // Make a scenario from an .osm file. The core tells which streets are too
+  // short for their junctions; then short pieces are joined more, and again.
+  function openOsm(text, name) {
+    const spares = [8, 12, 16, 22, 30, 45];
+    const now = snapshot();
+    toast("Reading the map…", 60000);
+    const attempt = (k) => {
+      let made;
+      try { made = fromOsm(text, spares[k]); } catch (e) { toast(`Cannot read ${name}: ${e.message}.`, 6000); return; }
+      probeCheck(made.scenario, (problems) => {
+        if (snapshot() !== now) { toast("The scenario changed while the editor read the map. Open the file again."); return; }
+        if (problems.some((p) => p.severity === "error") && k + 1 < spares.length) { attempt(k + 1); return; }
+        const before = snapshot();
+        S = made.scenario;
+        sel = null; draft = null;
+        commit(before);
+        setTool("select");
+        fit();
+        const { roads, info } = made;
+        toast(`${roads} streets, ${Math.round(info.width)} × ${Math.round(info.height)} m.` + (info.cut ? ` The map is larger: only its middle is used (${opt.osmSize} m).` : "") +
+          " For traffic: Flow tool, \"Add flows between all road ends\".", 9000);
+      });
+    };
+    // Let the page show the message first.
+    setTimeout(() => attempt(0), 0);
+  }
+  function fromOsm(text, spare) {
+    const { nodes, roads, info } = window.osmImport.convert(text, { spare, size: opt.osmSize, service: opt.osmService });
+    const old = S;
+    S = normalise({ name: OSM_NAME, duration: 300, warm_up: 60 });
+    geoGen++;
+    try {
+      const layers = new Map(roads.map((r) => [r.id, r.layers]));
+      const plain = roads.map(({ layers: _, ...r }) => ({ ...r, ...(r.shape ? { shape: r.shape.map((q) => q.map(round)) } : {}) }));
+      S.nodes = nodes.map((n) => ({ ...n, x: round(n.x), y: round(n.y) }));
+      S.roads = plain;
+      liftLevels(layers);
+      joinAll([...S.roads]);
+      return { scenario: S, info, roads: S.roads.length };
+    } finally { S = old; geoGen++; }
+  }
+  // Bridges and tunnels of a map: the file has layers (0 is the ground), not
+  // heights. Where two streets cross on two layers, the upper one goes up (or
+  // the lower one goes down), and the streets around it make the ramps.
+  const LAYER_HEIGHT = 6;
+  function liftLevels(layers) {
+    const layerAt = (r, s) => { const l = (layers.get(r.id) || []).find((q) => s >= q[0] - 5 && s <= q[1] + 5); return l ? l[2] : 0; };
+    const lifts = [];
+    const box = S.roads.map(geo);
+    for (let i = 0; i < S.roads.length; i++) for (let j = 0; j < i; j++) {
+      const a = S.roads[i], b = S.roads[j];
+      if (!(layers.get(a.id) || []).length && !(layers.get(b.id) || []).length) continue;
+      if (!boxesMeet(box[i].box, box[j].box)) continue;
+      const p = box[i].pts, q = box[j].pts;
+      for (let k = 1; k < p.length; k++) for (let m = 1; m < q.length; m++) {
+        const at = segCross(p[k - 1], p[k], q[m - 1], q[m]);
+        if (!at || [a.from, a.to].some((id) => (id === b.from || id === b.to) && dist(at, nodeById(id)) < 15)) continue;
+        const sa = project(p, at).s, sb = project(q, at).s, la = layerAt(a, sa), lb = layerAt(b, sb);
+        if (la === lb) continue;
+        const [up, su, lu, low, sl, ll] = la > lb ? [a, sa, la, b, sb, lb] : [b, sb, lb, a, sa, la];
+        const [r, s, l, other] = lu > 0 ? [up, su, lu, low] : [low, sl, ll, up];
+        const g = geo(r), wide = geo(other).ext.right + geo(other).ext.left + 10;
+        for (const d of [-wide, wide]) lifts.push({ id: r.id, end: s + d < END_CLEAR ? r.from : s + d > g.L - END_CLEAR ? r.to : null, p: pointAt(g.pts, Math.min(g.L, Math.max(0, s + d))).p, z: l * LAYER_HEIGHT });
+      }
+    }
+    if (!lifts.length) return;
+    // The splits change the roads, so the points are found again by place.
+    const pieces = new Map(), fixed = new Map();
+    for (const t of lifts) {
+      let id = t.end;
+      if (!id) {
+        const list = pieces.get(t.id) || [t.id];
+        const best = list.map((x) => [x, project(roadPts(roadById(x)), t.p).d]).reduce((m, x) => (x[1] < m[1] ? x : m))[0];
+        const n0 = S.roads.length, i = roadIndex(best);
+        const s = project(roadPts(S.roads[i]), t.p).s, L = geo(S.roads[i]).L;
+        if (s < END_CLEAR) id = S.roads[i].from; else if (L - s < END_CLEAR) id = S.roads[i].to; else id = splitRoad(i, t.p).id;
+        if (S.roads.length > n0) list.push(S.roads[i + 1].id);
+        pieces.set(t.id, list);
+      }
+      const old = fixed.get(id);
+      if (old === undefined || Math.abs(t.z) > Math.abs(old)) fixed.set(id, t.z);
+    }
+    // Ramps: the height gets smaller by RAMP_GRADE along the streets.
+    const near = new Map();
+    for (const r of S.roads) for (const [x, y] of [[r.from, r.to], [r.to, r.from]]) { if (!near.has(x)) near.set(x, []); near.get(x).push([y, geo(r).L]); }
+    const z = new Map(fixed), open = [...fixed.keys()];
+    while (open.length) {
+      const id = open.pop(), h0 = z.get(id);
+      for (const [to, L] of near.get(id) || []) {
+        const h1 = Math.sign(h0) * Math.max(0, Math.abs(h0) - L * RAMP_GRADE);
+        if (fixed.has(to) || Math.abs(h1) <= Math.abs(z.get(to) || 0)) continue;
+        z.set(to, h1);
+        open.push(to);
+      }
+    }
+    for (const [id, h1] of z) if (Math.abs(h1) >= 0.05) nodeById(id).z = round(h1);
+    geoGen++;
+  }
+  function osmPanel() {
+    return [
+      h("h2", {}, "Real streets"),
+      h("div", { class: "muted" }, "1. Open ", h("a", { href: "https://www.openstreetmap.org/export", target: "_blank", rel: "noopener" }, "openstreetmap.org/export"),
+        ", show the place (about 1 km wide) and push Export. 2. Open that .osm file here. An Overpass JSON file also works."),
+      row("Largest size m", h("input", { type: "number", min: 200, max: 4000, step: 100, value: opt.osmSize, onchange: (e) => { opt.osmSize = Math.min(4000, Math.max(200, +e.target.value || 1500)); renderSide(); } })),
+      h("label", {}, h("input", { type: "checkbox", checked: opt.osmService, onchange: (e) => { opt.osmService = e.target.checked; } }), "Also service roads"),
+      h("div", { class: "row" }, h("button", { onclick: () => $("edFile").click() }, "Open a map file…")),
+    ];
+  }
+
   // Remove lane k of a road direction. Vehicles and stops stay on their lanes,
   // whose numbers change; those on the removed lane go to the next lane.
   function removeLane(r, side, k) {
@@ -823,17 +1465,21 @@
     toast("Looking for the routes…", 60000);
     // Only the roads and the new flows: other parts can have their own errors.
     const probe = { ...emptyScenario(), nodes: S.nodes, roads: S.roads, flows: pairs };
-    const w = makeWorker(checkWorkerSource());
-    const end = (problems) => {
-      w.terminate();
+    probeCheck(probe, (problems) => {
       if (snapshot() !== now) { toast("The scenario changed while the editor looked for routes. Press the button again."); return; }
       const none = new Set();
       for (const p of problems) { const m = /^flows\[(\d+)\]$/.exec(p.path); if (m && p.severity === "error") none.add(+m[1]); }
       addDemand(pairs.filter((_, i) => !none.has(i)), cls, perEntry, none.size);
-    };
+    });
+  }
+  // Check a scenario that is not the one in the editor: `done` gets its problems.
+  function probeCheck(scenario, done) {
+    if (!wasm) { done([]); return; }
+    const w = makeWorker(checkWorkerSource());
+    const end = (problems) => { w.terminate(); done(problems); };
     w.onmessage = (ev) => end(ev.data.report ? ev.data.report.problems : []);
     w.onerror = (e) => { e.preventDefault(); end([]); };
-    w.postMessage({ seq: 0, module: wasm.module, text: JSON.stringify(probe), network: false });
+    w.postMessage({ seq: 0, module: wasm.module, text: JSON.stringify(scenario), network: false });
   }
   function addDemand(flows, cls, perEntry, left = 0) {
     const n = new Map(); // flows of each entry
@@ -846,7 +1492,7 @@
 
   // ------------------------------------------------------------ tools: pointer
   let ptr = null; // active pointer gesture
-  const DRAGS = ["dragNode", "dragShape", "dragPed", "dragVehicle"];
+  const DRAGS = ["dragArea", "dragNode", "dragShape", "dragPed", "dragVehicle"];
   const pointers = new Map();
   let pinch = null;
   function localXY(e) { const r = canvas.getBoundingClientRect(); return V(e.clientX - r.left, e.clientY - r.top); }
@@ -870,6 +1516,10 @@
     const sp = localXY(e);
     const w = toWorld(sp.x, sp.y);
     ptr = { kind: "click", start: sp, world: w, cx: cam.x, cy: cam.y, moved: false, before: snapshot() };
+    if (tool === "area" && !(area && area.paste)) {
+      if (area && inRect(area.rect, w)) { ptr.kind = "dragArea"; ptr.was = areaPlaces(); } else ptr.kind = "box";
+      return;
+    }
     if (tool === "select") {
       const k = hitShapePoint(w);
       if (k != null) { ptr.kind = "dragShape"; ptr.k = k; return; }
@@ -907,6 +1557,7 @@
       switch (ptr.kind) {
         case "sketch": if (dist(hover, ptr.pts[ptr.pts.length - 1]) >= Math.max(1, PX(6))) ptr.pts.push(hover); break;
         case "pan": cam.x = ptr.cx - (sp.x - ptr.start.x) / cam.scale; cam.y = ptr.cy + (sp.y - ptr.start.y) / cam.scale; break;
+        case "dragArea": { const d = snapMove(sub(hover, ptr.world)); moveArea(ptr.was, d.x, d.y); break; }
         case "dragNode": { const q = snapPt(hover); ptr.node.x = round(q.x); ptr.node.y = round(q.y); break; }
         case "dragShape": { const q = snapPt(hover); S.roads[sel.i].shape[ptr.k] = [round(q.x), round(q.y)]; break; }
         case "dragPed": { const o = objectOf(ptr.pe); o[ptr.pe.end] = [round(hover.x), round(hover.y)]; break; }
@@ -926,7 +1577,13 @@
     if (!ptr) return;
     const g = ptr;
     ptr = null;
+    if (g.kind === "dragArea") { if (g.moved) { keepArea = true; commit(g.before); keepArea = false; } draw(); return; }
     if (DRAGS.includes(g.kind)) { if (g.moved) commit(g.before); else draw(); return; }
+    if (g.kind === "box") {
+      if (e.type !== "pointercancel") { area = null; if (g.moved) selectArea(rectOf(g.world, hover)); }
+      renderSide(); draw();
+      return;
+    }
     if (g.kind === "sketch") { if (e.type !== "pointercancel") { g.pts.push(hover || g.pts[g.pts.length - 1]); sketchRoad(g.pts); } return; }
     if (g.kind === "pan" || g.moved) return;
     if (e.type === "pointercancel") return;
@@ -950,6 +1607,9 @@
     switch (tool) {
       case "select": return clickSelect(w);
       case "road": return clickRoad(w);
+      case "roundabout": return clickRoundabout(w);
+      case "grid": return clickGrid(w);
+      case "area": if (area && area.paste) pasteArea(w); return;
       case "vehicle": return clickVehicle(w);
       case "flow": return clickFlow(w);
       case "ped": return clickPed(w);
@@ -1021,13 +1681,57 @@
       draw();
     }
   }
+  // Returns the new road (its first part), or null when it cannot be there;
+  // then the caller takes the change back.
   function makeRoad(a, n, shape) {
     const r = addRoad(a, n, shape.length > 0);
     if (!r) return null;
     if (shape.length) r.shape = shape.map((q) => [round(q[0]), round(q[1])]);
-    const made = joinCrossings(r);
+    const parts = liftRoad(r, a, n);
+    if (!parts) return null;
+    let made = 0;
+    for (const q of parts) {
+      const k = joinCrossings(q);
+      if (typeof k === "number") { made += k; continue; }
+      toast(opt.level === "ground" || k.dz < 1
+        ? `The street is ${k.dz.toFixed(1)} m above or below road ${k.id} where they cross. A junction needs the same height.`
+        : `The street is only ${k.dz.toFixed(1)} m above or below road ${k.id} where they cross. It needs ${CLEARANCE} m: start or end it farther away.`, 6000);
+      return null;
+    }
     if (made) toast(`Made ${made} junction${made > 1 ? "s" : ""} where the street crosses other streets.`);
     return r;
+  }
+  // Bridges and tunnels: a new road goes up (or down) from its start node to
+  // the height of the tool, and back to its end node. The ends of the ramps
+  // are nodes. Returns the parts of the road, or null (too short).
+  const RAMP_GRADE = 0.06;
+  const deckHeight = () => (opt.level === "bridge" ? 1 : opt.level === "tunnel" ? -1 : 0) * Math.abs(opt.height);
+  const ramp = (z) => { const d = Math.abs(deckHeight() - (z || 0)) / RAMP_GRADE; return d && Math.max(d, END_CLEAR); };
+  // Shortest street with ramps from height z0 and to height z1 (m).
+  function liftLength(z0, z1) { const up = ramp(z0), down = ramp(z1); return up + down + (up && down ? END_CLEAR : 0); }
+  function liftRoad(r, a, n) {
+    const deck = deckHeight();
+    if (!deck) return [r];
+    // A new end in the air: the next street goes on from there.
+    if (opt.stayUp && S.roads.every((q) => q === r || (q.from !== n.id && q.to !== n.id))) n.z = deck;
+    const L = geo(r).L;
+    const up = ramp(a.z), down = ramp(n.z);
+    const need = liftLength(a.z, n.z);
+    if (L < need) {
+      toast(`Too short: this ${opt.level} needs ${Math.ceil(need)} m (ramps of ${Math.round(Math.max(up, down))} m at 6 %). The street is ${Math.round(L)} m long.`, 6000);
+      return null;
+    }
+    const pts = geo(r).pts;
+    const top = up && L - up > 1 ? pointAt(pts, up).p : null, end = down && L - down > 1 ? pointAt(pts, L - down).p : null;
+    const parts = [r];
+    for (const p of [top, end]) {
+      if (!p) continue;
+      const q = parts[parts.length - 1], i = S.roads.indexOf(q);
+      const k = splitRoad(i, p);
+      k.z = deck;
+      if (S.roads[i + 1] && S.roads[i + 1].from === k.id) parts.push(S.roads[i + 1]);
+    }
+    return parts;
   }
   // Ramer-Douglas-Peucker simplification (tolerance in m).
   function simplify(pts, tol) {
@@ -1167,7 +1871,9 @@
       const shape = d.shape.slice();
       const end = P(shape.pop());
       if (a && polyLen([V(a.x, a.y), ...shape.map(P), end]) >= END_CLEAR) {
-        edit(() => { const n = addNode(end); const r = makeRoad(a, n, shape); if (r) sel = { type: "road", i: S.roads.indexOf(r) }; });
+        const before = snapshot();
+        const r = makeRoad(a, addNode(end), shape);
+        if (r) { sel = { type: "road", i: S.roads.indexOf(r) }; commit(before); } else S = JSON.parse(before);
       } else toast("Too short: a road must be at least 12 m long.");
     }
     if (d.tool === "line" && d.route.length) {
@@ -1205,8 +1911,8 @@
     if (built && $("optBuilt").checked) drawBuilt();
     const a = toWorld(0, H), b = toWorld(W, 0);
     const view = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
-    S.roads.forEach((r, i) => {
-      const g = geo(r);
+    byHeight().forEach((i) => {
+      const r = S.roads[i], g = geo(r);
       if (g && boxesMeet(g.box, view)) drawRoad(r, g, sel && sel.type === "road" && sel.i === i, bad.has("roads:" + i));
     });
     S.lines.forEach((l, i) => drawLine(l, i, sel && sel.type === "line" && sel.i === i, bad.has("lines:" + i)));
@@ -1218,7 +1924,8 @@
     S.pedestrian_flows.forEach((f, i) => drawPed(f, sel && sel.type === "pedflow" && sel.i === i, bad.has("pedestrian_flows:" + i), `${f.per_hour}/h`));
     S.pedestrian_trips.forEach((f, i) => drawPed(f, sel && sel.type === "pedtrip" && sel.i === i, bad.has("pedestrian_trips:" + i), `t=${f.depart || 0}s`));
     S.vehicles.forEach((v, i) => drawVehicle(v, sel && sel.type === "vehicle" && sel.i === i, bad.has("vehicles:" + i)));
-    if (tool === "road") drawSnapPoints(view);
+    if (tool === "road" || tool === "roundabout") drawSnapPoints(view);
+    drawArea();
     drawDraft();
     drawHover();
   }
@@ -1259,9 +1966,26 @@
     }
     ctx.restore();
   }
+  // Indices of the roads, the low ones first.
+  function byHeight() {
+    const order = S.roads.map((_, i) => i);
+    if (!S.nodes.some((n) => n.z)) return order;
+    const z = S.roads.map((r) => { const a = nodeById(r.from), b = nodeById(r.to); return ((a && a.z) || 0) + ((b && b.z) || 0); });
+    return order.sort((i, j) => z[i] - z[j]);
+  }
   function drawRoad(r, g, selected, bad) {
     const pts = g.pts, ext = g.ext;
     const sw = r.sidewalk || 0;
+    const z = (nodeById(r.from).z || 0) + (nodeById(r.to).z || 0);
+    if (z > 0) {
+      // A bridge or its ramp: light edges, over the roads below.
+      path(offsetPts(pts, (ext.left - ext.right) / 2));
+      ctx.lineCap = "butt";
+      const w = (ext.right + ext.left + 2 * sw) * cam.scale;
+      ctx.lineWidth = w + 5; ctx.strokeStyle = "#c9ced6"; ctx.stroke();
+      ctx.lineWidth = w + 2; ctx.strokeStyle = "#1e2024"; ctx.stroke();
+    }
+    ctx.globalAlpha = z < 0 ? 0.45 : 1; // a tunnel
     ctx.lineCap = "butt"; ctx.lineJoin = "round";
     if (cam.scale < 0.5) {
       // Far away: lanes are under 2 px, so draw the road as one band.
@@ -1272,6 +1996,7 @@
       ctx.strokeStyle = LANE_TYPES.road.fill;
       ctx.stroke();
     } else drawLanes(r, g, sw);
+    ctx.globalAlpha = 1;
     if (selected || bad) {
       for (const off of [ext.right + sw, -(ext.left + sw)]) {
         path(offsetPts(pts, -off));
@@ -1361,7 +2086,7 @@
       ctx.fillStyle = "#e4e6ea";
       for (let k = -1; k <= 1; k++) ctx.fillRect(s.x + k * 4 - 1, s.y + r + 3, 2, 5);
     }
-    if (cam.scale > 1.5) { ctx.fillStyle = "#9aa0a8"; ctx.font = "10px system-ui"; ctx.fillText(n.id, s.x + r + 2, s.y - r); }
+    if (cam.scale > 1.5) { ctx.fillStyle = "#9aa0a8"; ctx.font = "10px system-ui"; ctx.fillText(n.id + (n.z ? ` ${n.z > 0 ? "+" : ""}${n.z} m` : ""), s.x + r + 2, s.y - r); }
   }
   function drawStop(st, selected, bad) {
     const pose = refPose(st.at, st.lane || 0, st.pos);
@@ -1500,7 +2225,9 @@
         const line = [V(a.x, a.y), ...(draft.shape || []).map(P), end];
         path(line); ctx.stroke();
         const e = toScreen(end);
-        ctx.fillStyle = "#5aa9ff"; ctx.font = "11px system-ui"; ctx.fillText(polyLen(line).toFixed(0) + " m", e.x + 8, e.y - 8);
+        ctx.fillStyle = "#5aa9ff"; ctx.font = "11px system-ui"; const L = polyLen(line), t = roadTarget(hover);
+        const need = opt.level === "ground" ? 0 : liftLength(a.z, t.node ? t.node.z : t.point && opt.stayUp ? deckHeight() : 0);
+        ctx.fillText(L.toFixed(0) + " m" + (L < need ? ` (this ${opt.level} needs ${Math.ceil(need)} m)` : ""), e.x + 8, e.y - 8);
         for (const q of draft.shape || []) { const s = toScreen(P(q)); ctx.fillRect(s.x - 3, s.y - 3, 6, 6); }
       }
     } else if (draft.tool === "flow" || draft.tool === "ped") {
@@ -1532,6 +2259,10 @@
         }
         txt = `${refName(h.ref)} · lane ${h.lane} (${laneType(lane).label.toLowerCase()}, ${lane.speed_kmh || laneType(lane).v} km/h) · ${(h.pos * 100).toFixed(0)} %`;
       }
+    }
+    if (tool === "roundabout") {
+      const plan = drawRoundaboutPlan();
+      txt = !plan ? "" : plan.error || `Click to make a roundabout: radius ${plan.radius} m, ${plan.legs.length} streets` + (plan.legs.some((l) => !l.road) ? ` (${plan.legs.filter((l) => !l.road).length} free ends).` : ".");
     }
     if (tool === "road") { const n = hitNode(hover); if (n) txt = `node ${n.id} (${n.control || "priority"})`; }
     if (!txt && tool === "road") {
@@ -1615,7 +2346,7 @@
   function runCheck() {
     const st = $("checkState");
     if (!wasm) {
-      $("runBtn").disabled = true;
+      $("runBtn").disabled = $("liveBtn").disabled = true;
       if (window.TRAFFIC_WASM_MISSING) st.innerHTML = 'The core is not built, so the editor cannot check or run. Run <code>editor/build.sh</code>, or use <code>cargo run -p traffic-scenario --bin scenario -- check file.json</code>.';
       // The browser's error text is not HTML.
       else st.textContent = wasmError ? "This browser or page does not allow WebAssembly (" + wasmError + "), so the editor cannot check or run. You can still draw and save." : "Loading the core…";
@@ -1685,7 +2416,7 @@
       b.onclick = () => { const s = selOfPath(p.path); if (s) { sel = s; focusSel(); renderSide(); draw(); } };
       box.appendChild(b);
     }
-    $("runBtn").disabled = !!errs || !wasm;
+    $("runBtn").disabled = $("liveBtn").disabled = !!errs || !wasm;
   }
   const PATH_TYPES = { nodes: "node", roads: "road", vehicles: "vehicle", flows: "flow", trips: "trip", pedestrian_flows: "pedflow",
     pedestrian_trips: "pedtrip", stops: "stop", lines: "line", rail_lines: "rail" };
@@ -1788,6 +2519,13 @@
       case "road":
         out.push(row("Road type", selectEl(opt.template, Object.entries(TEMPLATES).map(([k, v]) => [k, v.label]), (v) => o("template", v))));
         out.push(row("Speed km/h", h("input", { type: "number", value: opt.speedOverride, placeholder: "preset", onchange: (e) => o("speedOverride", e.target.value) })));
+        out.push(row("Level", selectEl(opt.level, [["ground", "On the ground"], ["bridge", "Bridge"], ["tunnel", "Tunnel"]], (v) => { o("level", v); renderSide(); draw(); })));
+        if (opt.level !== "ground") {
+          out.push(row(opt.level === "bridge" ? "Height m" : "Depth m", h("input", { type: "number", min: 5, max: 30, step: 1, value: opt.height,
+            onchange: (e) => { opt.height = Math.min(30, Math.max(5, Math.abs(+e.target.value) || 5)); renderSide(); draw(); } })));
+          out.push(h("label", {}, h("input", { type: "checkbox", checked: opt.stayUp, onchange: (e) => { opt.stayUp = e.target.checked; draw(); } }), "A new end stays at this height"));
+          out.push(h("div", { class: "muted" }, `The street gets a ramp of ${Math.round(Math.abs(opt.height) / RAMP_GRADE)} m at each end that is on the ground. It gets no junction with the streets ${opt.level === "bridge" ? "below" : "above"} it.`));
+        }
         out.push(row("Drawing", selectEl(opt.drawMode, [["grid", "Grid snap"], ["free", "Free form"]], (v) => { setDrawMode(v); })));
         if (opt.drawMode === "grid") {
           out.push(row("Road snap every", h("input", { type: "number", min: 1, step: 1, value: opt.snapCells,
@@ -1801,6 +2539,27 @@
           draft.shape && draft.shape.length ? h("button", { onclick: () => { finishDraft(); renderSide(); } }, "Finish road (Enter)") : null,
           h("button", { onclick: cancelRoad }, "Cancel (Esc)")));
         break;
+      case "roundabout":
+        out.push(row("Radius m", h("input", { type: "number", min: MIN_RING, max: MAX_RING, step: 5, value: opt.ringRadius,
+          onchange: (e) => { opt.ringRadius = Math.min(MAX_RING, Math.max(MIN_RING, +e.target.value || 40)); renderSide(); draw(); } })));
+        out.push(row("Streets", selectEl(String(opt.ringLegs), [3, 4, 5, 6].map((k) => [String(k), String(k)]), (v) => { opt.ringLegs = +v; draw(); })));
+        out.push(h("label", {}, h("input", { type: "checkbox", checked: opt.ringTrucks, onchange: (e) => { opt.ringTrucks = e.target.checked; draw(); } }), "Room for trucks and buses (a larger ring)"));
+        out.push(h("div", { class: "muted" }, "Where the junction has fewer streets, the roundabout gets free ends: join a street to them with the Road tool. The ring has one lane. Vehicles on the ring go first. The radius grows when the streets need more room."));
+        break;
+      case "grid": {
+        const n = (k, min, max) => h("input", { type: "number", min, max, value: opt[k],
+          onchange: (e) => { opt[k] = Math.round(Math.min(max, Math.max(min, +e.target.value || 0))); renderSide(); draw(); } });
+        out.push(row("Blocks", n("gridX", 1, 20), h("span", {}, "×"), n("gridY", 1, 20)));
+        out.push(row("Block size m", n("gridW", 40, 1000), h("span", {}, "×"), n("gridD", 40, 1000)));
+        out.push(row("Angle °", n("gridAngle", -90, 90)));
+        out.push(row("Outer ends m", n("gridStub", 0, 500)));
+        out.push(row("Street type", selectEl(opt.template, Object.entries(TEMPLATES).map(([k, v]) => [k, v.label]), (v) => { o("template", v); draw(); })));
+        out.push(row("Avenue every", n("gridMain", 0, 20), h("span", { class: "muted" }, "streets (0: none)")));
+        out.push(row("Junctions", selectEl(opt.gridControl, [["auto", "Signals on avenues, else stop signs"], ["signal", "Traffic signals"], ["all_way_stop", "All-way stop"], ["priority", "Priority (signs)"]], (v) => o("gridControl", v))));
+        out.push(h("div", { class: "muted" }, "The outer ends are where vehicles come in and go out. For traffic, use the Flow tool: \"Add flows between all road ends\"."));
+        break;
+      }
+      case "area": out.push(...areaPanel()); break;
       case "vehicle":
         out.push(row("Class", selectEl(opt.vclass, classOptions(), (v) => o("vclass", v))));
         out.push(row("Speed km/h", h("input", { type: "number", value: opt.vspeed, onchange: (e) => o("vspeed", e.target.value) })));
@@ -1841,6 +2600,7 @@
       row("Warm-up (s)", num(S.warm_up, (v) => (S.warm_up = v || 0), { min: 0 })),
       row("Frame step (s)", num(S.frame_interval, (v) => (S.frame_interval = v || 0.5), { min: 0.25 })),
       h("div", { class: "muted" }, `${S.nodes.length} nodes, ${S.roads.length} roads, ${S.flows.length} flows, ${S.vehicles.length} vehicles, ${S.pedestrian_flows.length} walking flows, ${S.stops.length} stops, ${S.lines.length} lines, ${S.rail_lines.length} rail lines.`),
+      ...osmPanel(),
     ];
   }
   function laneEditor(r, side) {
@@ -1874,6 +2634,7 @@
         }
         out.push(row("Crossings", selectEl(o.crossings || "none", [["none", "None"], ["zebra", "Zebra"], ["signal", "Signalised"], ["uncontrolled", "Unmarked"]], (v) => edit(() => (o.crossings = v)))));
         out.push(row("x, y", num(o.x, (v) => (o.x = v || 0)), num(o.y, (v) => (o.y = v || 0))));
+        out.push(row("Height m", num(o.z || 0, (v) => { if (v) o.z = v; else delete o.z; }), h("span", { class: "muted" }, "over the ground; a tunnel is below 0")));
         out.push(del);
         return out;
       }
@@ -1988,12 +2749,13 @@
   function buildTools() {
     const box = $("tools");
     for (const t of TOOLS) {
-      const b = h("button", { id: "tool-" + t.id, title: `${t.name} (${t.key.toUpperCase()})`, onclick: () => setTool(t.id) }, h("b", {}, t.icon), t.name);
+      const b = h("button", { id: "tool-" + t.id, title: `${t.name} (${t.key.toUpperCase()})`, onclick: () => setTool(t.id) }, h("b", {}, t.icon), t.short || t.name);
       box.append(b);
     }
   }
   function setTool(id) {
     if (draft && tool !== id) finishDraft();
+    if (tool !== id) area = null;
     tool = id;
     for (const t of TOOLS) $("tool-" + t.id).classList.toggle("on", t.id === id);
     canvas.style.cursor = id === "select" ? "default" : "crosshair";
@@ -2013,6 +2775,7 @@
   const fileName = () => String(S.name || "scenario").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "scenario";
   function openText(t, name) {
     let s;
+    if (window.osmImport && window.osmImport.isOsm(t)) { openOsm(t, name); return; }
     try { s = JSON.parse(t); } catch (e) { toast(`Cannot read ${name}: ${e.message}`, 5000); return; }
     if (s && s.format && s.format !== "traffic-scenario") { toast(`${name} is not a scenario file.`, 5000); return; }
     try { s = normalise(s); } catch (e) { toast(`Cannot open ${name}: ${e.message}.`, 8000); return; }
@@ -2071,6 +2834,8 @@
         `mean trip ${s.mean_travel_time.toFixed(0)} s, ${s.overlap_faults} overlap faults · simulated in ${((performance.now() - t0) / 1000).toFixed(1)} s`;
       showPlay(true);
       window.trafficViewer.load(lastRecording, fileName() + ".jsonl");
+      table.open = null;
+      showJunctions(s.junctions, S.duration);
     };
     worker.onerror = (e) => { stopWorker(); toast("Run failed: " + e.message, 8000); };
     const text = snapshot();
@@ -2081,9 +2846,197 @@
     worker = null;
     $("runBox").style.display = "none";
   }
-  function showPlay(on) {
+
+  // ------------------------------------------------------------ live run
+  // The worker simulates a little ahead of the screen; this page keeps the
+  // time and moves the viewer to it (the viewer's own playback stops at the
+  // last frame). Playback controls that the viewer owns pause the run.
+  const LIVE_DT = 0.5; // s of simulation between frames up to 4x
+  const live = { worker: null, on: false, playing: false, shown: 0, last: 0, waiting: 0, ts: null, okAt: 0, behind: false };
+  function liveWorkerSource() {
+    return `
+    let x = null, next = 0; // next: time of the next junction table
+    const need = (code) => { if (code !== 0) throw new Error("no live run (" + code + ")"); return out(x); };
+    const state = () => ({ frame: need(x.tw_live_frame()), stats: need(x.tw_live_stats()) });
+    // Messages that arrive while the module starts wait for it.
+    let last = Promise.resolve();
+    onmessage = (ev) => { last = last.then(() => handle(ev.data)); };
+    async function handle(m) {
+      try {
+        if (m.cmd === "start") {
+          x = (await WebAssembly.instantiate(m.module, {})).exports;
+          const start = call(x, "tw_live_start", m.text);
+          if (start.code !== 0) { postMessage({ kind: "problems", report: JSON.parse(start.out) }); return; }
+          x.tw_live_demand(m.scale);
+          const end = x.tw_live_warm_up();
+          for (let t = 0; t < end - 1e-9;) { t = x.tw_live_advance(Math.min(5, end - t)); postMessage({ kind: "progress", t, end }); }
+          postMessage({ kind: "started", network: need(x.tw_live_network()), ...state() });
+        } else if (m.cmd === "demand") {
+          x.tw_live_demand(m.scale);
+        } else if (m.cmd === "step") {
+          const t = x.tw_live_advance(m.seconds);
+          postMessage({ kind: "frame", ...state(), junctions: t >= next ? need(x.tw_live_junctions()) : null });
+          if (t >= next) next = t + 5;
+        }
+      } catch (e) { postMessage({ kind: "error", message: fault(x, e) }); }
+    }`;
+  }
+  function runLive() {
+    if (!wasm) return toast("The core is not built: run editor/build.sh.", 5000);
+    stopLive();
+    stopWorker();
+    const text = snapshot();
+    const w = live.worker = worker = makeWorker(liveWorkerSource());
+    $("runBox").style.display = "flex";
+    $("runText").textContent = "Starting…";
+    $("runProg").value = 0;
+    const fail = (msg) => {
+      leaveLive();
+      toast(msg, 8000);
+    };
+    w.onmessage = (ev) => {
+      if (live.worker !== w) return;
+      const m = ev.data;
+      if (m.kind === "progress") { $("runProg").value = m.t / m.end; $("runText").textContent = `Warm-up: ${m.t.toFixed(0)} of ${m.end.toFixed(0)} s…`; return; }
+      if (m.kind === "problems") { fail("The scenario has errors. See Check."); problems = m.report.problems; problemsText = text; renderProblems(); draw(); return; }
+      if (m.kind === "error") { fail("The core stopped with an internal error: " + m.message); return; }
+      const f = JSON.parse(m.frame);
+      if (m.kind === "started") {
+        // From here the Run dialog does not own the worker any more.
+        worker = null;
+        $("runBox").style.display = "none";
+        showPlay(true, true);
+        window.trafficViewer.liveStart(JSON.parse(m.network), f, S.name || "Scenario", { keep: 600 });
+        table.open = null;
+        showJunctions([], 0);
+        Object.assign(live, { on: true, playing: true, shown: f.t, waiting: 0, ts: null, okAt: performance.now(), behind: false });
+        requestAnimationFrame(liveTick);
+      } else {
+        live.waiting--;
+        window.trafficViewer.livePush(f);
+        if (m.junctions) { const j = JSON.parse(m.junctions); showJunctions(j.junctions, j.time); }
+      }
+      live.last = f.t;
+      showLiveStats(JSON.parse(m.stats));
+    };
+    w.onerror = (e) => { if (live.worker === w) fail("Live run failed: " + e.message); };
+    w.postMessage({ cmd: "start", module: wasm.module, text, scale: +$("liveScale").value });
+  }
+  function stopLive() {
+    if (live.worker) live.worker.terminate();
+    if (worker === live.worker) worker = null;
+    Object.assign(live, { worker: null, on: false, playing: false });
+  }
+  // Stop a live run or its start; back to the editor when its view is open.
+  function leaveLive() {
+    stopLive();
+    stopWorker();
+    if ($("play").classList.contains("live")) showPlay(false);
+  }
+  function liveTick(ts) {
+    if (!live.on) return;
+    requestAnimationFrame(liveTick);
+    const TV = window.trafficViewer, speed = +$("rate").value || 1;
+    if (live.playing) {
+      // After a hidden tab or a slow frame, go on from here without a jump.
+      if (live.ts != null) live.shown += Math.min(0.25, (ts - live.ts) / 1000) * speed;
+      // The start and a single slow step do not count.
+      if (live.shown <= live.last + 0.05) live.okAt = ts;
+      live.behind = ts - live.okAt > 1000;
+      live.shown = Math.min(live.shown, live.last);
+      TV.seek(live.shown);
+    } else live.shown = TV.time; // the step buttons and the scrub bar move the time
+    live.ts = ts;
+    const dt = LIVE_DT * Math.max(1, speed / 4), lead = Math.max(1, speed / 2);
+    if (live.waiting < 2 && live.last + live.waiting * dt < live.shown + lead) {
+      live.waiting++;
+      live.worker.postMessage({ cmd: "step", seconds: dt });
+    }
+    $("playBtn").textContent = live.playing ? "Pause" : "Play";
+    $("goLive").disabled = live.playing && live.last - live.shown < lead + dt + 0.5;
+  }
+  function showLiveStats(s) {
+    const kmh = (s.car_mean_speed * 3.6).toFixed(0);
+    $("runSummary").textContent = `${s.vehicles} vehicles, ${s.pedestrians} pedestrians` + (live.behind && live.playing ? " · this computer cannot simulate faster" : "");
+    const rows = [["Vehicles now", s.vehicles], ["Pedestrians now", s.pedestrians], ["Mean car speed", kmh + " km/h"],
+      ["Cars that stand", (s.cars_stopped_share * 100).toFixed(0) + " %"], ["Vehicles entered", s.vehicles_spawned], ["Vehicles arrived", s.vehicles_arrived],
+      ["Mean trip time", s.mean_travel_time.toFixed(0) + " s"], ["Pedestrians arrived", s.pedestrians_arrived], ["Boardings", s.boardings], ["Safety faults", s.faults]];
+    $("liveStats").innerHTML = "";
+    for (const [k, v] of rows) $("liveStats").append(h("tr", {}, h("td", {}, k), h("td", { class: k === "Safety faults" && v ? "bad" : "" }, String(v))));
+  }
+  // ------------------------------------------------------------ junction table
+  const LEVEL_COLOUR = { A: "#5ad17a", B: "#a0e05a", C: "#f2e14e", D: "#f2c14e", E: "#ff9d4d", F: "#ff5a5a" };
+  // The junctions of the core, worst delay first. (The scenario cannot change
+  // while it plays, so `node` is an index in S.nodes.)
+  const table = { list: [], open: null };
+  function showJunctions(list, seconds) {
+    table.list = list.slice().sort((a, b) => (b.delay || 0) - (a.delay || 0) || a.node - b.node);
+    $("junctionInfo").textContent = !list.length && seconds ? "This scenario has no junctions."
+      : !seconds ? "The first results come after some seconds."
+      : `${seconds >= 120 ? Math.round(seconds / 60) + " minutes" : Math.round(seconds) + " s"} measured. Delay: seconds lost for each vehicle. Queue: the longest one. Level: A (good) to F (HCM).`;
+    drawJunctions();
+  }
+  function junctionCells(m, full) {
+    const lv = h("span", { class: "los" }, m.level || "–");
+    if (m.level) lv.style.background = LEVEL_COLOUR[m.level];
+    else lv.style.color = "inherit";
+    return [h("td", {}, String(Math.round(m.vehicles_per_hour))), h("td", {}, m.delay == null ? "–" : m.delay.toFixed(0)), h("td", {}, lv),
+      h("td", full ? { class: "bad", title: "The queue filled the road, so the true queue is longer." } : {}, m.queue_max.toFixed(0) + (full ? "+" : ""))];
+  }
+  function lookAtJunction(n) {
+    if (n.control !== "roundabout") return window.trafficViewer.lookAt(n.x, n.y, 6);
+    // A roundabout is one row, for all the nodes of its ring: go to its middle.
+    const ring = new Set([n]);
+    for (const q of ring) for (const r of S.roads) {
+      if (r.from !== q.id) continue;
+      const to = nodeById(r.to);
+      if (to && to.control === "roundabout") ring.add(to);
+    }
+    const x = [...ring].map((q) => q.x), y = [...ring].map((q) => q.y);
+    window.trafficViewer.lookAt((Math.min(...x) + Math.max(...x)) / 2, (Math.min(...y) + Math.max(...y)) / 2, 3);
+  }
+  function drawJunctions() {
+    const box = $("junctionTable");
+    // The table is drawn again while the focus can be on one of its buttons.
+    const focus = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.node : undefined;
+    box.innerHTML = "";
+    $("junctionCopy").disabled = !table.list.length;
+    if (!table.list.length) return;
+    box.append(h("tr", {}, h("th", {}, "Node"), h("th", {}, "Veh/h"), h("th", {}, "Delay s"), h("th", {}, "Level"), h("th", {}, "Queue m")));
+    for (const j of table.list) {
+      const n = S.nodes[j.node], open = table.open === j.node;
+      const b = h("button", { "data-node": j.node, "aria-expanded": String(open), title: "Show this junction and its roads", onclick: () => {
+        table.open = open ? null : j.node;
+        if (!open) lookAtJunction(n);
+        drawJunctions();
+      } }, (open ? "▾ " : "▸ ") + n.id + (n.control === "roundabout" ? " ring" : ""));
+      box.append(h("tr", {}, h("td", {}, b), ...junctionCells(j, j.approaches.some((a) => a.full))));
+      if (open) for (const a of j.approaches) box.append(h("tr", { class: "road" }, h("td", {}, "from " + refName(a.road)), ...junctionCells(a, a.full)));
+      if (focus === String(j.node)) b.focus();
+    }
+  }
+  function junctionText() {
+    const line = (node, road, m) => [node, road, m.vehicles, m.vehicles_per_hour, m.delay == null ? "" : m.delay, m.level || "", m.queue_mean, m.queue_max].join("\t");
+    const out = [["Node", "Road", "Vehicles", "Vehicles/h", "Mean delay (s)", "Level", "Mean queue (vehicles)", "Longest queue (m)"].join("\t")];
+    for (const j of table.list) {
+      const id = S.nodes[j.node].id;
+      out.push(line(id, "all", j));
+      for (const a of j.approaches) out.push(line(id, refName(a.road), a));
+    }
+    return out.join("\n") + "\n";
+  }
+
+  function setLiveDemand() {
+    const v = +$("liveScale").value;
+    $("liveScaleOut").textContent = v.toFixed(2) + " ×";
+    if (live.on) live.worker.postMessage({ cmd: "demand", scale: v });
+  }
+
+  function showPlay(on, isLive = false) {
+    $("play").classList.toggle("live", on && isLive);
     // Back in the editor, stop the playback: the hidden viewer would draw each frame.
-    if (!on && $("playBtn").textContent === "Pause") $("playBtn").click();
+    if (!on && live.on) stopLive();
+    else if (!on && $("playBtn").textContent === "Pause") $("playBtn").click();
     $("edit").style.display = on ? "none" : "grid";
     $("play").style.display = on ? "grid" : "none";
     window.dispatchEvent(new Event("resize"));
@@ -2092,11 +3045,13 @@
   const playing = () => $("play").style.display === "grid";
 
   // ------------------------------------------------------------ wiring
+  function copyText(t, done, other = "") {
+    Promise.resolve().then(() => navigator.clipboard.writeText(t)).then(() => toast(done), () => toast(("Copy was refused by the browser. " + other).trim()));
+  }
   // No confirm dialog (sandboxed pages refuse it): Undo brings the old scenario back.
   $("newBtn").onclick = () => { edit(() => { S = emptyScenario(); sel = null; draft = null; }); fit(); toast("New scenario. Undo brings back the previous one."); };
   $("copyBtn").onclick = () => {
-    const t = JSON.stringify(S, null, 2) + "\n";
-    Promise.resolve().then(() => navigator.clipboard.writeText(t)).then(() => toast("Scenario JSON copied."), () => toast("Copy was refused by the browser. Use Save."));
+    copyText(JSON.stringify(S, null, 2) + "\n", "Scenario JSON copied.", "Use Save.");
   };
   $("edOpen").onclick = () => $("edFile").click();
   $("edFile").onchange = () => { const f = $("edFile").files[0]; if (f) f.text().then((t) => openText(t, f.name)); $("edFile").value = ""; };
@@ -2114,7 +3069,23 @@
   $("drawMode").value = opt.drawMode;
   $("drawMode").onchange = (e) => setDrawMode(e.target.value);
   $("runBtn").onclick = run;
-  $("runCancel").onclick = stopWorker;
+  $("liveBtn").onclick = runLive;
+  $("liveRestart").onclick = runLive;
+  $("junctionCopy").onclick = () => copyText(junctionText(), "Junction table copied.");
+  $("resultsBtn").onclick = () => {
+    const on = $("play").classList.toggle("results");
+    $("resultsBtn").setAttribute("aria-pressed", String(on));
+    window.dispatchEvent(new Event("resize")); // the map gets another size
+  };
+  $("liveScale").oninput = setLiveDemand;
+  $("goLive").onclick = () => { live.shown = live.last; live.playing = true; };
+  // The viewer owns these controls; in a live run they work on the live time.
+  const viewerPlay = $("playBtn").onclick;
+  $("playBtn").onclick = (e) => { if (live.on) live.playing = !live.playing; else if (viewerPlay) viewerPlay(e); };
+  for (const id of ["stepBack", "stepFwd"]) $(id).addEventListener("click", () => { live.playing = false; });
+  $("scrub").addEventListener("input", () => { live.playing = false; });
+  window.addEventListener("keydown", (e) => { if (live.on && (e.key === "," || e.key === ".")) live.playing = false; });
+  $("runCancel").onclick = leaveLive;
   $("backBtn").onclick = () => showPlay(false);
   $("dlRec").onclick = () => lastRecording && download(fileName() + ".jsonl", lastRecording, "application/x-ndjson");
   // The lanes come with a check; to hide them, a new check is not necessary.
@@ -2145,7 +3116,10 @@
     if (ptr && ptr.kind !== "pan" && ptr.kind !== "click") { e.preventDefault(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
+    if ((e.ctrlKey || e.metaKey) && (k === "c" || k === "v") && area) { e.preventDefault(); area.paste = true; renderSide(); draw(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (area && k === "escape") { if (area.paste) area.paste = false; else area = null; renderSide(); draw(); return; }
+    if (area && (k === "delete" || k === "backspace")) { e.preventDefault(); deleteArea(); return; }
     // Esc cancels a street; it finishes a line or a rail line (as Enter does).
     if (k === "escape") { if (draft && draft.tool === "road") cancelRoad(); else if (draft) finishDraft(); else { sel = null; renderSide(); draw(); } return; }
     if (k === "enter") { finishDraft(); return; }
@@ -2196,7 +3170,10 @@
     set: (k, v) => { opt[k] = v; renderSide(); },
     setDrawMode: (v) => setDrawMode(v),
     get draft() { return draft; },
+    runLive,
+    junctionText,
+    get live() { return { on: live.on, playing: live.playing, shown: live.shown, last: live.last }; },
     // Internals for editor/test/editor.test.js.
-    internals: { LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
+    internals: { fromOsm, setRoadType, get area() { return area; }, pasteArea, deleteArea, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();

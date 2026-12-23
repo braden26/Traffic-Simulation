@@ -76,6 +76,7 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(dir, "examples.js"), "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(path.join(dir, "osm.js"), "utf8"), sandbox);
 function start(saved) {
   // A fresh page: a new run of editor.js, with this saved scenario (or none).
   store.clear();
@@ -646,6 +647,294 @@ check("select: a click on a car beside a tram takes the car", () => {
     pointer(E, "pointerup", 97.6, y);
     eq(E.selection, { type: "vehicle", i });
   }
+});
+
+check("roundabout tool: a junction becomes a roundabout; flows, stops and lines stay; one undo", () => {
+  const E = start();
+  const S0 = {
+    nodes: [{ id: "m", x: 0, y: 0, control: "signal", crossings: "signal" }, { id: "e", x: 200, y: 0 }, { id: "n", x: 0, y: 200 }, { id: "w", x: -200, y: 0 }, { id: "s", x: 0, y: -200 }],
+    roads: [["re", "m", "e"], ["rn", "n", "m"], ["rw", "w", "m"], ["rs", "m", "s"]].map(([id, from, to]) => ({ id, from, to, sidewalk: 2.5, forward: [{ type: "road" }], backward: [{ type: "road" }] })),
+    flows: [{ from: { road: "rw" }, to: { road: "re" }, per_hour: 300 }, { from: { road: "re", dir: "backward" }, to: { road: "rn", dir: "backward" }, per_hour: 200 },
+      { from: { road: "rs", dir: "backward" }, to: { road: "rw", dir: "backward" }, per_hour: 200 }, { from: { road: "rn" }, to: { road: "rs" }, per_hour: 200 }],
+    vehicles: [{ at: { road: "rw" }, pos: 0.2 }, { at: { road: "rw" }, pos: 0.9 }],
+    stops: [{ id: "s1", at: { road: "rw" }, pos: 0.3 }, { id: "s2", at: { road: "rn", dir: "backward" }, pos: 0.1 }, { id: "s3", at: { road: "rn", dir: "backward" }, pos: 0.8 }],
+    lines: [{ name: "l", route: [{ road: "rw" }, { road: "rn", dir: "backward" }], class: "bus", stops: ["s1", "s2", "s3"], headway: 120 }],
+  };
+  E.scenario = S0;
+  const before = JSON.stringify(E.scenario);
+  E.setTool("roundabout");
+  E.lookAt(0, 0, 2);
+  E.click(0, 0);
+  const S = E.scenario;
+  assert.strictEqual(S.nodes.filter((q) => q.control === "roundabout").length, 8);
+  assert.strictEqual(S.nodes.length, 4 + 4 + 8);
+  assert.strictEqual(S.roads.length, 4 + 8 + 8);
+  assert.strictEqual(S.vehicles.length, 1, "the vehicle in the area goes");
+  assert.strictEqual(S.flows.length, 4);
+  eq(S.lines[0].stops, ["s1", "s2", "s3"]);
+  assert.strictEqual(S.lines[0].route.length, 1 + 1 + 5 + 1 + 1, JSON.stringify(S.lines[0].route));
+  coreClean(S, "a roundabout at a junction");
+  if (process.env.DUMP) fs.writeFileSync(process.env.DUMP + "/junction.json", JSON.stringify(S));
+  E.click(S.nodes.find((q) => q.control === "roundabout").x, S.nodes.find((q) => q.control === "roundabout").y);
+  assert.ok(toasts[toasts.length - 1].includes("part of a roundabout"));
+  E.undo();
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
+check("roundabout tool: on empty ground and on a road it gets free ends that streets can join", () => {
+  const E = start();
+  E.scenario = { nodes: [], roads: [] };
+  E.setTool("roundabout");
+  E.setDrawMode("grid");
+  E.lookAt(0, 0, 2);
+  E.click(0, 0);
+  assert.strictEqual(E.scenario.roads.length, 16);
+  E.setTool("road");
+  for (const [x, y] of [[70, 0], [0, 70], [-70, 0], [0, -70]]) { E.click(x, y); E.click(x * 3, y * 3); }
+  assert.strictEqual(E.scenario.roads.length, 20);
+  E.internals.autoDemand("car", 300);
+  assert.strictEqual(E.scenario.flows.length, 12);
+  coreClean(E.scenario, "a new roundabout with streets");
+  if (process.env.DUMP) fs.writeFileSync(process.env.DUMP + "/empty.json", JSON.stringify(E.scenario));
+  // In the middle of a street, with 3 legs: one free end.
+  E.scenario = twoRoads();
+  E.scenario.roads.splice(1, 1);
+  E.setTool("roundabout");
+  E.set("ringLegs", 3);
+  E.click(100, 0);
+  assert.strictEqual(E.scenario.nodes.filter((q) => q.control === "roundabout").length, 6);
+  assert.strictEqual(E.scenario.roads.length, 2 + 12);
+  coreClean(E.scenario, "a roundabout in a street");
+  E.set("ringLegs", 4);
+});
+
+check("roundabout tool: without room it makes no change and says why", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.setTool("roundabout");
+  E.lookAt(100, 50, 2);
+  const before = JSON.stringify(E.scenario);
+  E.click(0, 0); // the other street is 100 m away: enough room
+  assert.notStrictEqual(JSON.stringify(E.scenario), before);
+  E.undo();
+  E.click(100, 50); // between the streets
+  assert.ok(toasts[toasts.length - 1].includes("too near"), toasts[toasts.length - 1]);
+  E.click(40, 0); // 40 m from the end of the street
+  assert.ok(toasts[toasts.length - 1].includes("too short"), toasts[toasts.length - 1]);
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
+check("road tool: a bridge or a tunnel crosses streets without a junction, with ramps at 6 %", () => {
+  for (const level of ["bridge", "tunnel"]) {
+    const E = start();
+    E.scenario = twoRoads();
+    const before = JSON.stringify(E.scenario);
+    E.setTool("road");
+    E.setDrawMode("grid");
+    E.lookAt(100, 50, 1.5);
+    E.set("level", level);
+    E.click(100, -150); E.click(100, 250);
+    const S = E.scenario, z = level === "bridge" ? 5 : -5;
+    assert.strictEqual(S.nodes.length, 4 + 4, level);
+    assert.strictEqual(S.roads.length, 2 + 3, level);
+    eq(S.nodes.slice(4).map((q) => q.z || 0).sort((a, b) => Math.abs(a) - Math.abs(b)), [0, 0, z, z]);
+    if (core) eq(core.check(S).problems, [], level);
+    // A street on the ground that crosses the deck gets no junction; one that crosses a low part is refused.
+    E.set("level", "ground");
+    E.click(40, 50); E.click(160, 50);
+    assert.strictEqual(E.scenario.roads.length, 6);
+    const now = JSON.stringify(E.scenario);
+    toasts.length = 0;
+    E.click(40, -110); E.click(160, -110);
+    assert.ok(toasts.some((t) => t.includes("needs the same height")), toasts.join(" | "));
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), now);
+    // A split in the ramp takes the height there.
+    E.internals.edit(() => { const n = E.internals.splitRoad(2, { x: 100, y: -110 }); assert.ok(Math.abs(n.z - (z * 40) / 83.33) < 0.02, String(n.z)); });
+    while (JSON.stringify(E.scenario) !== before) { const now = JSON.stringify(E.scenario); E.undo(); assert.notStrictEqual(JSON.stringify(E.scenario), now); }
+  }
+});
+
+check("road tool: a bridge that is too short or too low is refused; an end in the air goes on", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  const before = JSON.stringify(E.scenario);
+  E.setTool("road");
+  E.setDrawMode("grid");
+  E.lookAt(100, 50, 1.5);
+  E.set("level", "bridge");
+  for (const [y0, y1, msg] of [[-60, 60, "Too short"], [-50, 300, "It needs 4.5 m"]]) {
+    toasts.length = 0;
+    E.click(100, y0); E.click(100, y1);
+    assert.ok(toasts.some((t) => t.includes(msg)), toasts.join(" | "));
+    key("Escape");
+    assert.strictEqual(JSON.stringify(E.scenario), before);
+  }
+  E.set("stayUp", true);
+  E.click(100, -100); E.click(100, 50); // up, and it stays up
+  E.click(100, 50); E.click(100, 90); // on the deck: no ramps
+  E.set("stayUp", false);
+  E.click(100, 90); E.click(100, 200); // down
+  assert.strictEqual(E.scenario.roads.length, 2 + 2 + 1 + 2);
+  if (core) eq(core.check(E.scenario).problems, []);
+  E.set("level", "ground");
+});
+
+check("grid tool: blocks, avenues and outer ends; it joins the streets that are there", () => {
+  const E = start();
+  E.scenario = { nodes: [], roads: [] };
+  E.setDrawMode("grid");
+  E.lookAt(0, 0, 1);
+  E.setTool("grid");
+  E.click(0, 0); // 3 x 3 blocks of 120 m
+  let S = E.scenario;
+  assert.strictEqual(S.nodes.length, 16 + 16);
+  assert.strictEqual(S.roads.length, 24 + 16);
+  assert.strictEqual(S.nodes.filter((q) => q.control === "signal").length, 12, "avenues on both sides of the grid");
+  if (core) eq(core.check(S).problems, []);
+  // A second grid beside it: its outer ends lie on the outer ends of the first one.
+  E.set("gridStub", 0);
+  E.click(480, 0);
+  S = E.scenario;
+  coreClean(S, "two grids");
+  // At an angle over the first one: junctions, no plain crossings.
+  E.undo(); E.undo();
+  E.set("gridX", 1); E.set("gridY", 1); E.set("gridAngle", 30);
+  E.click(0, 0); E.set("gridAngle", 0); E.set("gridW", 300); E.set("gridD", 40);
+  E.click(0, 0);
+  if (core) assert.ok(!core.check(E.scenario).problems.some((q) => q.message.includes("without a junction")));
+  for (const [k, v] of [["gridStub", 100], ["gridX", 3], ["gridY", 3], ["gridW", 120], ["gridD", 120]]) E.set(k, v);
+});
+
+check("area tool: move, copy, change all and delete; everything on the roads goes with them", () => {
+  const E = start();
+  E.scenario = example("crossroads.json");
+  E.setDrawMode("grid");
+  E.lookAt(0, 0, 0.7);
+  E.setTool("area");
+  const count = (S) => ["nodes", "roads", "flows", "vehicles", "stops", "lines", "pedestrian_flows", "rail_lines"].map((k) => S[k].length);
+  const one = count(E.scenario), before = JSON.stringify(E.scenario);
+  drag(E, [[-420, -300], [0, 0], [420, 300]]);
+  assert.strictEqual(E.internals.area.nodes.size, one[0]);
+  // Move all of it: the same results, at another place.
+  drag(E, [[100, 100], [130, 100], [151, 99]]);
+  assert.strictEqual(E.scenario.nodes[0].x, JSON.parse(before).nodes[0].x + 50);
+  coreClean(E.scenario, "a moved scenario");
+  E.undo();
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+  assert.strictEqual(E.internals.area, null, "an undo ends the selection");
+  // Copy.
+  drag(E, [[-420, -300], [0, 0], [420, 300]]);
+  key("Escape"); assert.strictEqual(E.internals.area, null);
+  drag(E, [[-420, -300], [0, 0], [420, 300]]);
+  E.internals.area.paste = true;
+  E.click(0, 700);
+  eq(count(E.scenario), one.map((k) => 2 * k));
+  coreClean(E.scenario, "a copy");
+  // The copy is selected: delete it.
+  key("Delete");
+  eq(count(E.scenario), one);
+  assert.strictEqual(JSON.stringify(E.scenario), before);
+});
+
+check("area tool: a copy beside its original joins it", () => {
+  const E = start();
+  E.scenario = twoRoads();
+  E.internals.edit(() => E.scenario.roads.push({ id: "r3", from: "b", to: "d", forward: [{ type: "road" }], backward: [{ type: "road" }] }));
+  E.setTool("area");
+  E.lookAt(100, 50, 1);
+  drag(E, [[-20, -20], [100, 50], [220, 120]]);
+  E.internals.area.paste = true;
+  E.click(300, 50);
+  assert.strictEqual(E.scenario.nodes.length, 4 + 2, "two nodes are shared");
+  assert.strictEqual(E.scenario.roads.length, 3 + 3);
+  coreClean(E.scenario, "a joined copy");
+});
+
+check("area tool: a new road type takes away only what cannot use it", () => {
+  const E = start();
+  E.scenario = { ...twoRoads(), vehicles: [{ class: "car", at: { road: "r1" }, pos: 0.5 }, { class: "bicycle", at: { road: "r1", dir: "backward" }, pos: 0.5 }],
+    flows: [{ class: "car", from: { road: "r2" }, to: { road: "r2" }, per_hour: 100 }], stops: [{ id: "s", at: { road: "r1" }, pos: 0.3 }] };
+  const I = E.internals;
+  I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[0], "bikes"), 0));
+  assert.strictEqual(E.scenario.vehicles[0].lane, 1, "the car leaves the cycle lane");
+  assert.strictEqual(E.scenario.stops[0].lane, 1);
+  coreClean(E.scenario, "a street with cycle lanes");
+  I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[0], "oneway"), 1, "the bicycle on the other side goes"));
+  I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[1], "track"), 1, "the car flow goes"));
+  coreClean(E.scenario, "a tram track");
+});
+
+// A small made-up map (not from OpenStreetMap), x and y in metres.
+function osmMap(points, ways, size = 800) {
+  const lat = (y) => (52 + y / 111268).toFixed(7), lon = (x) => (5 + x / 68676).toFixed(7);
+  const tags = (t) => Object.entries(t || {}).map(([k, v]) => `<tag k="${k}" v="${v}"/>`).join("");
+  return `<?xml version="1.0"?>\n<osm version="0.6">\n<bounds minlat="${lat(-size / 2)}" minlon="${lon(-size / 2)}" maxlat="${lat(size / 2)}" maxlon="${lon(size / 2)}"/>\n` +
+    Object.entries(points).map(([id, [x, y, t]]) => (t ? `<node id="${id}" lat="${lat(y)}" lon="${lon(x)}">${tags(t)}</node>` : `<node id="${id}" lat="${lat(y)}" lon="${lon(x)}"/>`)).join("\n") +
+    ways.map(([ids, t], k) => `\n<way id="${k}">${ids.map((i) => `<nd ref="${i}"/>`).join("")}${tags(t)}</way>`).join("") + "\n</osm>";
+}
+
+check("map import: an avenue drawn as two one-way lines becomes one road with signals; the box cuts the streets", () => {
+  const E = start();
+  const map = osmMap({
+    1: [-600, 8], 2: [-9, 8, { highway: "traffic_signals" }], 3: [9, 8], 4: [600, 8], 5: [600, -8], 6: [9, -8, { highway: "traffic_signals" }], 7: [-9, -8], 8: [-600, -8],
+    9: [0, 300], 10: [0, 8], 11: [0, -8], 12: [0, -300], 13: [100, 100], 14: [200, 100], 15: [0, 150, { highway: "crossing" }], 16: [200, 150],
+  }, [
+    [[4, 3, 10, 2, 1], { highway: "primary", oneway: "yes", lanes: "2", maxspeed: "30 mph", name: "A &amp; B" }],
+    [[8, 7, 11, 6, 5], { highway: "primary", oneway: "yes", lanes: "3", maxspeed: "30 mph" }],
+    [[9, 15, 10, 11, 12], { highway: "residential", "cycleway:right": "lane" }],
+    [[15, 13, 14, 16], { highway: "tertiary", oneway: "-1" }],
+    [[13, 9], { highway: "service" }], [[13, 14], { highway: "footway" }], [[13, 9], { building: "yes" }],
+  ]);
+  E.open(map, "map.osm");
+  const S = E.scenario;
+  assert.ok(S.name.includes("© OpenStreetMap contributors"), toasts.slice(-1)[0]);
+  assert.strictEqual(document.getElementById("credit").textContent, "© OpenStreetMap contributors");
+  const signals = S.nodes.filter((q) => q.control === "signal");
+  assert.strictEqual(signals.length, 1, JSON.stringify(S.nodes));
+  const arms = S.roads.filter((r) => r.from === signals[0].id || r.to === signals[0].id);
+  assert.strictEqual(arms.length, 4);
+  const avenue = arms.filter((r) => r.priority === 4);
+  assert.strictEqual(avenue.length, 2);
+  for (const r of avenue) { eq([r.forward.length, r.backward.length].sort(), [2, 3]); assert.strictEqual(r.forward[0].speed_kmh, 48); }
+  assert.ok(Math.abs(Math.max(...S.nodes.map((q) => Math.abs(q.x))) - 400) < 0.1);
+  assert.ok(arms.some((r) => r.priority === 0 && r.forward[0].type === "bike"));
+  const side = S.roads.find((r) => r.priority === 2);
+  assert.strictEqual(side.backward.length, 0);
+  assert.ok(S.nodes.find((q) => q.id === side.to).x < 5, "one-way against the line");
+  assert.strictEqual(S.nodes.find((q) => q.id === side.to).crossings, "zebra");
+  coreClean(S, "a map");
+  E.undo();
+  assert.ok(!E.scenario.name.includes("OpenStreetMap"));
+});
+
+check("map import: a bridge goes over the street below it, a ring stays a roundabout, a loop gets a node", () => {
+  const E = start();
+  const ring = Array.from({ length: 16 }, (_, k) => [200 + 45 * Math.cos((k * Math.PI) / 8), 45 * Math.sin((k * Math.PI) / 8)]);
+  const points = { 1: [-390, 0], 2: [-200, 0], 3: [-160, 0], 4: [390, 0], 5: [-180, -390], 6: [-180, 390], 7: [200, 390], 8: [200, -390], 20: [-60, 0], 21: [-100, 60], 22: [-60, 120], 23: [-20, 60] };
+  ring.forEach((q, k) => { points[100 + k] = q; });
+  const map = osmMap(points, [
+    [[1, 2], { highway: "secondary" }], [[2, 3], { highway: "secondary", bridge: "yes", layer: "1" }], [[3, 20, 108], { highway: "secondary" }], [[100, 4], { highway: "secondary" }],
+    [[5, 6], { highway: "residential" }], [[7, 104], { highway: "residential" }], [[112, 8], { highway: "residential" }],
+    [[...ring.map((_, k) => 100 + k), 100], { highway: "secondary", junction: "roundabout" }], [[20, 21, 22, 23, 20], { highway: "residential" }],
+  ]);
+  E.open(map, "map.osm");
+  const S = E.scenario;
+  assert.strictEqual(S.nodes.filter((q) => q.control === "roundabout").length, 4, JSON.stringify(S.nodes));
+  assert.ok(S.nodes.some((q) => q.z === 6) && S.nodes.every((q) => !q.z || q.z > 0));
+  assert.ok(S.roads.every((r) => r.from !== r.to));
+  if (core) eq(core.check(S).problems, []);
+  // The same map as an Overpass answer.
+  const O = window.osmImport, m = O.readXml(map);
+  const json = JSON.stringify({ elements: [...[...m.nodes].map(([id, q]) => ({ type: "node", id: +id, ...q })), ...m.ways.map((q, id) => ({ type: "way", id, nodes: q.nodes.map(Number), tags: q.tags }))] });
+  assert.ok(O.isOsm(json) && O.isOsm(map) && !O.isOsm(JSON.stringify(S)));
+  E.open(json, "map.json");
+  assert.strictEqual(E.scenario.roads.length, S.roads.length);
+  // No streets: a message, and no change.
+  const now = JSON.stringify(E.scenario);
+  E.open(osmMap({ 1: [0, 0], 2: [50, 0] }, [[[1, 2], { highway: "footway" }]]), "path.osm");
+  assert.ok(toasts.slice(-1)[0].includes("there are no streets"), toasts.slice(-1)[0]);
+  assert.strictEqual(JSON.stringify(E.scenario), now);
 });
 
 check("keys do not change the scenario while a node is dragged", () => {

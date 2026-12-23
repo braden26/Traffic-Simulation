@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use traffic_sim::view::ViewBridge;
 use traffic_view_api::{find_overlaps, RecordingWriter};
 
+use crate::junctions::{JunctionMeter, JunctionReport};
 use crate::load::Loaded;
 
 /// Totals after a run.
@@ -32,6 +33,8 @@ pub struct RunSummary {
     pub conflict_overlaps: u64,
     /// Steps x crossing conflict areas with a vehicle and a pedestrian inside at once (should be 0).
     pub ped_conflicts: u64,
+    /// Delay and queues at each junction in the recording time.
+    pub junctions: Vec<JunctionReport>,
 }
 
 /// Steps a [`Loaded`] scenario through warm-up and recording.
@@ -44,6 +47,7 @@ pub struct Recorder<W: Write> {
     k: u64,
     frames: u64,
     faults: u64,
+    meter: Option<JunctionMeter>,
 }
 
 impl<W: Write> Recorder<W> {
@@ -58,6 +62,7 @@ impl<W: Write> Recorder<W> {
             k: 0,
             frames: 0,
             faults: 0,
+            meter: None,
         }
     }
 
@@ -77,6 +82,8 @@ impl<W: Write> Recorder<W> {
                     let out = self.out.take().expect("output taken once");
                     self.writer = Some(RecordingWriter::new(out, bridge.network())?);
                     self.bridge = Some(bridge);
+                    let run = &self.run;
+                    self.meter = Some(JunctionMeter::new(&run.sim, &run.links, None));
                 }
                 if self.k.is_multiple_of(self.every) {
                     let f = self.bridge.as_ref().unwrap().frame(&self.run.sim);
@@ -87,6 +94,9 @@ impl<W: Write> Recorder<W> {
                 self.k += 1;
             }
             self.run.step();
+            if let Some(m) = &mut self.meter {
+                m.step(&self.run.sim);
+            }
         }
         Ok(self.run.sim.time)
     }
@@ -129,6 +139,10 @@ impl<W: Write> Recorder<W> {
             teleported: st.teleported,
             conflict_overlaps: st.conflict_overlaps,
             ped_conflicts: st.ped_conflicts,
+            junctions: self
+                .meter
+                .map(|m| m.report(&self.run.sim))
+                .unwrap_or_default(),
         };
         Ok((out, summary))
     }

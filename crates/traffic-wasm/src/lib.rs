@@ -11,6 +11,12 @@
 //! the end time (`tw_end_time()`), then `tw_finish()` (output = recording,
 //! JSON Lines) and `tw_summary()` (output = totals, JSON).
 //!
+//! A live run (no end, no recording): `tw_live_start(ptr, len)`, then
+//! `tw_live_network()` once, and `tw_live_advance(seconds)` with
+//! `tw_live_frame()` and `tw_live_stats()` as often as the page needs them.
+//! `tw_live_demand(scale)` changes the traffic at any time. The page runs the
+//! warm-up itself (`tw_live_warm_up()` seconds), so that it can show progress.
+//!
 //! Status codes: 0 = done, 1 = the scenario has errors (output = problems
 //! JSON), 2 = no run is active.
 //!
@@ -23,7 +29,7 @@
 use std::cell::RefCell;
 use std::sync::Once;
 
-use traffic_scenario::{load, parse, Problem, Recorder, RunSummary, Severity};
+use traffic_scenario::{load, parse, Live, Problem, Recorder, RunSummary, Severity};
 use traffic_sim::view::ViewBridge;
 use traffic_sim::Params;
 
@@ -32,6 +38,7 @@ struct State {
     out: Vec<u8>,
     run: Option<Recorder<Vec<u8>>>,
     summary: Option<RunSummary>,
+    live: Option<Live>,
 }
 
 thread_local! {
@@ -246,6 +253,96 @@ pub extern "C" fn tw_summary() -> u32 {
     0
 }
 
+/// Load a scenario for a live run at demand scale 1. Output: the problems
+/// report (warnings on success).
+///
+/// # Safety
+/// See [`take_input`].
+#[no_mangle]
+pub unsafe extern "C" fn tw_live_start(ptr: *mut u8, len: usize) -> u32 {
+    let text = take_input(ptr, len);
+    let live = parse(&text)
+        .map_err(|p| vec![p])
+        .and_then(|s| Live::new(&s, Params::default()));
+    match live {
+        Ok(l) => {
+            report(true, &l.run.warnings);
+            STATE.with(|s| s.borrow_mut().live = Some(l));
+            0
+        }
+        Err(p) => {
+            report(false, &p);
+            1
+        }
+    }
+}
+
+/// Write the result of `f` on the live run as JSON; 2 when there is no run.
+fn live_out<T: serde::Serialize>(f: impl FnOnce(&Live) -> T) -> u32 {
+    let json = STATE.with(|s| {
+        let s = s.borrow();
+        s.live
+            .as_ref()
+            .map(|l| serde_json::to_vec(&f(l)).expect("plain data"))
+    });
+    match json {
+        Some(b) => {
+            set_out(b);
+            0
+        }
+        None => 2,
+    }
+}
+
+/// Output: the network of the live run (as `tw_network`).
+#[no_mangle]
+pub extern "C" fn tw_live_network() -> u32 {
+    live_out(|l| l.network().clone())
+}
+
+/// The warm-up time of the live run (s), or -1.
+#[no_mangle]
+pub extern "C" fn tw_live_warm_up() -> f64 {
+    STATE.with(|s| s.borrow().live.as_ref().map_or(-1.0, |l| l.warm_up()))
+}
+
+/// Factor on every flow, 0 to 10. Returns 1 for a bad value.
+#[no_mangle]
+pub extern "C" fn tw_live_demand(scale: f64) -> u32 {
+    STATE.with(|s| match s.borrow_mut().live.as_mut() {
+        Some(l) => !l.set_demand(scale) as u32,
+        None => 2,
+    })
+}
+
+/// Simulate `seconds` more. Returns the simulated time, or -1 when no live
+/// run is active.
+#[no_mangle]
+pub extern "C" fn tw_live_advance(seconds: f64) -> f64 {
+    STATE.with(|s| match s.borrow_mut().live.as_mut() {
+        Some(l) => l.advance(seconds),
+        None => -1.0,
+    })
+}
+
+/// Output: the frame now (as a frame line of a recording).
+#[no_mangle]
+pub extern "C" fn tw_live_frame() -> u32 {
+    live_out(|l| l.frame())
+}
+
+/// Output: the state of the traffic and the totals (`LiveStats`).
+#[no_mangle]
+pub extern "C" fn tw_live_stats() -> u32 {
+    live_out(|l| l.stats())
+}
+
+/// Output: delay and queues at each junction (`JunctionTable`).
+#[no_mangle]
+pub extern "C" fn tw_live_junctions() -> u32 {
+    live_out(|l| l.junctions())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +417,41 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out()).unwrap();
         assert_eq!(v["overlap_faults"], 0);
         assert_eq!(tw_finish(), 2);
+    }
+
+    #[test]
+    fn live_run_through_the_abi() {
+        assert_eq!(tw_live_frame(), 2);
+        assert_eq!(tw_live_advance(1.0), -1.0);
+        let (code, _) = call(tw_live_start, "{");
+        assert_eq!(code, 1);
+        let (code, o) = call(tw_live_start, SAMPLE);
+        assert_eq!(code, 0, "{o}");
+        assert_eq!(tw_live_network(), 0);
+        assert!(out().contains("\"lanes\""));
+        // It goes on after the end of the recording time of the scenario.
+        let end = traffic_scenario::parse(SAMPLE).unwrap();
+        let end = end.warm_up + end.duration;
+        tw_live_advance(end);
+        let stats = || -> serde_json::Value {
+            assert_eq!(tw_live_stats(), 0);
+            serde_json::from_str(&out()).unwrap()
+        };
+        let a = stats();
+        tw_live_advance(120.0);
+        let b = stats();
+        assert!(b["vehicles_spawned"].as_u64() > a["vehicles_spawned"].as_u64());
+        assert_eq!(b["faults"], 0);
+        // Without demand the streets get empty.
+        assert_eq!(tw_live_demand(f64::NAN), 1);
+        assert_eq!(tw_live_demand(0.0), 0);
+        tw_live_advance(400.0);
+        let c = stats();
+        assert!(
+            c["vehicles"].as_u64() < Some(10),
+            "{c} (transit still runs)"
+        );
+        assert_eq!(tw_live_frame(), 0);
+        assert!(out().contains("\"agents\""));
     }
 }
