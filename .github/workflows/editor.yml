@@ -17,7 +17,7 @@ jobs:
       - name: Build the WebAssembly core
         run: sh editor/build.sh
       - name: Check the editor scripts parse
-        run: node --check editor/editor.js && node --check editor/examples.js && node --check editor/sim-wasm.js
+        run: node --check editor/editor.js && node --check editor/osm.js && node --check editor/examples.js && node --check editor/sim-wasm.js
       - name: Run the examples through the WebAssembly module
         run: |
           node -e '

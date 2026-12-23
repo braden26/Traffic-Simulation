@@ -73,7 +73,7 @@
   const opt = {
     template: "street", speedOverride: "", vclass: "car", vspeed: 0, fclass: "car", frate: 300,
     prate: 120, ptrip: false, lclass: "bus", headway: 300, ldemand: 240,
-    drawMode: "grid", snapCells: 4, ringRadius: 40, ringLegs: 4, ringTrucks: true,
+    drawMode: "grid", snapCells: 4, ringRadius: 40, ringLegs: 4, ringTrucks: true, osmSize: 1500, osmService: false,
     gridX: 3, gridY: 3, gridW: 120, gridD: 120, gridStub: 100, gridAngle: 0, gridMain: 3, gridControl: "auto",
     level: "ground", height: 5, stayUp: false,
   };
@@ -164,6 +164,7 @@
   function changed() {
     geoGen++;
     if (!keepArea) area = null;
+    $("credit").textContent = /OpenStreetMap/.test(S.name) ? "© OpenStreetMap contributors" : "";
     const text = snapshot();
     try { localStorage.setItem(STORE_KEY, text); } catch (e) { /* private mode */ }
     // The problems shown are for an older scenario until the next check ends.
@@ -1201,6 +1202,117 @@
     ctx.setLineDash([]);
   }
 
+  // ------------------------------------------------------------ OpenStreetMap
+  const OSM_NAME = "Streets from OpenStreetMap (© OpenStreetMap contributors, ODbL)";
+  // Make a scenario from an .osm file. The core tells which streets are too
+  // short for their junctions; then short pieces are joined more, and again.
+  function openOsm(text, name) {
+    const spares = [8, 12, 16, 22, 30, 45];
+    const now = snapshot();
+    toast("Reading the map…", 60000);
+    const attempt = (k) => {
+      let made;
+      try { made = fromOsm(text, spares[k]); } catch (e) { toast(`Cannot read ${name}: ${e.message}.`, 6000); return; }
+      probeCheck(made.scenario, (problems) => {
+        if (snapshot() !== now) { toast("The scenario changed while the editor read the map. Open the file again."); return; }
+        if (problems.some((p) => p.severity === "error") && k + 1 < spares.length) { attempt(k + 1); return; }
+        const before = snapshot();
+        S = made.scenario;
+        sel = null; draft = null;
+        commit(before);
+        setTool("select");
+        fit();
+        const { roads, info } = made;
+        toast(`${roads} streets, ${Math.round(info.width)} × ${Math.round(info.height)} m.` + (info.cut ? ` The map is larger: only its middle is used (${opt.osmSize} m).` : "") +
+          " For traffic: Flow tool, \"Add flows between all road ends\".", 9000);
+      });
+    };
+    // Let the page show the message first.
+    setTimeout(() => attempt(0), 0);
+  }
+  function fromOsm(text, spare) {
+    const { nodes, roads, info } = window.osmImport.convert(text, { spare, size: opt.osmSize, service: opt.osmService });
+    const old = S;
+    S = normalise({ name: OSM_NAME, duration: 300, warm_up: 60 });
+    geoGen++;
+    try {
+      const layers = new Map(roads.map((r) => [r.id, r.layers]));
+      const plain = roads.map(({ layers: _, ...r }) => ({ ...r, ...(r.shape ? { shape: r.shape.map((q) => q.map(round)) } : {}) }));
+      S.nodes = nodes.map((n) => ({ ...n, x: round(n.x), y: round(n.y) }));
+      S.roads = plain;
+      liftLevels(layers);
+      joinAll([...S.roads]);
+      return { scenario: S, info, roads: S.roads.length };
+    } finally { S = old; geoGen++; }
+  }
+  // Bridges and tunnels of a map: the file has layers (0 is the ground), not
+  // heights. Where two streets cross on two layers, the upper one goes up (or
+  // the lower one goes down), and the streets around it make the ramps.
+  const LAYER_HEIGHT = 6;
+  function liftLevels(layers) {
+    const layerAt = (r, s) => { const l = (layers.get(r.id) || []).find((q) => s >= q[0] - 5 && s <= q[1] + 5); return l ? l[2] : 0; };
+    const lifts = [];
+    const box = S.roads.map(geo);
+    for (let i = 0; i < S.roads.length; i++) for (let j = 0; j < i; j++) {
+      const a = S.roads[i], b = S.roads[j];
+      if (!(layers.get(a.id) || []).length && !(layers.get(b.id) || []).length) continue;
+      if (!boxesMeet(box[i].box, box[j].box)) continue;
+      const p = box[i].pts, q = box[j].pts;
+      for (let k = 1; k < p.length; k++) for (let m = 1; m < q.length; m++) {
+        const at = segCross(p[k - 1], p[k], q[m - 1], q[m]);
+        if (!at || [a.from, a.to].some((id) => (id === b.from || id === b.to) && dist(at, nodeById(id)) < 15)) continue;
+        const sa = project(p, at).s, sb = project(q, at).s, la = layerAt(a, sa), lb = layerAt(b, sb);
+        if (la === lb) continue;
+        const [up, su, lu, low, sl, ll] = la > lb ? [a, sa, la, b, sb, lb] : [b, sb, lb, a, sa, la];
+        const [r, s, l, other] = lu > 0 ? [up, su, lu, low] : [low, sl, ll, up];
+        const g = geo(r), wide = geo(other).ext.right + geo(other).ext.left + 10;
+        for (const d of [-wide, wide]) lifts.push({ id: r.id, end: s + d < END_CLEAR ? r.from : s + d > g.L - END_CLEAR ? r.to : null, p: pointAt(g.pts, Math.min(g.L, Math.max(0, s + d))).p, z: l * LAYER_HEIGHT });
+      }
+    }
+    if (!lifts.length) return;
+    // The splits change the roads, so the points are found again by place.
+    const pieces = new Map(), fixed = new Map();
+    for (const t of lifts) {
+      let id = t.end;
+      if (!id) {
+        const list = pieces.get(t.id) || [t.id];
+        const best = list.map((x) => [x, project(roadPts(roadById(x)), t.p).d]).reduce((m, x) => (x[1] < m[1] ? x : m))[0];
+        const n0 = S.roads.length, i = roadIndex(best);
+        const s = project(roadPts(S.roads[i]), t.p).s, L = geo(S.roads[i]).L;
+        if (s < END_CLEAR) id = S.roads[i].from; else if (L - s < END_CLEAR) id = S.roads[i].to; else id = splitRoad(i, t.p).id;
+        if (S.roads.length > n0) list.push(S.roads[i + 1].id);
+        pieces.set(t.id, list);
+      }
+      const old = fixed.get(id);
+      if (old === undefined || Math.abs(t.z) > Math.abs(old)) fixed.set(id, t.z);
+    }
+    // Ramps: the height gets smaller by RAMP_GRADE along the streets.
+    const near = new Map();
+    for (const r of S.roads) for (const [x, y] of [[r.from, r.to], [r.to, r.from]]) { if (!near.has(x)) near.set(x, []); near.get(x).push([y, geo(r).L]); }
+    const z = new Map(fixed), open = [...fixed.keys()];
+    while (open.length) {
+      const id = open.pop(), h0 = z.get(id);
+      for (const [to, L] of near.get(id) || []) {
+        const h1 = Math.sign(h0) * Math.max(0, Math.abs(h0) - L * RAMP_GRADE);
+        if (fixed.has(to) || Math.abs(h1) <= Math.abs(z.get(to) || 0)) continue;
+        z.set(to, h1);
+        open.push(to);
+      }
+    }
+    for (const [id, h1] of z) if (Math.abs(h1) >= 0.05) nodeById(id).z = round(h1);
+    geoGen++;
+  }
+  function osmPanel() {
+    return [
+      h("h2", {}, "Real streets"),
+      h("div", { class: "muted" }, "1. Open ", h("a", { href: "https://www.openstreetmap.org/export", target: "_blank", rel: "noopener" }, "openstreetmap.org/export"),
+        ", show the place (about 1 km wide) and push Export. 2. Open that .osm file here. An Overpass JSON file also works."),
+      row("Largest size m", h("input", { type: "number", min: 200, max: 4000, step: 100, value: opt.osmSize, onchange: (e) => { opt.osmSize = Math.min(4000, Math.max(200, +e.target.value || 1500)); renderSide(); } })),
+      h("label", {}, h("input", { type: "checkbox", checked: opt.osmService, onchange: (e) => { opt.osmService = e.target.checked; } }), "Also service roads"),
+      h("div", { class: "row" }, h("button", { onclick: () => $("edFile").click() }, "Open a map file…")),
+    ];
+  }
+
   // Remove lane k of a road direction. Vehicles and stops stay on their lanes,
   // whose numbers change; those on the removed lane go to the next lane.
   function removeLane(r, side, k) {
@@ -1353,17 +1465,21 @@
     toast("Looking for the routes…", 60000);
     // Only the roads and the new flows: other parts can have their own errors.
     const probe = { ...emptyScenario(), nodes: S.nodes, roads: S.roads, flows: pairs };
-    const w = makeWorker(checkWorkerSource());
-    const end = (problems) => {
-      w.terminate();
+    probeCheck(probe, (problems) => {
       if (snapshot() !== now) { toast("The scenario changed while the editor looked for routes. Press the button again."); return; }
       const none = new Set();
       for (const p of problems) { const m = /^flows\[(\d+)\]$/.exec(p.path); if (m && p.severity === "error") none.add(+m[1]); }
       addDemand(pairs.filter((_, i) => !none.has(i)), cls, perEntry, none.size);
-    };
+    });
+  }
+  // Check a scenario that is not the one in the editor: `done` gets its problems.
+  function probeCheck(scenario, done) {
+    if (!wasm) { done([]); return; }
+    const w = makeWorker(checkWorkerSource());
+    const end = (problems) => { w.terminate(); done(problems); };
     w.onmessage = (ev) => end(ev.data.report ? ev.data.report.problems : []);
     w.onerror = (e) => { e.preventDefault(); end([]); };
-    w.postMessage({ seq: 0, module: wasm.module, text: JSON.stringify(probe), network: false });
+    w.postMessage({ seq: 0, module: wasm.module, text: JSON.stringify(scenario), network: false });
   }
   function addDemand(flows, cls, perEntry, left = 0) {
     const n = new Map(); // flows of each entry
@@ -2484,6 +2600,7 @@
       row("Warm-up (s)", num(S.warm_up, (v) => (S.warm_up = v || 0), { min: 0 })),
       row("Frame step (s)", num(S.frame_interval, (v) => (S.frame_interval = v || 0.5), { min: 0.25 })),
       h("div", { class: "muted" }, `${S.nodes.length} nodes, ${S.roads.length} roads, ${S.flows.length} flows, ${S.vehicles.length} vehicles, ${S.pedestrian_flows.length} walking flows, ${S.stops.length} stops, ${S.lines.length} lines, ${S.rail_lines.length} rail lines.`),
+      ...osmPanel(),
     ];
   }
   function laneEditor(r, side) {
@@ -2658,6 +2775,7 @@
   const fileName = () => String(S.name || "scenario").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "scenario";
   function openText(t, name) {
     let s;
+    if (window.osmImport && window.osmImport.isOsm(t)) { openOsm(t, name); return; }
     try { s = JSON.parse(t); } catch (e) { toast(`Cannot read ${name}: ${e.message}`, 5000); return; }
     if (s && s.format && s.format !== "traffic-scenario") { toast(`${name} is not a scenario file.`, 5000); return; }
     try { s = normalise(s); } catch (e) { toast(`Cannot open ${name}: ${e.message}.`, 8000); return; }
@@ -3056,6 +3174,6 @@
     junctionText,
     get live() { return { on: live.on, playing: live.playing, shown: live.shown, last: live.last }; },
     // Internals for editor/test/editor.test.js.
-    internals: { setRoadType, get area() { return area; }, pasteArea, deleteArea, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
+    internals: { fromOsm, setRoadType, get area() { return area; }, pasteArea, deleteArea, LANE_TYPES, CLASSES, normalise, splitRoad, removeLane, reverseRoad, deleteRoad, routeBetween, stopsOnRoute, autoDemand, boundaryRefs, edit, offsetPts },
   };
 })();

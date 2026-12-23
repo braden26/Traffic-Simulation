@@ -76,6 +76,7 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(dir, "examples.js"), "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(path.join(dir, "osm.js"), "utf8"), sandbox);
 function start(saved) {
   // A fresh page: a new run of editor.js, with this saved scenario (or none).
   store.clear();
@@ -862,6 +863,78 @@ check("area tool: a new road type takes away only what cannot use it", () => {
   I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[0], "oneway"), 1, "the bicycle on the other side goes"));
   I.edit(() => assert.strictEqual(I.setRoadType(E.scenario.roads[1], "track"), 1, "the car flow goes"));
   coreClean(E.scenario, "a tram track");
+});
+
+// A small made-up map (not from OpenStreetMap), x and y in metres.
+function osmMap(points, ways, size = 800) {
+  const lat = (y) => (52 + y / 111268).toFixed(7), lon = (x) => (5 + x / 68676).toFixed(7);
+  const tags = (t) => Object.entries(t || {}).map(([k, v]) => `<tag k="${k}" v="${v}"/>`).join("");
+  return `<?xml version="1.0"?>\n<osm version="0.6">\n<bounds minlat="${lat(-size / 2)}" minlon="${lon(-size / 2)}" maxlat="${lat(size / 2)}" maxlon="${lon(size / 2)}"/>\n` +
+    Object.entries(points).map(([id, [x, y, t]]) => (t ? `<node id="${id}" lat="${lat(y)}" lon="${lon(x)}">${tags(t)}</node>` : `<node id="${id}" lat="${lat(y)}" lon="${lon(x)}"/>`)).join("\n") +
+    ways.map(([ids, t], k) => `\n<way id="${k}">${ids.map((i) => `<nd ref="${i}"/>`).join("")}${tags(t)}</way>`).join("") + "\n</osm>";
+}
+
+check("map import: an avenue drawn as two one-way lines becomes one road with signals; the box cuts the streets", () => {
+  const E = start();
+  const map = osmMap({
+    1: [-600, 8], 2: [-9, 8, { highway: "traffic_signals" }], 3: [9, 8], 4: [600, 8], 5: [600, -8], 6: [9, -8, { highway: "traffic_signals" }], 7: [-9, -8], 8: [-600, -8],
+    9: [0, 300], 10: [0, 8], 11: [0, -8], 12: [0, -300], 13: [100, 100], 14: [200, 100], 15: [0, 150, { highway: "crossing" }], 16: [200, 150],
+  }, [
+    [[4, 3, 10, 2, 1], { highway: "primary", oneway: "yes", lanes: "2", maxspeed: "30 mph", name: "A &amp; B" }],
+    [[8, 7, 11, 6, 5], { highway: "primary", oneway: "yes", lanes: "3", maxspeed: "30 mph" }],
+    [[9, 15, 10, 11, 12], { highway: "residential", "cycleway:right": "lane" }],
+    [[15, 13, 14, 16], { highway: "tertiary", oneway: "-1" }],
+    [[13, 9], { highway: "service" }], [[13, 14], { highway: "footway" }], [[13, 9], { building: "yes" }],
+  ]);
+  E.open(map, "map.osm");
+  const S = E.scenario;
+  assert.ok(S.name.includes("© OpenStreetMap contributors"), toasts.slice(-1)[0]);
+  assert.strictEqual(document.getElementById("credit").textContent, "© OpenStreetMap contributors");
+  const signals = S.nodes.filter((q) => q.control === "signal");
+  assert.strictEqual(signals.length, 1, JSON.stringify(S.nodes));
+  const arms = S.roads.filter((r) => r.from === signals[0].id || r.to === signals[0].id);
+  assert.strictEqual(arms.length, 4);
+  const avenue = arms.filter((r) => r.priority === 4);
+  assert.strictEqual(avenue.length, 2);
+  for (const r of avenue) { eq([r.forward.length, r.backward.length].sort(), [2, 3]); assert.strictEqual(r.forward[0].speed_kmh, 48); }
+  assert.ok(Math.abs(Math.max(...S.nodes.map((q) => Math.abs(q.x))) - 400) < 0.1);
+  assert.ok(arms.some((r) => r.priority === 0 && r.forward[0].type === "bike"));
+  const side = S.roads.find((r) => r.priority === 2);
+  assert.strictEqual(side.backward.length, 0);
+  assert.ok(S.nodes.find((q) => q.id === side.to).x < 5, "one-way against the line");
+  assert.strictEqual(S.nodes.find((q) => q.id === side.to).crossings, "zebra");
+  coreClean(S, "a map");
+  E.undo();
+  assert.ok(!E.scenario.name.includes("OpenStreetMap"));
+});
+
+check("map import: a bridge goes over the street below it, a ring stays a roundabout, a loop gets a node", () => {
+  const E = start();
+  const ring = Array.from({ length: 16 }, (_, k) => [200 + 45 * Math.cos((k * Math.PI) / 8), 45 * Math.sin((k * Math.PI) / 8)]);
+  const points = { 1: [-390, 0], 2: [-200, 0], 3: [-160, 0], 4: [390, 0], 5: [-180, -390], 6: [-180, 390], 7: [200, 390], 8: [200, -390], 20: [-60, 0], 21: [-100, 60], 22: [-60, 120], 23: [-20, 60] };
+  ring.forEach((q, k) => { points[100 + k] = q; });
+  const map = osmMap(points, [
+    [[1, 2], { highway: "secondary" }], [[2, 3], { highway: "secondary", bridge: "yes", layer: "1" }], [[3, 20, 108], { highway: "secondary" }], [[100, 4], { highway: "secondary" }],
+    [[5, 6], { highway: "residential" }], [[7, 104], { highway: "residential" }], [[112, 8], { highway: "residential" }],
+    [[...ring.map((_, k) => 100 + k), 100], { highway: "secondary", junction: "roundabout" }], [[20, 21, 22, 23, 20], { highway: "residential" }],
+  ]);
+  E.open(map, "map.osm");
+  const S = E.scenario;
+  assert.strictEqual(S.nodes.filter((q) => q.control === "roundabout").length, 4, JSON.stringify(S.nodes));
+  assert.ok(S.nodes.some((q) => q.z === 6) && S.nodes.every((q) => !q.z || q.z > 0));
+  assert.ok(S.roads.every((r) => r.from !== r.to));
+  if (core) eq(core.check(S).problems, []);
+  // The same map as an Overpass answer.
+  const O = window.osmImport, m = O.readXml(map);
+  const json = JSON.stringify({ elements: [...[...m.nodes].map(([id, q]) => ({ type: "node", id: +id, ...q })), ...m.ways.map((q, id) => ({ type: "way", id, nodes: q.nodes.map(Number), tags: q.tags }))] });
+  assert.ok(O.isOsm(json) && O.isOsm(map) && !O.isOsm(JSON.stringify(S)));
+  E.open(json, "map.json");
+  assert.strictEqual(E.scenario.roads.length, S.roads.length);
+  // No streets: a message, and no change.
+  const now = JSON.stringify(E.scenario);
+  E.open(osmMap({ 1: [0, 0], 2: [50, 0] }, [[[1, 2], { highway: "footway" }]]), "path.osm");
+  assert.ok(toasts.slice(-1)[0].includes("there are no streets"), toasts.slice(-1)[0]);
+  assert.strictEqual(JSON.stringify(E.scenario), now);
 });
 
 check("keys do not change the scenario while a node is dragged", () => {

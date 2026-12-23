@@ -118,6 +118,29 @@ scenarios the way the tools do (split, sketch, reverse, delete, flows for
 all road ends) and checks the results with the real core. It also checks that
 the editor's lane table (classes and widths) matches the core.
 
+## Real streets from OpenStreetMap
+
+1. Open <https://www.openstreetmap.org/export>, show the place (about 1 km
+   wide) and push Export. An Overpass JSON answer also works.
+2. In the editor, push Open (or "Open a map file" in the Scenario panel, or
+   drop the file on the page). Undo brings the old scenario back.
+
+`osm.js` reads the file. The editor sends nothing and gets nothing from the
+network. It takes the streets for cars with their lanes, one-way rules, speed
+limits, cycle lanes, sidewalks, signals, stop signs, crossings, roundabouts,
+bridges and tunnels. Where the map does not say, it uses usual values for the
+road class. A map draws one junction as many nodes and an avenue as two lines;
+the import joins these. If a street is then too short for its junctions, the
+import joins more short pieces and tries again, until the check has no error.
+
+Not used: turn bans, bus lanes, tram and rail lines, parking, private roads.
+Positions can move by some metres. The heights of bridges are not in the map:
+the import gives 6 m for each layer, only where two streets cross.
+
+The map data is © OpenStreetMap contributors, under the Open Database License
+(ODbL). The import writes this into the name of the scenario. Keep it there
+when you give the scenario, or pictures of it, to other people.
+
 ## Known limits
 
 - Right-hand traffic only (the core default).

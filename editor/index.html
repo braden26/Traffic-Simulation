@@ -44,6 +44,8 @@
   #side { grid-row: 2; background: var(--panel); border-left: 1px solid var(--line); padding: 10px; overflow-y: auto; }
   #hint { position: absolute; left: 8px; top: 8px; right: 8px; pointer-events: none; color: var(--muted);
     text-shadow: 0 1px 2px #000; }
+  .muted a { color: var(--accent, #5aa9ff); }
+  #credit { position: absolute; right: 8px; bottom: 24px; pointer-events: none; color: var(--muted); font-size: 11px; }
   #coords { position: absolute; right: 8px; bottom: 6px; pointer-events: none; color: var(--muted);
     font-variant-numeric: tabular-nums; }
   #toast { position: fixed; z-index: 6; left: 50%; bottom: 64px; transform: translateX(-50%); background: rgba(20,22,26,.95);
@@ -138,13 +140,14 @@
     <button id="edFit" title="Fit view (F)">Fit</button>
     <button id="runBtn" title="Simulate the recording time of the scenario, then play it">▶ Run</button>
     <button id="liveBtn" title="Simulate without an end while you watch, and change the traffic">● Live</button>
-    <input id="edFile" type="file" accept=".json,application/json" hidden>
+    <input id="edFile" type="file" accept=".json,application/json,.osm,.xml" hidden>
   </div>
   <div id="tools"></div>
   <div id="edStage">
     <canvas id="canvas"></canvas>
     <div id="hint"></div>
     <div id="coords"></div>
+    <div id="credit"></div>
   </div>
   <div id="side">
     <div id="props"></div>
@@ -227,6 +230,7 @@
 <script src="examples.js"></script>
 <script src="../viewer/detailed.js"></script>
 <script src="../viewer/viewer.js"></script>
+<script src="osm.js"></script>
 <script src="editor.js"></script>
 </body>
 </html>
