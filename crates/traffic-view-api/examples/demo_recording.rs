@@ -153,6 +153,7 @@ impl Demo {
                 turn: None,
                 elevation: None,
                 structure: None,
+                parking: Vec::new(),
             });
             let d = [b[0] - a[0], b[1] - a[1]];
             let len = d[0].hypot(d[1]);

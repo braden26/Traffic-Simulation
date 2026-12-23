@@ -49,6 +49,9 @@
   const LINE_W = 6 * IN;
   const CAR_PAINT = ["#e9e9e6", "#e9e9e6", "#1d1e20", "#1d1e20", "#8d9196", "#b9bcc0", "#b9bcc0",
     "#2f4f7f", "#8c1f1f", "#5a6b58", "#c9b48a", "#3a3f6b", "#d26a1e"];
+  // Ground areas of the network (`grounds`).
+  const GROUND = { paved: "#a19c91", park: "#64804f", water: "#48718a", other: "#a19c91" };
+  const TAXI = "#f2b705";
   const CLOTHES = ["#2d3e63", "#7a2e2e", "#3f5f3f", "#d9d0c0", "#202020", "#6b4f8a", "#c07a2a", "#4f7f9f", "#9c3f62", "#556070"];
   const HAIR = ["#2b1d14", "#1a1a1a", "#6b4a2b", "#c9a46a", "#8a8a8a", "#a0522d"];
   const SKIN = ["#f1c9a5", "#e0ac7e", "#c68642", "#8d5524", "#5c3a21"];
@@ -514,7 +517,9 @@
     ctx.fillStyle = "rgba(0,0,0,0.22)";
     for (const b of bs) {
       if (b.h <= 0.5) continue;
-      if (!b.shadow) b.shadow = convexHull(b.hull.concat(b.hull.map((p) => [p[0] + SHADOW[0] * b.h, p[1] + SHADOW[1] * b.h])));
+      // A tower would throw its shadow over the whole street: at most 55 m.
+      const h = Math.min(b.h, 55);
+      if (!b.shadow) b.shadow = convexHull(b.hull.concat(b.hull.map((p) => [p[0] + SHADOW[0] * h, p[1] + SHADOW[1] * h])));
       path(ctx, b.shadow); ctx.closePath(); ctx.fill();
     }
     // Zoomed out: plain footprints (roof detail would be under a pixel).
@@ -1087,6 +1092,11 @@
     const autoBuildings = buildings.length ? [] : placeBuildings(walks, grid, blocked, postIdx, net, railways, layerAt);
 
     const trees = [];
+    const parkBox = [Infinity, Infinity, -Infinity, -Infinity]; // near the roads
+    for (const l of lanes) for (const p of l.points) {
+      parkBox[0] = Math.min(parkBox[0], p[0] - 60); parkBox[1] = Math.min(parkBox[1], p[1] - 60);
+      parkBox[2] = Math.max(parkBox[2], p[0] + 60); parkBox[3] = Math.max(parkBox[3], p[1] + 60);
+    }
     const treeGrid = new Map();
     const tooCloseToTree = (p, r) => {
       const cx = Math.floor(p[0] / 8), cy = Math.floor(p[1] / 8);
@@ -1122,6 +1132,23 @@
         }
       }
     }
+    // Trees in the parks of the network.
+    for (const g of net.grounds || []) {
+      if (g.kind !== "park" || g.polygon.length < 3) continue;
+      const xs = g.polygon.map((p) => p[0]), ys = g.polygon.map((p) => p[1]);
+      const y0 = Math.max(Math.min(...ys), parkBox[1]), y1 = Math.min(Math.max(...ys), parkBox[3]);
+      const x0 = Math.max(Math.min(...xs), parkBox[0]), x1 = Math.min(Math.max(...xs), parkBox[2]);
+      const water = (p) => (net.grounds || []).some((w) => w.kind === "water" && pointInPoly(p, w.polygon));
+      for (let y = y0, k = 0; y < y1; y += 9) for (let x = x0; x < x1; x += 9, k++) {
+        const h = hash(k * 7919 + Math.round(x0));
+        if (h % 100 < 35) continue;
+        const r = 2.4 + (h >>> 8) % 100 / 60;
+        const p = [x + (h >>> 14) % 100 / 14, y + (h >>> 21) % 100 / 14];
+        if (!pointInPoly(p, g.polygon) || water(p) || grid.clearance(p) < r + 0.3) continue;
+        if ([...solidIdx.near(p, r)].some((poly) => polysOverlap(rectPoly(p, [1, 0], r * 0.8, r * 0.8), poly, 0.3))) continue;
+        trees.push({ p, r, shade: h % 3 });
+      }
+    }
     // Crosswalk paint only on the carriageway: cut off the ends that lie on
     // a sidewalk (the recording often runs a crossing from sidewalk centre
     // to sidewalk centre).
@@ -1138,6 +1165,7 @@
     return {
       lines, stops, arrows, words, rails, railways, crossings, trees, lights, shelters, entrances, platforms,
       structures, portals, xings, panels, extraSigns, buildings: buildings.concat(autoBuildings), lht, connTurn,
+      parked: lanes.flatMap(parkedVehicles),
       pieces: allPieces, zAt, layerAt,
     };
   }
@@ -1315,6 +1343,11 @@
   function drawNetwork(ctx, net, prep, o) {
     ctx.save();
     ctx.lineJoin = "round";
+    for (const g of net.grounds || []) {
+      if (g.polygon.length < 3) continue;
+      ctx.fillStyle = GROUND[g.kind] || GROUND.other;
+      path(ctx, g.polygon); ctx.closePath(); ctx.fill();
+    }
     if (o.showUnder) {
       for (const r of prep.rails) {
         const tram = r.kind === "tram";
@@ -1333,6 +1366,7 @@
       }
     }
     drawSurface(ctx, net, prep, o, "ground");
+    if (o.decor !== false) drawParked(ctx, prep, o);
     drawCuttings(ctx, prep, o);
     for (const pf of prep.platforms) if (pf.layer !== "upper") drawPlatform(ctx, pf, o);
     for (const e of prep.entrances) drawEntrance(ctx, e);
@@ -2084,6 +2118,45 @@
     for (const s of [-1, 1]) { roundRect(ctx, l * 0.14, s * (w / 2 + 0.06) - 0.06, 0.16, 0.12, 0.03); ctx.fill(); }
     lights(ctx, l, w, braking, blinkSide, blinkOn);
   }
+  // Parked vehicles in the parts of the lanes that are for parking. They
+  // stand for no agent: the lane id and the place give each one its look.
+  const PARKED = [["car", 0.86, [4.2, 5.1], [1.75, 1.9]], ["van", 1, [5.6, 7.2], [2.0, 2.15]]];
+  function parkedVehicles(lane) {
+    const out = [];
+    for (const [from, to] of lane.parking || []) {
+      for (let s = from, k = 0; ; k++) {
+        const id = lane.id * 4099 + Math.round(from) * 131 + k, h = hash(id);
+        const [kind, , l, w] = PARKED.find((p) => (h % 1000) / 1000 < p[1]);
+        const length = l[0] + ((h >>> 10) % 100) / 100 * (l[1] - l[0]);
+        const width = w[0] + ((h >>> 17) % 100) / 100 * (w[1] - w[0]);
+        if (s + length > to) break;
+        // About one place in fourteen is free (also: hydrants, driveways).
+        if ((h >>> 5) % 14 !== 0) {
+          const at = pointAt(lane.points, s + length / 2);
+          out.push({ id, kind, length, width, x: at.p[0], y: at.p[1], heading: Math.atan2(at.d[1], at.d[0]) });
+        }
+        s += length + 0.7 + ((h >>> 23) % 100) / 100;
+      }
+    }
+    return out;
+  }
+  function drawParked(ctx, prep, o) {
+    if (o.scale < 0.6) return; // about two pixels long
+    const vb = viewBox(ctx, 5);
+    for (const a of prep.parked) {
+      if (!inBox(vb, [a.x, a.y])) continue;
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.rotate(a.heading);
+      const paint = CAR_PAINT[hash(a.id) % CAR_PAINT.length];
+      if (o.scale < 3) {
+        ctx.fillStyle = a.kind === "van" ? "#e4e2dc" : paint;
+        ctx.fillRect(-a.length / 2, -a.width / 2, a.length, a.width);
+      } else if (a.kind === "van") drawTruck(ctx, a, false, 0, false);
+      else drawCar(ctx, a, paint, false, 0, false);
+      ctx.restore();
+    }
+  }
   function drawTruck(ctx, a, braking, blinkSide, blinkOn) {
     const l = a.length, w = a.width;
     const paint = ["#2a5d9f", "#b8332b", "#f0f0ec", "#2f6b45", "#e0b030"][hash(a.id) % 5];
@@ -2293,7 +2366,12 @@
     ctx.rotate(a.heading);
     if (fl & 32) ctx.globalAlpha = 0.4;
     switch (a.kind) {
-      case "car": drawCar(ctx, a, paint || CAR_PAINT[hash(a.id) % CAR_PAINT.length], braking, blinkSide, blinkOn); break;
+      case "car": {
+        const taxi = (hash(a.id) >>> 8) % 1000 < (o.taxiShare || 0) * 1000;
+        drawCar(ctx, a, paint || (taxi ? TAXI : CAR_PAINT[hash(a.id) % CAR_PAINT.length]), braking, blinkSide, blinkOn);
+        if (taxi) { ctx.fillStyle = "#fff8dc"; ctx.fillRect(-a.length * 0.06, -0.35, 0.25, 0.7); } // roof light
+        break;
+      }
       case "truck": drawTruck(ctx, a, braking, blinkSide, blinkOn); break;
       case "bus": drawBus(ctx, a, braking, doors, kerb, blinkSide, blinkOn); break;
       case "tram": drawRailVehicle(ctx, a, paint || TRAM_PAINT, 9.5, doors, true); break;
@@ -2312,7 +2390,7 @@
     ctx.restore();
   }
 
-  window.TrafficDetailed = {
+  window.TrafficDetailed = { parkedVehicles,
     prepare, drawNetwork, drawUpper, hasUpper, levelOfZ, drawPlanCrossings, drawCrossingGates, drawBuildings, drawBuilding, drawPlatform, drawEntrance, drawRxr,
     splitLane, bandOf, makeBuilding, polysOverlap, convexHull, drawSignals, drawSignalHead, drawSigns, drawSignFace, signSize, drawAgent,
     drawArrow, drawYieldLine, drawBikeSymbol, personKind, carType, geometricTurn, hash, pointAt, PAL,

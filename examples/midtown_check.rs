@@ -27,6 +27,8 @@ fn main() {
     if let Some(c) = std::env::var("CHARGE").ok().and_then(|s| s.parse().ok()) {
         city.sim.set_charge_amount(c);
     }
+    // As the page: people avoid each other only on the screen (one block).
+    city.sim.set_ped_detail(Some((Vec2::new(200.0, -300.0), Vec2::new(350.0, -200.0))));
     if args.get(6).is_some_and(|a| a == "meso") {
         // As the page: the fast model off the screen (one block on it).
         city.sim.set_meso_view(Some((Vec2::new(200.0, -300.0), Vec2::new(350.0, -200.0))), 60.0);

@@ -148,3 +148,64 @@ fn people_wait_beside_the_road_and_not_on_it() {
         }
     }
 }
+
+#[test]
+fn nobody_jumps_at_a_street_corner() {
+    let mut c = traffic_sim::manhattan::midtown_scaled(Params::default(), 1, 1e6, 1.0);
+    let far = Vec2::new(1e6, 1e6);
+    c.sim.set_meso_view(Some((far, far)), 0.0);
+    // Some people walk in full detail, the others do not.
+    c.sim.set_ped_detail(Some((Vec2::new(-300.0, -300.0), Vec2::new(300.0, 300.0))));
+    while c.sim.time < 100.0 {
+        let before: Vec<_> = c.sim.peds.iter().map(|p| (p.key, p.pos)).collect();
+        c.step();
+        for p in c.sim.peds.iter().filter(|p| p.alive) {
+            let Some((_, was)) = before.get(p.id).filter(|b| b.0 == p.key) else { continue };
+            let (step, most) = (p.pos.distance(*was), 1.5 * p.v_pref * c.sim.dt() + 0.05);
+            assert!(step < most, "person {} moves {step:.2} m in one step, to {:?} at {}", p.key, p.pos, c.sim.time);
+        }
+    }
+    assert!(c.sim.active_peds() > 5000);
+}
+
+#[test]
+fn people_who_wait_at_a_red_light_stand_still() {
+    let (mut sim, _) = crossroads(3000.0, 0.0, 400.0);
+    sim.run_for(150.0);
+    let dt = sim.dt();
+    let (mut n, mut way, mut turn) = (0, 0.0, 0.0);
+    while sim.time < 400.0 {
+        let before: Vec<_> = sim.peds.iter().map(|p| (p.key, p.standing, p.pos, p.facing)).collect();
+        sim.step();
+        for p in sim.peds.iter().filter(|p| p.alive && p.standing) {
+            let Some(b) = before.get(p.id).filter(|b| b.0 == p.key && b.1) else { continue };
+            n += 1;
+            way += p.pos.distance(b.2);
+            turn += traffic_sim::geom::signed_angle(Vec2::new(b.3.cos(), b.3.sin()), Vec2::new(p.facing.cos(), p.facing.sin())).abs();
+        }
+    }
+    let seconds = n as f64 * dt;
+    assert!(seconds > 1000.0, "{seconds} s of people who wait");
+    let (speed, turn) = (way / seconds, turn.to_degrees() / seconds);
+    assert!(speed < 0.05, "they move at {speed:.3} m/s");
+    assert!(turn < 15.0, "they turn {turn:.1} degrees per second");
+}
+
+#[test]
+fn drivers_stay_away_from_full_streets() {
+    let run = |full: Option<f64>| {
+        let (mut sim, _) = crossroads(0.0, 6000.0, 1e6);
+        sim.set_full_at(full);
+        sim.run_for(600.0);
+        let mut most = 0;
+        while sim.time < 1200.0 {
+            sim.step();
+            most = most.max(sim.active_vehicles() + sim.waiting_to_enter());
+        }
+        (most, sim.stats.arrived)
+    };
+    let ((free, _), (held, arrived)) = (run(None), run(Some(20.0)));
+    assert!(free > 100, "the queue grows without the rule: {free}");
+    assert!((12..=28).contains(&held), "{held} vehicles");
+    assert!(arrived > 100);
+}

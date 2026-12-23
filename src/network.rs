@@ -16,6 +16,7 @@
 
 use crate::geom::{bezier_connector, intersect, signed_angle, Polyline, Vec2};
 use crate::params::{GapPair, Params};
+use crate::scenery::Scenery;
 use crate::vehicle::VehicleClass;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -166,6 +167,11 @@ impl LaneSpec {
     /// Shared lane with embedded tram track.
     pub fn road_tram() -> Self {
         Self { width: 3.5, modes: modes::MOTOR | modes::TRAM, speed_limit: 50.0 / 3.6, bay: 0.0 }
+    }
+    /// Parked vehicles along the kerb: nobody drives here. The vehicles are
+    /// only drawn (`view`); they do not come or go.
+    pub fn parking() -> Self {
+        Self { width: 2.4, modes: 0, speed_limit: 50.0 / 3.6, bay: 0.0 }
     }
     pub fn with_speed(mut self, v: f64) -> Self {
         self.speed_limit = v;
@@ -677,6 +683,10 @@ pub struct Network {
     /// grade work.
     #[serde(default)]
     pub has_levels: bool,
+    /// Ground and buildings, for viewers only. The simulation does not read
+    /// it.
+    #[serde(default, skip_serializing_if = "Scenery::is_empty")]
+    pub scenery: Scenery,
 }
 
 /// Two links whose centre lines cross in plan away from any shared node,
@@ -890,6 +900,13 @@ struct RoadEnd {
 }
 
 impl Network {
+    /// The lane beside the kerb of a link (or beside the vehicles parked
+    /// there).
+    pub fn kerb_lane(&self, link: LinkId) -> LaneId {
+        let lanes = &self.links[link].lanes;
+        *lanes.iter().find(|&&q| self.lanes[q].modes != 0).unwrap_or(&lanes[0])
+    }
+
     /// Sign that converts "towards kerb" into the left-positive geometric
     /// offset: right-hand traffic has the kerb on the right (negative).
     pub fn kerb_sign(&self) -> f64 {
@@ -929,6 +946,7 @@ impl Network {
             signal_groups: Vec::new(),
             left_hand_traffic: lht,
             has_levels: false,
+            scenery: Scenery::default(),
         };
         if let Some(&(n, _)) = b.node_z.iter().find(|e| e.0 >= b.nodes.len()) {
             return Err(BuildError(format!("set_node_z: no node {n}")));
@@ -1193,6 +1211,10 @@ impl Network {
                 if k + 1 < ids.len() {
                     net.lanes[ids[k]].inner = Some(ids[k + 1]);
                 }
+            }
+            for &q in &ids {
+                let l = &mut net.lanes[q];
+                l.opens = if l.modes == 0 { l.length } else { 0.0 };
             }
             for (&q, ls) in ids.iter().zip(&spec.lanes).filter(|(_, ls)| ls.bay > 0.0) {
                 net.lanes[q].opens = (net.lanes[q].length - ls.bay).max(MIN_BAY_START);

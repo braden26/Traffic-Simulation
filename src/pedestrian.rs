@@ -56,6 +56,21 @@ pub struct Ped {
     /// Time (s) that this pedestrian makes almost no way in a crowd.
     #[serde(default)]
     pub slow_time: f64,
+    /// Stands still: at the kerb, or in the crowd that waits there.
+    #[serde(default)]
+    pub standing: bool,
+    /// Direction (rad) that the body faces.
+    #[serde(default)]
+    pub facing: f64,
+}
+
+impl Ped {
+    /// Turn towards the direction `to` (rad), by at most `most`.
+    pub(crate) fn turn_to(&mut self, to: f64, most: f64) {
+        use std::f64::consts::{PI, TAU};
+        let by = (to - self.facing + PI).rem_euclid(TAU) - PI;
+        self.facing = (self.facing + by.clamp(-most, most) + PI).rem_euclid(TAU) - PI;
+    }
 }
 
 /// Speed factor from the Kladek form of the Weidmann fundamental diagram:

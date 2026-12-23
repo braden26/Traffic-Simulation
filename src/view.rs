@@ -112,6 +112,61 @@ fn areas_beside_turn_lanes(net: &crate::network::Network) -> Vec<v::JunctionView
     areas
 }
 
+/// Space (m) without parked vehicles at a corner, before a turn bay, and
+/// upstream and downstream of a bus stop.
+const PARKING_CORNER: f64 = 6.0;
+const PARKING_BAY: f64 = 4.0;
+const PARKING_STOP: (f64, f64) = (24.0, 6.0);
+
+/// Where vehicles stand parked on lane `l`: the part that traffic cannot use
+/// (a parking lane, or the road before a turn bay).
+fn parked_ranges(sim: &Simulation, l: usize) -> Vec<[f64; 2]> {
+    let lane = &sim.net.lanes[l];
+    let Some(link) = lane.link.filter(|_| !lane.is_full()) else { return Vec::new() };
+    let end = if lane.opens < lane.length { lane.opens - PARKING_BAY } else { lane.length - PARKING_CORNER };
+    let mut free = vec![[PARKING_CORNER, end]];
+    if lane.index == 0 {
+        for s in sim.stops.iter().filter(|s| sim.net.lanes[s.lane].link == Some(link)) {
+            let (a, b) = (s.pos - PARKING_STOP.0, s.pos + PARKING_STOP.1);
+            free = free.iter().flat_map(|&[p, q]| [[p, q.min(a)], [p.max(b), q]]).collect();
+        }
+    }
+    free.retain(|r| r[1] - r[0] > 6.0);
+    free
+}
+
+fn scenery(s: &crate::scenery::Scenery, net: &mut v::NetworkView) {
+    use crate::scenery::{BuildingKind as B, GroundKind as G};
+    // Centimetres are enough, and keep the text short.
+    let outline = |p: &[crate::geom::Vec2]| -> Vec<v::Point> {
+        p.iter().map(|p| [(p.x * 100.0).round() / 100.0, (p.y * 100.0).round() / 100.0]).collect()
+    };
+    let ground = |g: &crate::scenery::Ground| v::GroundView {
+        kind: match g.kind {
+            G::Paved => v::GroundKind::Paved,
+            G::Park => v::GroundKind::Park,
+            G::Water => v::GroundKind::Water,
+        },
+        polygon: outline(&g.polygon),
+    };
+    net.grounds = s.grounds.iter().map(ground).collect();
+    let building = |(i, b): (usize, &crate::scenery::Building)| v::BuildingView {
+        id: i as u32,
+        kind: match b.kind {
+            B::Shop => v::BuildingKind::Shop,
+            B::Apartment => v::BuildingKind::Apartment,
+            B::Office => v::BuildingKind::Office,
+            B::Civic => v::BuildingKind::Civic,
+        },
+        footprint: outline(&b.footprint),
+        height: b.height.round(),
+        roof: Some(v::RoofKind::Flat),
+        name: None,
+    };
+    net.buildings = s.buildings.iter().enumerate().map(building).collect();
+    net.taxi_share = (s.taxi_share > 0.0).then_some(s.taxi_share);
+}
+
 impl ViewBridge {
     pub fn new(sim: &Simulation) -> Self {
         let ns = snapshot::network_snapshot(sim);
@@ -132,6 +187,7 @@ impl ViewBridge {
                     Structure::Bridge => Some(v::StructureKind::Bridge),
                     Structure::Tunnel => Some(v::StructureKind::Tunnel),
                 },
+                parking: parked_ranges(sim, l.id),
             });
         }
         let mut signal_groups = Vec::new();
@@ -151,6 +207,7 @@ impl ViewBridge {
                 turn: None,
                 elevation: elevation(&c.elevation, c.points.len()),
                 structure: None,
+                parking: Vec::new(),
             });
             // One pedestrian head at each end of a signalised crossing.
             if let (Some(g), Some(first), Some(last)) = (c.signal_group, c.points.first(), c.points.last()) {
@@ -180,6 +237,7 @@ impl ViewBridge {
                 turn: None,
                 elevation: elevation(&w.elevation, w.points.len()),
                 structure: None,
+                parking: Vec::new(),
             });
         }
         net.junctions = areas_beside_turn_lanes(&sim.net);
@@ -204,6 +262,7 @@ impl ViewBridge {
                         .cloned()
                         .or_else(|| Some(vec![SUBWAY_DEPTH; r.len()])),
                     structure: None,
+                    parking: Vec::new(),
                 });
             }
         }
@@ -272,6 +331,7 @@ impl ViewBridge {
                 z: nonzero(sg.z),
             });
         }
+        scenery(&sim.net.scenery, &mut net);
         net.plan_crossings = ns.plan_crossings.clone();
         for (i, c) in ns.conflicts.iter().enumerate() {
             net.conflicts.push(v::ConflictView { id: i as u32, position: c.pos });

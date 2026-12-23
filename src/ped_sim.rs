@@ -36,6 +36,22 @@ const KERB_STEP: f64 = 0.4;
 /// on it, and the metres to the left of its middle (as the edge runs).
 pub(crate) type PedFrame = (usize, bool, f64, f64);
 
+/// A crowd that waits for a crossing reaches at most this far (m) back [D].
+const QUEUE_REACH: f64 = 10.0;
+/// Who joins it stops this far (m) behind the person in front, and goes on
+/// when there is more room than the second value [D].
+const QUEUE_GAP: f64 = 0.15;
+const QUEUE_MOVE: f64 = 0.5;
+/// Fastest side step (m/s) of a standing person whom somebody touches [D].
+const STEP_ASIDE: f64 = 0.4;
+/// Least part of the walking direction that points along the walkway [D].
+const LEAST_AHEAD: f64 = 0.3;
+/// People turn at most this fast (rad/s) when they walk, and when they stand.
+const TURN_WALKING: f64 = 5.0;
+const TURN_STANDING: f64 = 1.5;
+/// Slower than this (m/s) somebody does not turn to where they move.
+pub(crate) const TURN_SPEED: f64 = 0.3;
+
 /// A pedestrian in the grid.
 #[derive(Clone, Copy)]
 struct Near {
@@ -43,6 +59,7 @@ struct Near {
     pos: Vec2,
     vel: Vec2,
     radius: f64,
+    standing: bool,
 }
 
 /// Pedestrians sorted by square cells, for the search of neighbours. The
@@ -88,9 +105,9 @@ impl PedGrid {
             g.start[c + 1] += g.start[c];
         }
         let mut next = g.start.clone();
-        g.list = vec![Near { id: 0, pos: Vec2::ZERO, vel: Vec2::ZERO, radius: 0.0 }; at.len()];
+        g.list = vec![Near { id: 0, pos: Vec2::ZERO, vel: Vec2::ZERO, radius: 0.0, standing: false }; at.len()];
         for (p, &c) in live().zip(&at) {
-            g.list[next[c] as usize] = Near { id: p.id, pos: p.pos, vel: p.vel, radius: p.radius };
+            g.list[next[c] as usize] = Near { id: p.id, pos: p.pos, vel: p.vel, radius: p.radius, standing: p.standing };
             next[c] += 1;
         }
         g
@@ -174,6 +191,8 @@ impl Simulation {
             dest_stop,
             held: false,
             slow_time: 0.0,
+            standing: false,
+            facing: dir.angle(),
         };
         if id == self.peds.len() {
             self.peds.push(ped);
@@ -522,6 +541,28 @@ impl Simulation {
         false
     }
 
+    /// Somebody on their way to a crossing that they may not use yet: the
+    /// metres to it (from `left`, those to the end of their edge), and the
+    /// direction (rad) across it.
+    fn way_to_kerb(&self, p: &Ped, left: f64) -> Option<(f64, f64)> {
+        if p.committed.is_some() {
+            return None;
+        }
+        let mut dist = left;
+        for k in p.edge_idx + 1..p.path.len() {
+            if dist > QUEUE_REACH {
+                return None;
+            }
+            let e = &self.net.walk_edges[p.path[k]];
+            if e.crossing.is_some() {
+                let across = (e.geom.last() - e.geom.first()).angle();
+                return Some((dist, if p.path_from[k] == e.a { across } else { across + std::f64::consts::PI }));
+            }
+            dist += e.geom.length();
+        }
+        None
+    }
+
     pub(crate) fn update_peds(&mut self, dt: f64) {
         let pp = self.params.pedestrian.clone();
         let n = self.peds.len();
@@ -592,14 +633,68 @@ impl Simulation {
         let free = crowd_factor(0);
         let mut acc = vec![Vec2::ZERO; ids.len()];
         let mut hold: Vec<Option<f64>> = vec![None; ids.len()];
+        // Those who stand: their side step (m) in this step, and where they look.
+        let mut stand: Vec<Option<(Vec2, Option<f64>)>> = vec![None; ids.len()];
         for (i, &pid) in ids.iter().enumerate() {
             let p = &self.peds[pid];
             let (e, forward, s_dir, _) = frames[i];
             let edge = &self.net.walk_edges[e];
             let len = edge.geom.length();
+            // Target point: lookahead along the path; stop at the kerb if the
+            // next edge is an uncommitted crossing.
+            let at_kerb_stop =
+                p.edge_idx + 1 < p.path.len() && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some() && p.committed.is_none();
+            // People walk on the side of the walkway where they would drive,
+            // each at a distance of their own from its middle: so the two
+            // directions pass each other, also where a crowd waits at a kerb
+            // [D] (with all on the middle line, crowds in both directions
+            // held each other for ever from about 1,500 people/h).
+            let own_side = |we: &crate::network::WalkEdge, s_geom: f64, fwd: bool| {
+                let half = (we.width / 2.0 - p.radius).max(0.0);
+                let u = keyed_u01(self.seed, stream::PED_SIDE, p.key, 0);
+                let side = if fwd == self.net.left_hand_traffic { 1.0 } else { -1.0 };
+                we.geom.point_at(s_geom) + we.geom.tangent_at(s_geom).perp_left() * (side * half * (0.1 + 0.8 * u))
+            };
+            let target_at = |look: f64| {
+                if s_dir + look <= len || at_kerb_stop || p.edge_idx + 1 >= p.path.len() {
+                    let s_t = (s_dir + look).min(len);
+                    let s_geom = if forward { s_t } else { len - s_t };
+                    own_side(edge, s_geom, forward)
+                } else {
+                    let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
+                    let nfwd = p.path_from[p.edge_idx + 1] == ne.a;
+                    let s_t = (s_dir + look - len).min(ne.geom.length());
+                    own_side(ne, if nfwd { s_t } else { ne.geom.length() - s_t }, nfwd)
+                }
+            };
+            // On the inside of a bend the way on their side is short: a target
+            // that is not ahead yet held people there for ever.
+            let mut look = PED_LOOK;
+            let mut target = target_at(look);
+            while target.distance(p.pos) < 0.5 * PED_LOOK && look < 3.0 * PED_LOOK {
+                look += 0.5;
+                target = target_at(look);
+            }
+            let mut dir = (target - p.pos).normalized();
+            // Up to its end they stay on this edge: a next edge to the side
+            // must not hold them at the side of this one.
+            if s_dir < len - 0.3 {
+                let s_geom = if forward { s_dir } else { len - s_dir };
+                let t = edge.geom.tangent_at(s_geom) * if forward { 1.0 } else { -1.0 };
+                let along = dir.dot(t);
+                if along < LEAST_AHEAD {
+                    dir = (dir + t * (LEAST_AHEAD - along)).normalized();
+                }
+            }
             // Local density in a 1.5 m radius.
             let mut count = 0usize;
             let mut force = Vec2::ZERO;
+            // On the way to a red light people do not push past those who
+            // stand there: the room (m) behind the next one. And the way out
+            // of the bodies that touch somebody who stands.
+            let kerb = self.way_to_kerb(p, len - s_dir);
+            let joins = kerb.is_some() && edge.crossing.is_none();
+            let (mut room, mut aside) = (f64::INFINITY, Vec2::ZERO);
             let around = self.ped_in_detail(p.pos, 0.0).then(|| near.around(p.pos)).into_iter().flatten();
             for q in around {
                 let x = p.pos - q.pos;
@@ -614,6 +709,17 @@ impl Simulation {
                 }
                 if d2 < CLOSE * CLOSE {
                     count += 1;
+                }
+                let touch = p.radius + q.radius;
+                if d2 < touch * touch && d2 > 1e-18 {
+                    aside = aside + x * (0.5 * (touch / d2.sqrt() - 1.0));
+                }
+                if joins && q.standing {
+                    let (ahead, side) = (-x.dot(dir), x.cross(dir).abs());
+                    if ahead > 0.0 && side < 0.8 * touch {
+                        room = room.min(ahead - (touch * touch - side * side).sqrt());
+                        continue;
+                    }
                 }
                 if d2 < 1e-18 {
                     // Same point: push the two apart in opposite
@@ -634,34 +740,10 @@ impl Simulation {
             force = force * (1.0 - squeeze * (1.0 - SQUEEZE_LEAST));
             let factor = if count == 0 { free } else { crowd_factor(count) };
             let v_des_mag = p.v_pref * factor.max(SQUEEZE_SPEED * squeeze);
-            // Target point: lookahead along the path; stop at the kerb if the
-            // next edge is an uncommitted crossing.
-            let at_kerb_stop =
-                p.edge_idx + 1 < p.path.len() && self.net.walk_edges[p.path[p.edge_idx + 1]].crossing.is_some() && p.committed.is_none();
-            let look = PED_LOOK;
-            // People walk on the side of the walkway where they would drive,
-            // each at a distance of their own from its middle: so the two
-            // directions pass each other, also where a crowd waits at a kerb
-            // [D] (with all on the middle line, crowds in both directions
-            // held each other for ever from about 1,500 people/h).
-            let own_side = |we: &crate::network::WalkEdge, s_geom: f64, fwd: bool| {
-                let half = (we.width / 2.0 - p.radius).max(0.0);
-                let u = keyed_u01(self.seed, stream::PED_SIDE, p.key, 0);
-                let side = if fwd == self.net.left_hand_traffic { 1.0 } else { -1.0 };
-                we.geom.point_at(s_geom) + we.geom.tangent_at(s_geom).perp_left() * (side * half * (0.1 + 0.8 * u))
-            };
-            let target = if s_dir + look <= len || at_kerb_stop || p.edge_idx + 1 >= p.path.len() {
-                let s_t = (s_dir + look).min(len);
-                let s_geom = if forward { s_t } else { len - s_t };
-                own_side(edge, s_geom, forward)
-            } else {
-                let ne = &self.net.walk_edges[p.path[p.edge_idx + 1]];
-                let nfwd = p.path_from[p.edge_idx + 1] == ne.a;
-                let s_t = (s_dir + look - len).min(ne.geom.length());
-                own_side(ne, if nfwd { s_t } else { ne.geom.length() - s_t }, nfwd)
-            };
-            let mut dir = (target - p.pos).normalized();
             let mut speed = v_des_mag;
+            if joins {
+                speed = speed.min((room - 0.5 * QUEUE_GAP).max(0.0) / pp.relaxation_time);
+            }
             if at_kerb_stop {
                 let remaining = (len - s_dir - 0.3).max(0.0);
                 speed = speed.min(remaining / pp.relaxation_time.max(0.1));
@@ -696,6 +778,15 @@ impl Simulation {
                     }
                 }
             }
+            let more = |from: f64, to: f64| if p.standing { to } else { from };
+            let at_line = at_kerb_stop && len - s_dir < more(0.45, 0.8);
+            let at_strip = hold[i].is_some_and(|st| st - s_dir < more(0.05, 0.2));
+            if at_line || at_strip || joins && room < more(QUEUE_GAP, QUEUE_MOVE) {
+                let most = STEP_ASIDE * dt;
+                let by = aside.length();
+                stand[i] = Some((if by > most { aside * (most / by) } else { aside }, kerb.map(|k| k.1)));
+                continue;
+            }
             let goal = (dir * speed - p.vel) * (1.0 / pp.relaxation_time);
             acc[i] = goal + force;
         }
@@ -703,12 +794,17 @@ impl Simulation {
         for (i, &pid) in ids.iter().enumerate() {
             let (e, forward, s_dir_old, _) = frames[i];
             let p = &mut self.peds[pid];
-            p.vel = p.vel + acc[i] * dt;
+            p.vel = match stand[i] {
+                Some((aside, _)) => aside * (1.0 / dt),
+                None => p.vel + acc[i] * dt,
+            };
+            p.standing = stand[i].is_some();
             let vmax = 1.5 * p.v_pref;
             let sp = p.vel.length();
             if sp > vmax {
                 p.vel = p.vel * (vmax / sp);
             }
+            let start = p.pos;
             p.pos = p.pos + p.vel * dt;
             let edge = &self.net.walk_edges[e];
             // Keep the body within the walkway: at most `half` from the nearest
@@ -790,11 +886,6 @@ impl Simulation {
                     if strip.is_finite() && beside {
                         let excess = (p.pos - start).dot(t) - (strip - p.radius - 0.05).max(0.0);
                         if excess > 0.0 {
-                            // At most walking speed per step: a corner edge
-                            // that comes in from the side ends past the start
-                            // line, and the full excess (up to 3 m) in one
-                            // step was a jump (review thread).
-                            let excess = excess.min(p.v_pref * dt);
                             p.pos = p.pos - t * excess;
                             let vt = p.vel.dot(t);
                             if vt > 0.0 {
@@ -805,8 +896,16 @@ impl Simulation {
                     }
                 }
             }
+            // Off a crossing, these rules make nobody faster than a person
+            // walks: who comes around a corner can be outside the corridor of
+            // the next edge, or past its stop line, and walks there.
+            let way = p.pos - start;
+            if edge.crossing.is_none() && way.length() > vmax * dt + 1e-9 {
+                p.pos = start + way * (vmax * dt / way.length());
+                at = edge.geom.project(p.pos);
+            }
             p.held = hold[i].is_some();
-            let waits = p.held || matches!(p.state, PedState::Waiting { .. });
+            let waits = p.held || p.standing || matches!(p.state, PedState::Waiting { .. });
             let s_new = at.0;
             let progress = if forward { s_new - s_dir_old } else { edge.geom.length() - s_new - s_dir_old };
             p.slow_time = if waits {
@@ -830,6 +929,15 @@ impl Simulation {
                     }
                     at = edge.geom.project(p.pos);
                 }
+            }
+            match stand[i] {
+                // (Not all look exactly across the street.)
+                Some((_, across)) => {
+                    let own = keyed_u01(self.seed, stream::PED_SIDE, p.key, 1) - 0.5;
+                    p.turn_to(across.unwrap_or(p.facing) + if across.is_some() { own } else { 0.0 }, TURN_STANDING * dt);
+                }
+                None if p.vel.length() > TURN_SPEED => p.turn_to(p.vel.angle(), TURN_WALKING * dt),
+                None => {}
             }
             frames[i].2 = if forward { at.0 } else { edge.geom.length() - at.0 };
         }
